@@ -3,6 +3,7 @@ import { useCallback, useEffect, useMemo, useRef } from 'react';
 import { MeshBasicMaterial, Plane, Raycaster, Vector2, Vector3, type Camera } from 'three';
 import { allowedOrientations, boxCenter, expandUnits, isBulk, orientedSize, placementBox, type Box } from '../domain/geometry';
 import type { Id, ItemSpec, Orientation, Placement, Vehicle } from '../domain/types';
+import { getLocale, t, useI18n } from '../i18n';
 import { validateMove } from '../rules';
 import { useStore } from '../state/store';
 import { boxToThree, threeToCargo, toThree } from './coords';
@@ -177,15 +178,27 @@ export function useDragController(vehicle: Vehicle, draggable: boolean, laneBoxO
       update();
       const drag = useStore.getState().ui.drag;
       const origin = s.origin;
+      const locale = getLocale();
+      const unitFallback = t('common.unit', undefined, locale);
       if (s.fromLane) {
         if (drag && s.inside && drag.valid) {
           markNextPlacement('none');
           store.placeUnits([drag.ghost], 'Place unit');
-        } else if (drag && s.inside) store.toast(`Can't place ${s.spec?.name ?? 'unit'} here: ${drag.reasons[0] ?? 'blocked'}`, 'error');
+        } else if (drag && s.inside) {
+          store.toast(
+            t('scene.dragCantPlace', { name: s.spec?.name ?? unitFallback, reason: drag.reasons[0] ?? t('scene.dragBlocked', undefined, locale) }, locale),
+            'error',
+          );
+        }
       } else if (drag && origin) {
         const moved = drag.ghost.orient !== origin.orient || drag.ghost.pos.x !== origin.pos.x || drag.ghost.pos.y !== origin.pos.y || drag.ghost.pos.z !== origin.pos.z;
         if (drag.valid && moved) store.moveUnit(s.unitId, drag.ghost.pos, drag.ghost.orient);
-        else if (!drag.valid) store.toast(`Can't place ${s.spec?.name ?? 'unit'} here: ${drag.reasons[0] ?? 'blocked'}`, 'error');
+        else if (!drag.valid) {
+          store.toast(
+            t('scene.dragCantPlace', { name: s.spec?.name ?? unitFallback, reason: drag.reasons[0] ?? t('scene.dragBlocked', undefined, locale) }, locale),
+            'error',
+          );
+        }
       }
       store.setDrag(null);
       store.select([s.unitId], 'replace');
@@ -204,7 +217,7 @@ export function useDragController(vehicle: Vehicle, draggable: boolean, laneBoxO
         if (!s.spec) return;
         const options = allowedOrientations(s.spec);
         if (options.length < 2) {
-          useStore.getState().toast(`${s.spec.name} must not be rotated`, 'error');
+          useStore.getState().toast(t('scene.dragMustNotRotate', { name: s.spec.name }), 'error');
           return;
         }
         s.orient = options[(options.indexOf(s.orient) + 1) % options.length];
@@ -265,6 +278,7 @@ export const ghostMaterials = {
 
 /** Drag ghost: the unit at the candidate position inside a green/red hull, the origin outline and the reason. */
 export function DragGhost({ spec, color }: { spec: ItemSpec; color: string }) {
+  const { t } = useI18n();
   const drag = useStore((s) => s.ui.drag);
   const parts = useMemo(() => {
     if (!drag) return null;
@@ -299,7 +313,7 @@ export function DragGhost({ spec, color }: { spec: ItemSpec; color: string }) {
       {originEdges && <CLines points={originEdges} />}
       {!drag.valid && (
         <SceneLabel position={toThree((box.min.x + box.max.x) / 2, (box.min.y + box.max.y) / 2, box.max.z + 0.15)} zIndex={45}>
-          <div className="w-max max-w-72 -translate-x-1/2 -translate-y-full rounded-md bg-bad px-2 py-1 text-xs font-medium text-white shadow-card">{drag.reasons[0] ?? 'Not allowed here'}</div>
+          <div className="w-max max-w-72 -translate-x-1/2 -translate-y-full rounded-md bg-bad px-2 py-1 text-xs font-medium text-white shadow-card">{drag.reasons[0] ?? t('scene.dragNotAllowed')}</div>
         </SceneLabel>
       )}
     </group>

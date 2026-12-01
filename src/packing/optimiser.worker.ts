@@ -1,4 +1,5 @@
 /** Web Worker running optimise() off the main thread; see runOptimiseInWorker. */
+import { setLocale } from '../i18n';
 import { optimise } from './optimise';
 import type { OptimiseRequest, WorkerMessage } from './types';
 
@@ -12,6 +13,7 @@ const scope = self as unknown as OptimiserScope;
 
 scope.onmessage = (e) => {
   try {
+    setLocale(e.data.locale ?? 'en');
     const result = optimise(e.data, (fraction) => scope.postMessage({ type: 'progress', fraction }));
     scope.postMessage({ type: 'done', result });
   } catch (err) {

@@ -3,6 +3,8 @@ import { materialDef } from '../../domain/materials';
 import { compartments, createVehicle, sliderPositions, vehicleTareKg } from '../../domain/presets';
 import type { ArticStatics, AxleGroup, BodyStyle, BulkSpec, Compartment, RigidStatics, TempClass, TempZone, UnitSystem, Vehicle, VehicleKind } from '../../domain/types';
 import { formatLength, formatLitres, formatMass } from '../../domain/units';
+import { getLocale, t, type Locale } from '../../i18n';
+import { translateAxleLabel } from '../../i18n/domain';
 import { curvePeak, loadDistributionCurve } from '../../physics';
 
 /** Pure helpers behind the vehicle editor: statics switching, body styles, temperature zones, bulk bodies and validation. */
@@ -267,88 +269,89 @@ export interface VehicleIssue {
 
 const MIN_ZONE = 0.1;
 
-function checkGroup(g: AxleGroup, issues: VehicleIssue[], sys: UnitSystem) {
-  const err = (message: string) => issues.push({ level: 'error', message: `${g.label || 'Axle group'}: ${message}` });
-  if (!(g.maxKg > 0)) err('maximum load must be greater than 0');
-  if (g.tareKg < 0) err('tare load must not be negative');
-  if (!Number.isInteger(g.count) || g.count < 1 || g.count > 4) err('number of axles must be 1 to 4');
-  if (g.spread < 0) err('axle spread must not be negative');
-  if (g.count > 1 && g.spread <= 0) err('a multi-axle group needs a spread greater than 0');
-  if (g.count === 1 && g.spread > 0) issues.push({ level: 'warning', message: `${g.label}: spread ${formatLength(g.spread, sys, { big: true })} is ignored for a single axle` });
-  if (g.minShare !== undefined && (g.minShare < 0 || g.minShare >= 0.9)) err('minimum share must be between 0 and 90 %');
+function checkGroup(g: AxleGroup, issues: VehicleIssue[], sys: UnitSystem, locale: Locale) {
+  const label = g.label ? translateAxleLabel(g.label, locale) : t('vehErr.groupFallback', undefined, locale);
+  const err = (msg: string) => issues.push({ level: 'error', message: msg });
+  if (!(g.maxKg > 0)) err(t('vehErr.groupMaxGt0', { label }, locale));
+  if (g.tareKg < 0) err(t('vehErr.groupTareNeg', { label }, locale));
+  if (!Number.isInteger(g.count) || g.count < 1 || g.count > 4) err(t('vehErr.groupCount', { label }, locale));
+  if (g.spread < 0) err(t('vehErr.groupSpreadNeg', { label }, locale));
+  if (g.count > 1 && g.spread <= 0) err(t('vehErr.groupMultiSpread', { label }, locale));
+  if (g.count === 1 && g.spread > 0) issues.push({ level: 'warning', message: t('vehErr.groupSingleSpread', { label, len: formatLength(g.spread, sys, { big: true }) }, locale) });
+  if (g.minShare !== undefined && (g.minShare < 0 || g.minShare >= 0.9)) err(t('vehErr.groupMinShare', { label }, locale));
 }
 
 /** Errors block saving; warnings are advisory. */
-export function validateVehicle(v: Vehicle, sys: UnitSystem): VehicleIssue[] {
+export function validateVehicle(v: Vehicle, sys: UnitSystem, locale: Locale = getLocale()): VehicleIssue[] {
   const issues: VehicleIssue[] = [];
   const err = (message: string) => issues.push({ level: 'error', message });
   const warn = (message: string) => issues.push({ level: 'warning', message });
   const len = (m: number) => formatLength(m, sys, { big: true });
   const L = v.cargo.l;
 
-  if (!v.name.trim()) err('Name is required');
-  if (!(v.cargo.l > 0 && v.cargo.w > 0 && v.cargo.h > 0)) err('Cargo length, width and height must be greater than 0');
-  if (!(v.door.w > 0 && v.door.h > 0)) err('Door width and height must be greater than 0');
-  if (v.door.w > v.cargo.w + 0.01 || v.door.h > v.cargo.h + 0.01) warn('The door is larger than the cargo space; units are limited by the cargo space anyway');
-  if (!v.access.length) err('Choose at least one access side');
-  if (!(v.grossLimitKg > 0)) err('Gross limit must be greater than 0');
-  if (!(v.payloadKg > 0)) err('Payload must be greater than 0');
-  if (!(v.floorKgPerM > 0)) err('Floor rating must be greater than 0');
-  if (!(v.maxCogHeight > 0)) err('Max COG height must be greater than 0');
-  if (!(v.bayLength > 0)) err('Bay length must be greater than 0');
-  if (v.deckHeight < 0) err('Deck height must not be negative');
-  if (v.airflowTopGap < 0 || v.airflowTopGap >= v.cargo.h) err('Airflow gap must be between 0 and the cargo height');
-  if (!(v.lateralMaxImbalance > 0 && v.lateralMaxImbalance <= 1)) err('Lateral imbalance limit must be between 0 and 100 %');
+  if (!v.name.trim()) err(locale === 'zh' ? '请填写车辆名称' : 'Name is required');
+  if (!(v.cargo.l > 0 && v.cargo.w > 0 && v.cargo.h > 0)) err(t('vehErr.cargoDimsGt0', undefined, locale));
+  if (!(v.door.w > 0 && v.door.h > 0)) err(t('vehErr.doorDimsGt0', undefined, locale));
+  if (v.door.w > v.cargo.w + 0.01 || v.door.h > v.cargo.h + 0.01) warn(t('vehErr.doorLarger', undefined, locale));
+  if (!v.access.length) err(t('vehErr.accessSide', undefined, locale));
+  if (!(v.grossLimitKg > 0)) err(t('vehErr.grossGt0', undefined, locale));
+  if (!(v.payloadKg > 0)) err(t('vehErr.payloadGt0', undefined, locale));
+  if (!(v.floorKgPerM > 0)) err(t('vehErr.floorGt0', undefined, locale));
+  if (!(v.maxCogHeight > 0)) err(t('vehErr.cogGt0', undefined, locale));
+  if (!(v.bayLength > 0)) err(t('vehErr.bayGt0', undefined, locale));
+  if (v.deckHeight < 0) err(t('vehErr.deckNeg', undefined, locale));
+  if (v.airflowTopGap < 0 || v.airflowTopGap >= v.cargo.h) err(t('vehErr.airflowRange', undefined, locale));
+  if (!(v.lateralMaxImbalance > 0 && v.lateralMaxImbalance <= 1)) err(t('vehErr.latRange', undefined, locale));
 
   const f = v.fuel;
-  if (!(f.emptyLPer100km > 0 && f.fullLPer100km > 0)) err('Fuel consumption must be greater than 0');
-  else if (f.fullLPer100km < f.emptyLPer100km) warn('Consumption at full payload is lower than empty');
-  if (f.idleLPerHour < 0 || f.reeferLPerHour < 0) err('Idle and reefer fuel use must not be negative');
-  if (!(f.tankL > 0)) err('Fuel tank capacity must be greater than 0');
-  if (v.tempControlled && f.reeferLPerHour === 0) warn('Temperature controlled, but the reefer unit uses no fuel');
+  if (!(f.emptyLPer100km > 0 && f.fullLPer100km > 0)) err(t('vehErr.fuelGt0', undefined, locale));
+  else if (f.fullLPer100km < f.emptyLPer100km) warn(t('vehErr.fuelFullLtEmpty', undefined, locale));
+  if (f.idleLPerHour < 0 || f.reeferLPerHour < 0) err(t('vehErr.fuelIdleReeferNeg', undefined, locale));
+  if (!(f.tankL > 0)) err(t('vehErr.tankGt0', undefined, locale));
+  if (v.tempControlled && f.reeferLPerHour === 0) warn(t('vehErr.tempNoReeferFuel', undefined, locale));
 
   const tare = vehicleTareKg(v);
-  if (tare >= v.grossLimitKg) err(`Tare ${formatMass(tare, sys)} is not below the gross limit ${formatMass(v.grossLimitKg, sys)}`);
-  else if (v.payloadKg > v.grossLimitKg - tare + 1) warn(`Rated payload exceeds the room under the gross limit (${formatMass(v.grossLimitKg - tare, sys)}); the gross limit governs`);
+  if (tare >= v.grossLimitKg) err(t('vehErr.tareOverGross', { tare: formatMass(tare, sys), gross: formatMass(v.grossLimitKg, sys) }, locale));
+  else if (v.payloadKg > v.grossLimitKg - tare + 1) warn(t('vehErr.payloadOverRoom', { room: formatMass(v.grossLimitKg - tare, sys) }, locale));
 
   const s = v.statics;
   if (s.type === 'rigid') {
-    checkGroup(s.front, issues, sys);
-    checkGroup(s.rear, issues, sys);
-    if (!(s.rear.x - s.front.x > 0.5)) err('Wheelbase must be positive: the rear axle must be behind the front axle');
+    checkGroup(s.front, issues, sys, locale);
+    checkGroup(s.rear, issues, sys, locale);
+    if (!(s.rear.x - s.front.x > 0.5)) err(t('vehErr.wheelbase', undefined, locale));
   } else {
-    checkGroup(s.steer, issues, sys);
-    checkGroup(s.drive, issues, sys);
-    checkGroup(s.trailerAxle, issues, sys);
-    if (!(s.drive.x > s.steer.x)) err('Tractor wheelbase must be positive: the drive axle must be behind the steer axle');
-    if (!(s.fifthWheelX > s.steer.x)) err('The fifth wheel must be behind the steer axle');
-    else if (s.fifthWheelX > s.drive.x + s.drive.spread / 2) warn('The fifth wheel is behind the drive axle, which unloads the steer axle');
-    if (s.kingpinX < 0 || s.kingpinX >= L) err(`Kingpin must lie within the cargo length (0 to ${len(L)})`);
-    if (!(s.trailerAxle.x > s.kingpinX + 0.5)) err('The kingpin must be ahead of the trailer axle group');
-    if (s.trailerTareKg < 0) err('Trailer tare must not be negative');
-    if (s.trailerTareX < 0 || s.trailerTareX > L) warn('Trailer tare COG lies outside the cargo length');
+    checkGroup(s.steer, issues, sys, locale);
+    checkGroup(s.drive, issues, sys, locale);
+    checkGroup(s.trailerAxle, issues, sys, locale);
+    if (!(s.drive.x > s.steer.x)) err(t('vehErr.tractorWheelbase', undefined, locale));
+    if (!(s.fifthWheelX > s.steer.x)) err(t('vehErr.fifthWheelAhead', undefined, locale));
+    else if (s.fifthWheelX > s.drive.x + s.drive.spread / 2) warn(t('vehErr.fifthWheelBehind', undefined, locale));
+    if (s.kingpinX < 0 || s.kingpinX >= L) err(t('vehErr.kingpinRange', { len: len(L) }, locale));
+    if (!(s.trailerAxle.x > s.kingpinX + 0.5)) err(t('vehErr.kingpinOrder', undefined, locale));
+    if (s.trailerTareKg < 0) err(t('vehErr.trailerTareNeg', undefined, locale));
+    if (s.trailerTareX < 0 || s.trailerTareX > L) warn(t('vehErr.trailerTareOutside', undefined, locale));
     if (s.slider) {
       const { minX, step, holes } = s.slider;
-      if (!(step > 0)) err('Slider hole spacing must be greater than 0');
-      if (!Number.isInteger(holes) || holes < 2) err('A sliding tandem needs at least 2 holes');
-      if (!(minX > s.kingpinX + 0.5)) err('The foremost slider hole must be behind the kingpin');
+      if (!(step > 0)) err(t('vehErr.sliderStep', undefined, locale));
+      if (!Number.isInteger(holes) || holes < 2) err(t('vehErr.sliderMinHoles', undefined, locale));
+      if (!(minX > s.kingpinX + 0.5)) err(t('vehErr.sliderForemost', undefined, locale));
       if (step > 0 && holes >= 2) {
-        if (minX + (holes - 1) * step > L + 1) warn('The rearmost slider hole is more than 1 m behind the cargo space');
-        if (!sliderPositions(v).some((x) => Math.abs(x - s.trailerAxle.x) < 0.001)) warn('The trailer axle is not on a slider hole');
+        if (minX + (holes - 1) * step > L + 1) warn(t('vehErr.sliderRearmost', undefined, locale));
+        if (!sliderPositions(v).some((x) => Math.abs(x - s.trailerAxle.x) < 0.001)) warn(t('vehErr.sliderNotOnHole', undefined, locale));
       }
     }
   }
 
   // temperature zones
   const zones = v.zones;
-  if (!zones.length) err('At least one temperature zone is required');
+  if (!zones.length) err(t('vehErr.zoneRequired', undefined, locale));
   else {
-    if (Math.abs(zones[0].fromX) > 0.001 || Math.abs(zones[zones.length - 1].toX - L) > 0.001) err(`Temperature zones must cover the full cargo length (0 to ${len(L)})`);
+    if (Math.abs(zones[0].fromX) > 0.001 || Math.abs(zones[zones.length - 1].toX - L) > 0.001) err(t('vehErr.zoneCover', { len: len(L) }, locale));
     zones.forEach((z, i) => {
-      if (i > 0 && Math.abs(z.fromX - zones[i - 1].toX) > 0.001) err('Temperature zones must be contiguous');
-      if (z.toX - z.fromX < MIN_ZONE) err(`Zone ${i + 1} must be at least ${len(MIN_ZONE)} long`);
+      if (i > 0 && Math.abs(z.fromX - zones[i - 1].toX) > 0.001) err(t('vehErr.zoneContig', undefined, locale));
+      if (z.toX - z.fromX < MIN_ZONE) err(t('vehErr.zoneMin', { n: i + 1, len: len(MIN_ZONE) }, locale));
     });
-    if (!v.tempControlled && zones.some((z) => z.temp !== 'ambient')) err('Only temperature-controlled vehicles can have chilled or frozen zones');
+    if (!v.tempControlled && zones.some((z) => z.temp !== 'ambient')) err(t('vehErr.zoneTempCtrl', undefined, locale));
   }
 
   // bulk bodies
@@ -356,40 +359,40 @@ export function validateVehicle(v: Vehicle, sys: UnitSystem): VehicleIssue[] {
   if (v.kind === 'tanker') {
     const list = bulk?.kind === 'tank' ? bulk.compartments : [];
     const litres = (l: number) => formatLitres(l, sys, 0);
-    if (!list.length) err('A tanker needs at least one tank compartment');
+    if (!list.length) err(t('vehErr.tankNeedComp', undefined, locale));
     else {
-      if (Math.abs(list[0].fromX) > 0.001 || Math.abs(list[list.length - 1].toX - L) > 0.001) err(`Compartments must cover the full tank length (0 to ${len(L)})`);
+      if (Math.abs(list[0].fromX) > 0.001 || Math.abs(list[list.length - 1].toX - L) > 0.001) err(t('vehErr.tankCover', { len: len(L) }, locale));
       list.forEach((c, i) => {
-        const name = c.label.trim() || `Compartment ${i + 1}`;
-        if (i > 0 && Math.abs(c.fromX - list[i - 1].toX) > 0.001) err('Compartments must be contiguous');
-        if (c.toX - c.fromX < MIN_COMPARTMENT - 0.0005) err(`${name} must be at least ${len(MIN_COMPARTMENT)} long`);
-        if (!(c.capacityL > 0)) err(`${name}: capacity must be greater than 0`);
+        const name = c.label.trim() || t('vehErr.tankCompName', { n: i + 1 }, locale);
+        if (i > 0 && Math.abs(c.fromX - list[i - 1].toX) > 0.001) err(t('vehErr.tankContig', undefined, locale));
+        if (c.toX - c.fromX < MIN_COMPARTMENT - 0.0005) err(t('vehErr.tankCompMin', { name, len: len(MIN_COMPARTMENT) }, locale));
+        if (!(c.capacityL > 0)) err(t('vehErr.tankCompCap', { name }, locale));
         else if (c.toX > c.fromX) {
           const room = barrelLitres(v, c.toX - c.fromX);
-          if (c.capacityL > room * 1.001) err(`${name}: ${litres(c.capacityL)} does not fit in ${len(c.toX - c.fromX)} of barrel (geometric volume ${litres(room)})`);
+          if (c.capacityL > room * 1.001) err(t('vehErr.tankCompFit', { name, cap: litres(c.capacityL), len: len(c.toX - c.fromX), room: litres(room) }, locale));
         }
       });
       const labels = list.map((c) => c.label.trim());
-      if (labels.some((x) => !x) || new Set(labels).size !== labels.length) err('Compartment labels must be unique and not empty');
+      if (labels.some((x) => !x) || new Set(labels).size !== labels.length) err(t('vehErr.tankLabels', undefined, locale));
       const totalL = list.reduce((sum, c) => sum + c.capacityL, 0);
       // Water (1 kg/L) is the common reference; heavier liquids (acids, molasses) reach the payload sooner.
-      if (totalL > v.payloadKg + 0.5) warn(`A full load of water (${litres(totalL)} = ${formatMass(totalL, sys)}) exceeds the payload ${formatMass(v.payloadKg, sys)}; part-fill the compartments`);
+      if (totalL > v.payloadKg + 0.5) warn(t('vehErr.tankWaterPayload', { vol: litres(totalL), mass: formatMass(totalL, sys), payload: formatMass(v.payloadKg, sys) }, locale));
     }
   } else if (v.kind === 'tipper') {
     const capacityL = bulk?.kind === 'tipper' ? bulk.compartments.reduce((sum, c) => sum + c.capacityL, 0) : 0;
-    if (!(capacityL > 0)) err('Dump body capacity must be greater than 0: enter the inside length, width and height');
+    if (!(capacityL > 0)) err(t('vehErr.dumpCapGt0', undefined, locale));
     else {
       // Level-full dry sand is the everyday reference; most dump bodies hold more than they may legally carry (ODOL).
       const sandKg = capacityL * SAND_KG_PER_L;
       if (sandKg > v.payloadKg + 0.5) {
-        warn(`A level-full body of dry sand weighs ${formatMass(sandKg, sys)}, ${formatMass(sandKg - v.payloadKg, sys)} over the payload. Normal for dump trucks; the planner shows the legal fill`);
+        warn(t('vehErr.dumpSandOver', { sand: formatMass(sandKg, sys), over: formatMass(sandKg - v.payloadKg, sys) }, locale));
       }
     }
   }
 
   if (!issues.some((i) => i.level === 'error')) {
     const peak = curvePeak(loadDistributionCurve(v));
-    if (!(peak.maxKg > 0)) err('No legal payload at any COG position: check axle positions, limits and tare loads');
+    if (!(peak.maxKg > 0)) err(t('vehErr.noLegalPayload', undefined, locale));
   }
   return issues;
 }

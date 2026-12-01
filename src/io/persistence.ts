@@ -1,5 +1,6 @@
 import { uid } from '../domain/ids';
 import type { Id, ItemTemplate, Plan, UnitSystem } from '../domain/types';
+import { t } from '../i18n';
 import { parsePlanJson, upgradeSpec } from './planFile';
 
 /**
@@ -28,7 +29,7 @@ export interface SavedPlanInfo {
 
 export class StorageFullError extends Error {
   constructor() {
-    super('Browser storage is full. Delete saved plans or export them as JSON files to free space.');
+    super(t('io.storageFull'));
     this.name = 'StorageFullError';
   }
 }
@@ -60,12 +61,12 @@ function readJson(key: string): unknown {
 
 function write(key: string, value: string): void {
   const s = storage();
-  if (!s) throw new Error('Browser storage is not available, so plans cannot be saved here. Export them as JSON instead.');
+  if (!s) throw new Error(t('io.storageUnavailable'));
   try {
     s.setItem(key, value);
   } catch (err) {
     if (isQuotaError(err)) throw new StorageFullError();
-    throw new Error(`Could not save to browser storage: ${err instanceof Error ? err.message : String(err)}`);
+    throw new Error(t('io.storageWriteErr', { msg: err instanceof Error ? err.message : String(err) }));
   }
 }
 

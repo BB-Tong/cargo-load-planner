@@ -1,12 +1,14 @@
 import { Canvas, useThree } from '@react-three/fiber';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Box3, type WebGLRenderer } from 'three';
+import { useI18n } from '../i18n';
 import { allowedOrientations, compartmentFill, compartmentOf, expandUnits, isBulk, orientedSize, placementBox, type Box } from '../domain/geometry';
 import { materialColor } from '../domain/materials';
 import type { Id } from '../domain/types';
 import { axleContributions, axleGroups, computeAxleState } from '../physics';
 import { loadingSequence } from '../sim/sequence';
 import { useActiveVehicle, useDisplayPlan, useEvaluation, useUnitSystem } from '../state/hooks';
+import { useLocale } from '../i18n';
 import { useStore } from '../state/store';
 import { AxleLabels, Callouts, CogMarker, DiffGhosts } from './Annotations';
 import { CameraRig, type SceneView } from './CameraRig';
@@ -35,7 +37,8 @@ const DROP_GHOST_COLOR = '#f59e0b';
 const toBox3 = (b: Box): Box3 => new Box3().setFromPoints([vecToThree(b.min), vecToThree(b.max)]);
 
 /** The 3D load view: vehicle, dock, cargo, annotations, interaction and simulations, plus its DOM overlay. */
-export function Viewport() {
+export function Viewport({ kdMode = false }: { kdMode?: boolean }) {
+  const { t } = useI18n();
   const glRef = useRef<WebGLRenderer | null>(null);
   const [labels] = useState(() => new LabelStore());
   const select = useStore((s) => s.select);
@@ -53,7 +56,7 @@ export function Viewport() {
           onPointerMissed={(e) => {
             if (e.type === 'click' && !(e.shiftKey || e.ctrlKey || e.metaKey) && useStore.getState().ui.selection.length) select([]);
           }}
-          aria-label="3D load view"
+          aria-label={t('scene.aria')}
         >
           <color attach="background" args={['#f2f1ed']} />
           <SceneContent />
@@ -61,12 +64,13 @@ export function Viewport() {
         </Canvas>
         <LabelLayer store={labels} />
       </LabelContext.Provider>
-      <ViewportOverlay glRef={glRef} />
+      <ViewportOverlay glRef={glRef} kdMode={kdMode} />
     </div>
   );
 }
 
 function SceneContent() {
+  const locale = useLocale();
   const plan = useDisplayPlan();
   const evaluation = useEvaluation();
   const vehicle = useActiveVehicle();
@@ -115,7 +119,7 @@ function SceneContent() {
     [tankFills, vehicle.cargo.w, vehicle.cargo.h],
   );
 
-  const sequence = useMemo(() => (animMode === 'load' ? loadingSequence(plan, vehicle.id) : []), [animMode, plan, vehicle.id]);
+  const sequence = useMemo(() => (animMode === 'load' ? loadingSequence(plan, vehicle.id, locale) : []), [animMode, plan, vehicle.id, locale]);
   const dragUnitId = drag && drag.ghost.vehicleId === vehicle.id ? drag.unitId : null;
 
   // Waiting goods: unplaced floor units of the committed plan stand in the staging lanes (a unit being

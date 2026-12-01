@@ -1,6 +1,8 @@
 import { HAZMAT_CLASS_NAMES } from '../domain/settings';
-import { hazmatColor, heatColor, stopColor, TEMP_COLORS, TEMP_LABELS } from '../domain/colors';
+import { hazmatColor, heatColor, stopColor, TEMP_COLORS } from '../domain/colors';
 import type { CargoUnit, ColorMode, Id, Plan, TempClass } from '../domain/types';
+import { getLocale, t, type Locale } from '../i18n';
+import { hazmatClassName, tempLabel } from '../i18n/domain';
 
 /** Inputs shared by every unit colour lookup of one render. */
 export interface ColorContext {
@@ -44,7 +46,7 @@ export interface LegendEntry {
 }
 
 /** Legend rows for the categorical colour modes (the weight mode uses a gradient instead). */
-export function legendEntries(plan: Plan, units: readonly CargoUnit[], ctx: ColorContext): LegendEntry[] {
+export function legendEntries(plan: Plan, units: readonly CargoUnit[], ctx: ColorContext, locale: Locale = getLocale()): LegendEntry[] {
   switch (ctx.mode) {
     case 'stop':
       return [...plan.stops]
@@ -54,20 +56,23 @@ export function legendEntries(plan: Plan, units: readonly CargoUnit[], ctx: Colo
       const rows: LegendEntry[] = plan.customers.map((c) => ({ key: c.id, color: c.color, label: c.name }));
       const custom = new Map<string, string>();
       for (const u of units) if (u.spec.color && !custom.has(u.spec.color)) custom.set(u.spec.color, u.spec.name);
-      for (const [color, name] of custom) rows.push({ key: `custom-${color}`, color, label: `${name} (item colour)` });
+      for (const [color, name] of custom) rows.push({ key: `custom-${color}`, color, label: t('scene.legendCustomColor', { name }, locale) });
       return rows;
     }
     case 'temperature': {
       const present = new Set(units.map((u) => u.spec.temp));
       return (Object.keys(TEMP_COLORS) as TempClass[])
-        .filter((t) => present.has(t) || t === 'ambient')
-        .map((t) => ({ key: t, color: TEMP_COLORS[t], label: TEMP_LABELS[t] }));
+        .filter((k) => present.has(k) || k === 'ambient')
+        .map((k) => ({ key: k, color: TEMP_COLORS[k], label: tempLabel(k, locale) }));
     }
     case 'hazmat': {
       const classes = [...new Set(units.flatMap((u) => (u.spec.hazmat ? [u.spec.hazmat.hazClass] : [])))].sort();
       return [
-        ...classes.map((c) => ({ key: c, color: hazmatColor(c), label: `Class ${c}${HAZMAT_CLASS_NAMES[c] ? ` · ${HAZMAT_CLASS_NAMES[c]}` : ''}` })),
-        { key: 'none', color: NEUTRAL_COLOR, label: 'Not dangerous goods' },
+        ...classes.map((c) => {
+          const name = HAZMAT_CLASS_NAMES[c] ? hazmatClassName(c, locale) : '';
+          return { key: c, color: hazmatColor(c), label: `${t('scene.legendClass', { cls: c }, locale)}${name ? ` · ${name}` : ''}` };
+        }),
+        { key: 'none', color: NEUTRAL_COLOR, label: t('scene.legendNotHazmat', undefined, locale) },
       ];
     }
     default:

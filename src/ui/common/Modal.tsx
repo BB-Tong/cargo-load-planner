@@ -2,6 +2,7 @@ import { X } from 'lucide-react';
 import { useEffect, useRef, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import { IconButton } from './Button';
+import { useI18n } from '../../i18n';
 
 export interface ModalProps {
   open: boolean;
@@ -19,6 +20,7 @@ const openModals: symbol[] = [];
 
 /** Centered dialog rendered in a portal; closes on Esc (topmost dialog only) and backdrop click. */
 export function Modal({ open, title, onClose, children, footer, icon, width = 'max-w-lg' }: ModalProps) {
+  const { t } = useI18n();
   const closeRef = useRef(onClose);
   closeRef.current = onClose;
   useEffect(() => {
@@ -50,7 +52,7 @@ export function Modal({ open, title, onClose, children, footer, icon, width = 'm
         <header className="flex items-center gap-2.5 border-b border-line px-5 py-3.5">
           {icon && <span className="text-accent-strong [&>svg]:h-5 [&>svg]:w-5">{icon}</span>}
           <h2 className="flex-1 text-base font-semibold">{title}</h2>
-          <IconButton label="Close" size="sm" onClick={onClose}>
+          <IconButton label={t('common.close')} size="sm" onClick={onClose}>
             <X className="h-4 w-4" />
           </IconButton>
         </header>

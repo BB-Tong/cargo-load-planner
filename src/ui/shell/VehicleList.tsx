@@ -2,6 +2,8 @@ import { Lightbulb, MoreHorizontal, Pencil, Plus, Repeat, Trash2, Wrench, X } fr
 import { useState } from 'react';
 import { createVehicle, VEHICLE_PRESETS } from '../../domain/presets';
 import { formatDims, formatMass } from '../../domain/units';
+import { getLocale, useI18n } from '../../i18n';
+import { presetDisplayName } from '../../i18n/domain';
 import { proposeVehicles } from '../../packing';
 import { useEvaluation, useUnitSystem } from '../../state/hooks';
 import { useStore } from '../../state/store';
@@ -10,13 +12,14 @@ import { Modal } from '../common/Modal';
 import { bulkSummary } from './bulk';
 import { Menu, type MenuEntry } from './Menu';
 import { PresetList, PresetPopover } from './PresetPicker';
-import { HEALTH_DOT, HEALTH_LABEL, vehicleHealth } from './shellFormat';
+import { HEALTH_DOT, healthLabel, vehicleHealth } from './shellFormat';
 
-const presetName = (id: string): string => VEHICLE_PRESETS.find((p) => p.id === id)?.name ?? id;
+const presetName = (id: string): string => presetDisplayName(id, VEHICLE_PRESETS.find((p) => p.id === id)?.name ?? id);
 
 /** Replaces the plan's vehicles with a proposal (keeping matching vehicles and their placements), then optimises. */
 function applyProposal(presetIds: string[]): void {
   const { plan, commit, setActiveVehicle, startOptimise } = useStore.getState();
+  const locale = getLocale();
   const kept = new Set<string>();
   const vehicles = presetIds.map((presetId, i) => {
     const existing = plan.vehicles[i];
@@ -25,7 +28,7 @@ function applyProposal(presetIds: string[]): void {
       return structuredClone(existing);
     }
     const v = createVehicle(presetId);
-    v.name = `Truck ${i + 1} · ${v.name}`;
+    v.name = `${locale === 'zh' ? `车辆 ${i + 1}` : `Truck ${i + 1}`} · ${presetDisplayName(presetId, v.name, locale)}`;
     return v;
   });
   commit('Apply suggested vehicles', (d) => {
@@ -37,26 +40,27 @@ function applyProposal(presetIds: string[]): void {
 }
 
 function VehicleActions({ vehicleId, presetId, canRemove }: { vehicleId: string; presetId: string; canRemove: boolean }) {
+  const { t } = useI18n();
   const s = useStore.getState;
   const [switching, setSwitching] = useState(false);
   const entries: MenuEntry[] = [
-    { label: 'Edit…', icon: <Pencil />, onSelect: () => s().openDialog('vehicleEditor', { mode: 'edit', vehicleId }) },
-    { label: 'Switch preset…', icon: <Repeat />, hint: 're-packs', onSelect: () => setSwitching(true) },
+    { label: t('vehicles.edit'), icon: <Pencil />, onSelect: () => s().openDialog('vehicleEditor', { mode: 'edit', vehicleId }) },
+    { label: t('vehicles.switchPreset'), icon: <Repeat />, hint: t('vehicles.switchHint'), onSelect: () => setSwitching(true) },
     { kind: 'separator' },
-    { label: 'Remove', icon: <Trash2 />, danger: true, disabled: !canRemove, onSelect: () => s().removeVehicle(vehicleId) },
+    { label: t('vehicles.remove'), icon: <Trash2 />, danger: true, disabled: !canRemove, onSelect: () => s().removeVehicle(vehicleId) },
   ];
   return (
     <>
       <Menu
-        label="Vehicle actions"
+        label={t('vehicles.actions')}
         align="right"
         width="w-56"
         entries={entries}
         triggerClassName="flex h-7 w-7 items-center justify-center rounded-md text-muted hover:bg-black/5 hover:text-ink"
         trigger={<MoreHorizontal className="h-4 w-4" aria-hidden />}
       />
-      <Modal open={switching} onClose={() => setSwitching(false)} title="Switch vehicle preset" icon={<Repeat />} width="max-w-md">
-        <p className="mb-2 text-xs text-muted">The vehicle's cargo is re-packed into the new preset.</p>
+      <Modal open={switching} onClose={() => setSwitching(false)} title={t('vehicles.switchTitle')} icon={<Repeat />} width="max-w-md">
+        <p className="mb-2 text-xs text-muted">{t('vehicles.switchDesc')}</p>
         <div className="flex max-h-[60vh] flex-col rounded-xl border border-line">
           <PresetList
             currentId={presetId}
@@ -74,6 +78,7 @@ function VehicleActions({ vehicleId, presetId, canRemove }: { vehicleId: string;
 
 /** Vehicles of the plan with dimensions, payload and health; add/switch/remove/suggest. */
 export function VehicleList() {
+  const { locale, t } = useI18n();
   const sys = useUnitSystem();
   const evaluation = useEvaluation();
   const activeId = useStore((s) => s.ui.activeVehicleId);
@@ -96,12 +101,13 @@ export function VehicleList() {
         {vehicles.map((v) => {
           const ve = evaluation.byVehicle[v.id];
           const health = vehicleHealth(ve);
+          const hLabel = healthLabel(health, locale);
           const active = v.id === activeId;
           return (
             <li key={v.id} className={`group flex items-start gap-1 rounded-xl border p-2 transition-colors ${active ? 'border-accent/60 bg-accent-soft/50' : 'border-transparent hover:bg-black/[0.03]'}`}>
               <button type="button" aria-pressed={active} onClick={() => activate(v.id)} className="min-w-0 flex-1 rounded text-left focus-visible:outline-2 focus-visible:outline-accent">
                 <span className="flex items-center gap-1.5">
-                  <span className={`h-2 w-2 shrink-0 rounded-full ${HEALTH_DOT[health]}`} title={HEALTH_LABEL[health]} aria-label={HEALTH_LABEL[health]} role="img" />
+                  <span className={`h-2 w-2 shrink-0 rounded-full ${HEALTH_DOT[health]}`} title={hLabel} aria-label={hLabel} role="img" />
                   <span className="truncate text-[13px] font-semibold text-ink">{v.name}</span>
                 </span>
                 {v.bulk ? (
@@ -110,14 +116,14 @@ export function VehicleList() {
                       {bulkSummary(v, sys)}
                     </span>
                     <span className="num block truncate pl-3.5 text-[10.5px] text-muted/80">
-                      {formatDims(v.cargo, sys, { big: true })} {v.bulk.kind === 'tipper' ? 'inside' : 'barrel'}
+                      {t(v.bulk.kind === 'tipper' ? 'vehicles.inside' : 'vehicles.barrel', { dims: formatDims(v.cargo, sys, { big: true }) })}
                     </span>
                   </>
                 ) : (
                   <span className="num mt-0.5 block truncate pl-3.5 text-[11px] text-muted">{formatDims(v.cargo, sys, { big: true })}</span>
                 )}
                 <span className="num block truncate pl-3.5 text-[11px] text-muted">
-                  {formatMass(ve.axle.cargoKg, sys)} of {formatMass(v.payloadKg, sys)} payload
+                  {t('vehicles.payloadOf', { cargo: formatMass(ve.axle.cargoKg, sys), payload: formatMass(v.payloadKg, sys) })}
                 </span>
               </button>
               <VehicleActions vehicleId={v.id} presetId={v.presetId} canRemove={vehicles.length > 1} />
@@ -127,12 +133,12 @@ export function VehicleList() {
       </ul>
       <div className="mt-2 flex flex-wrap gap-1">
         <PresetPopover
-          label="Add vehicle"
+          label={t('vehicles.addVehicle')}
           onPick={addVehicle}
           triggerClassName="inline-flex h-8 items-center gap-1.5 rounded-lg border border-line bg-card px-2.5 text-xs font-medium text-ink hover:bg-canvas"
           trigger={
             <>
-              <Plus className="h-3.5 w-3.5" aria-hidden /> Add vehicle
+              <Plus className="h-3.5 w-3.5" aria-hidden /> {t('vehicles.addVehicle')}
             </>
           }
           footer={(close) => (
@@ -144,26 +150,30 @@ export function VehicleList() {
               }}
               className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-1.5 text-left text-sm text-ink hover:bg-black/5 focus-visible:bg-black/5 focus-visible:outline-none"
             >
-              <Wrench className="h-4 w-4 text-muted" aria-hidden /> Custom vehicle…
+              <Wrench className="h-4 w-4 text-muted" aria-hidden /> {t('vehicles.customVehicle')}
             </button>
           )}
         />
-        <Button size="sm" variant="ghost" icon={<Lightbulb className="h-3.5 w-3.5" />} onClick={() => setProposal(proposeVehicles(useStore.getState().plan))} title="Propose the fewest vehicles that carry everything">
-          Suggest
+        <Button size="sm" variant="ghost" icon={<Lightbulb className="h-3.5 w-3.5" />} onClick={() => setProposal(proposeVehicles(useStore.getState().plan))} title={t('vehicles.suggestTitle')}>
+          {t('vehicles.suggest')}
         </Button>
       </div>
       {proposal && (
-        <div role="region" aria-label="Suggested vehicles" className="mt-2 rounded-xl border border-info/30 bg-info-soft/60 p-2.5 text-xs">
+        <div role="region" aria-label={t('vehicles.suggestedAria')} className="mt-2 rounded-xl border border-info/30 bg-info-soft/60 p-2.5 text-xs">
           <div className="mb-1 flex items-center gap-1">
             <p className="flex-1 font-semibold text-ink">
-              {proposal.length === 0 ? 'No vehicle fits' : proposal.length === 1 ? '1 vehicle carries everything' : `${proposal.length} vehicles carry everything`}
+              {proposal.length === 0
+                ? t('vehicles.noneFits')
+                : proposal.length === 1
+                  ? t('vehicles.oneCarries')
+                  : t('vehicles.manyCarries', { count: proposal.length })}
             </p>
-            <button type="button" aria-label="Dismiss suggestion" className="rounded p-0.5 text-muted hover:text-ink" onClick={() => setProposal(null)}>
+            <button type="button" aria-label={t('vehicles.dismissSuggestion')} className="rounded p-0.5 text-muted hover:text-ink" onClick={() => setProposal(null)}>
               <X className="h-3.5 w-3.5" />
             </button>
           </div>
           {proposal.length === 0 ? (
-            <p className="text-ink-soft">At least one unit fits no preset vehicle; check its dimensions and weight.</p>
+            <p className="text-ink-soft">{t('vehicles.noneFitsDesc')}</p>
           ) : (
             <>
               <ol className="mb-2 list-decimal space-y-0.5 pl-4 text-ink-soft">
@@ -179,7 +189,7 @@ export function VehicleList() {
                   setProposal(null);
                 }}
               >
-                Apply and optimise
+                {t('vehicles.applyAndOptimise')}
               </Button>
             </>
           )}

@@ -1,4 +1,5 @@
 import type { Plan, UnitSystem, Vehicle } from '../domain/types';
+import { useLocale } from '../i18n';
 import { evaluatePlan, type PlanEval, type VehicleEval } from './evaluate';
 import { useStore, type UiState } from './store';
 
@@ -21,7 +22,11 @@ export function displayPlanOf(plan: Plan, ui: UiState): Plan {
 export const useDisplayPlan = (): Plan => useStore((s) => displayPlanOf(s.plan, s.ui));
 
 /** Physics + rules evaluation of the displayed plan (memoised per plan object). */
-export const useEvaluation = (): PlanEval => evaluatePlan(useDisplayPlan());
+export const useEvaluation = (): PlanEval => {
+  const plan = useDisplayPlan();
+  const locale = useLocale();
+  return evaluatePlan(plan, locale);
+};
 
 export const useUnitSystem = (): UnitSystem => useStore((s) => s.plan.settings.units);
 

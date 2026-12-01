@@ -5,6 +5,8 @@
 import { allowedOrientations, footprintOverlap, type Box } from '../domain/geometry';
 import { hazmatRule } from '../domain/settings';
 import { formatLength, formatNumber, formatWeight, fromKg, weightUnit } from '../domain/units';
+import { getLocale, t, type Locale } from '../i18n';
+import { tempLabel } from '../i18n/domain';
 import type { CargoUnit, ItemSpec, Orientation, PlanSettings, TempClass, TempZone, UnitSystem, Vec3, Vehicle, ViolationKind } from '../domain/types';
 
 /** Vertical gap within which a unit counts as resting on another, metres. */
@@ -78,20 +80,25 @@ function fitsTemperature(v: Vehicle, temp: TempClass, minX: number, maxX: number
 }
 
 /** Unit-local hard checks (rotation, bounds, ceiling, door, temperature). Returns true when `fail` asked to stop. */
-export function localCheck(spec: ItemSpec, orient: Orientation, box: Box, v: Vehicle, s: PlanSettings, fail: Fail): boolean {
+export function localCheck(spec: ItemSpec, orient: Orientation, box: Box, v: Vehicle, s: PlanSettings, fail: Fail, locale: Locale = getLocale()): boolean {
   const tol = s.overlapTolerance;
   const sys = s.units;
-  if (!allowedOrientations(spec).includes(orient) && fail('rotation', () => 'Orientation not allowed for this item')) return true;
+  if (!allowedOrientations(spec).includes(orient) && fail('rotation', () => t('rule.rotation', undefined, locale))) return true;
   if (outsideCargo(box, v, tol)) {
-    if (fail('bounds', () => 'Outside the cargo space')) return true;
-  } else if (aboveCeiling(box, v, s) && fail('ceiling', () => `Less than ${formatLength(v.airflowTopGap + s.ceilingClearance, sys)} below the ceiling`)) {
+    if (fail('bounds', () => t('rule.bounds', undefined, locale))) return true;
+  } else if (aboveCeiling(box, v, s) && fail('ceiling', () => t('rule.ceiling', { gap: formatLength(v.airflowTopGap + s.ceilingClearance, sys) }, locale))) {
     return true;
   }
   const size = { x: box.max.x - box.min.x, y: box.max.y - box.min.y, z: box.max.z - box.min.z };
-  if (!fitsDoor(size, v) && fail('door', () => `Does not fit through the ${formatLength(v.door.w, sys)} × ${formatLength(v.door.h, sys)} door in this orientation`)) return true;
+  if (!fitsDoor(size, v) && fail('door', () => t('rule.door', { w: formatLength(v.door.w, sys), h: formatLength(v.door.h, sys) }, locale))) return true;
   if (
     !fitsTemperature(v, spec.temp, box.min.x, box.max.x, tol) &&
-    fail('temperature', () => (v.tempControlled ? `Outside a ${spec.temp} zone` : `${spec.temp === 'frozen' ? 'Frozen' : 'Chilled'} goods need a temperature-controlled vehicle`))
+    fail('temperature', () => {
+      const temp = tempLabel(spec.temp, locale);
+      return v.tempControlled
+        ? t('rule.tempOutside', { temp: locale === 'en' ? temp.toLowerCase() : temp }, locale)
+        : t('rule.tempNeedsCtrl', { temp }, locale);
+    })
   ) {
     return true;
   }
@@ -191,10 +198,12 @@ export function hazmatIssue(s: PlanSettings, a: ItemSpec, b: ItemSpec, distance:
 }
 
 /** Message for a hazmat issue, phrased for unit `a` about `bLabel`. */
-export function hazmatMessage(issue: HazmatIssue, a: ItemSpec, b: ItemSpec, bLabel: string, s: PlanSettings): string {
-  if (issue.rule === 'never') return `Must not travel with ${bLabel} (hazmat classes ${a.hazmat?.hazClass} / ${b.hazmat?.hazClass})`;
-  if (issue.rule === 'separate') return `Must be at least ${formatLength(issue.required, s.units)} from ${bLabel} (hazmat classes ${a.hazmat?.hazClass} / ${b.hazmat?.hazClass})`;
+export function hazmatMessage(issue: HazmatIssue, a: ItemSpec, b: ItemSpec, bLabel: string, s: PlanSettings, locale: Locale = getLocale()): string {
+  const c1 = a.hazmat?.hazClass ?? '';
+  const c2 = b.hazmat?.hazClass ?? '';
+  if (issue.rule === 'never') return t('rule.hazNeverReason', { other: bLabel, c1, c2 }, locale);
+  if (issue.rule === 'separate') return t('rule.hazSepReason', { dist: formatLength(issue.required, s.units), other: bLabel, c1, c2 }, locale);
   return issue.toxic === 'a'
-    ? `Must be at least ${formatLength(issue.required, s.units)} from food ${bLabel}`
-    : `Must be at least ${formatLength(issue.required, s.units)} from toxic ${bLabel} (class ${b.hazmat?.hazClass})`;
+    ? t('rule.hazFoodReason', { dist: formatLength(issue.required, s.units), other: bLabel }, locale)
+    : t('rule.hazToxicReason', { dist: formatLength(issue.required, s.units), other: bLabel, cls: c2 }, locale);
 }

@@ -2,6 +2,8 @@ import { compartmentFill, compartmentOf, isBulk } from '../../domain/geometry';
 import { materialColor, maxFillPct } from '../../domain/materials';
 import type { CargoUnit, Compartment, MaterialState, Plan, UnitSystem, Vehicle } from '../../domain/types';
 import { formatMaterialVolume, formatPercent, materialVolumeParts } from '../../domain/units';
+import { getLocale, t, type Locale } from '../../i18n';
+import { materialName as localizedMaterialName } from '../../i18n/domain';
 import { computeAxleState, maxLegalFill, type MassPoint } from '../../physics';
 
 /** One bulk compartment (tank compartment or dump body) with the fill(s) placed in it (more than one is a hard violation). */
@@ -25,10 +27,12 @@ export interface CompartmentRow {
 export const bulkState = (v: Vehicle): MaterialState => (v.bulk?.kind === 'tipper' ? 'solid' : 'liquid');
 
 /** "Tank compartments" or "Dump body". */
-export const bulkTitle = (v: Vehicle): string => (v.bulk?.kind === 'tipper' ? 'Dump body' : 'Tank compartments');
+export const bulkTitle = (v: Vehicle, locale: Locale = getLocale()): string =>
+  t(v.bulk?.kind === 'tipper' ? 'bulk.titleTipper' : 'bulk.titleTank', undefined, locale);
 
 /** Reference end for COG readouts: "tank front", "body front" or "front wall". */
-export const frontLabel = (v: Vehicle): string => (v.bulk ? (v.bulk.kind === 'tipper' ? 'body front' : 'tank front') : 'front wall');
+export const frontLabel = (v: Vehicle, locale: Locale = getLocale()): string =>
+  t(v.bulk ? (v.bulk.kind === 'tipper' ? 'bulk.frontTipper' : 'bulk.frontTank') : 'bulk.frontWall', undefined, locale);
 
 /** Material state of a unit (liquid when it carries no material). */
 export const unitState = (u: Pick<CargoUnit, 'spec'>): MaterialState => u.spec.material?.state ?? 'liquid';
@@ -49,40 +53,43 @@ export function volumePair(litres: number, capacityL: number, state: MaterialSta
   return `${bulkVolumeValue(litres, state, sys)} / ${formatBulkVolume(capacityL, state, sys)}`;
 }
 
-const materialName = (u: CargoUnit): string => u.spec.material?.name ?? u.spec.name;
+const materialName = (u: CargoUnit, locale: Locale = getLocale()): string =>
+  u.spec.material ? localizedMaterialName(u.spec.material.materialId, u.spec.material.name, locale) : u.spec.name;
 
 /** "Diesel 7,700 L · Stop 1" / "Sand (wet) 10.0 m³ · Stop 1" */
-export function bulkLabel(u: CargoUnit, sys: UnitSystem): string {
-  return `${materialName(u)} ${formatBulkVolume(unitLitres(u), unitState(u), sys)} · Stop ${u.stopSeq}`;
+export function bulkLabel(u: CargoUnit, sys: UnitSystem, locale: Locale = getLocale()): string {
+  return t('bulk.labelFormat', { name: materialName(u, locale), vol: formatBulkVolume(unitLitres(u), unitState(u), sys), seq: u.stopSeq }, locale);
 }
 
 /** Load instruction: "Fill C2 with Gasoline 5,800 L (97 % full)" or "Load Sand (wet) 10.0 m³ into the body (62 % full)". */
-export function fillInstruction(v: Vehicle, u: CargoUnit, compartmentId: string | undefined, sys: UnitSystem): string {
+export function fillInstruction(v: Vehicle, u: CargoUnit, compartmentId: string | undefined, sys: UnitSystem, locale: Locale = getLocale()): string {
   const c = compartmentOf(v, compartmentId);
-  const what = `${materialName(u)} ${formatBulkVolume(unitLitres(u), unitState(u), sys)}`;
-  const pct = c ? ` (${formatPercent(compartmentFill(u.spec, c))} full)` : '';
-  if (v.bulk?.kind === 'tipper') return `Load ${what} into the body${pct}`;
-  return c ? `Fill ${c.label} with ${what}${pct}` : `Fill ${what}`;
+  const what = `${materialName(u, locale)} ${formatBulkVolume(unitLitres(u), unitState(u), sys)}`;
+  const pct = c ? t('bulk.fillPctSuffix', { pct: formatPercent(compartmentFill(u.spec, c)) }, locale) : '';
+  if (v.bulk?.kind === 'tipper') return t('bulk.fillTipper', { what, pct }, locale);
+  return c ? t('bulk.fillTank', { label: c.label, what, pct }, locale) : t('bulk.fillPlain', { what }, locale);
 }
 
 /** Unload instruction: "Discharge C1 · Diesel 7,700 L at Stop 1" or "Tip the body at Stop 1 · Sand (wet) 10.0 m³". */
-export function dischargeInstruction(plan: Plan, u: CargoUnit, sys: UnitSystem): string {
+export function dischargeInstruction(plan: Plan, u: CargoUnit, sys: UnitSystem, locale: Locale = getLocale()): string {
   const p = plan.placements[u.id];
   const v = plan.vehicles.find((x) => x.id === p?.vehicleId);
-  const what = `${materialName(u)} ${formatBulkVolume(unitLitres(u), unitState(u), sys)}`;
-  if (v?.bulk?.kind === 'tipper') return `Tip the body at Stop ${u.stopSeq} · ${what}`;
+  const what = `${materialName(u, locale)} ${formatBulkVolume(unitLitres(u), unitState(u), sys)}`;
+  if (v?.bulk?.kind === 'tipper') return t('bulk.dischargeTipper', { seq: u.stopSeq, what }, locale);
   const c = v ? compartmentOf(v, p?.compartmentId) : undefined;
-  return `Discharge ${c ? `${c.label} · ` : ''}${what} at Stop ${u.stopSeq}`;
+  return t('bulk.dischargeTank', { label: c ? `${c.label} · ` : '', what, seq: u.stopSeq }, locale);
 }
 
 /** Total capacity of a bulk vehicle's compartments, litres. */
 export const bulkCapacityL = (v: Vehicle): number => v.bulk?.compartments.reduce((sum, c) => sum + c.capacityL, 0) ?? 0;
 
 /** "32,000 L · 5 compartments" for tankers, "16.0 m³ body" for tippers. */
-export function bulkSummary(v: Vehicle, sys: UnitSystem): string {
+export function bulkSummary(v: Vehicle, sys: UnitSystem, locale: Locale = getLocale()): string {
   const n = v.bulk?.compartments.length ?? 0;
   const cap = formatBulkVolume(bulkCapacityL(v), bulkState(v), sys);
-  return v.bulk?.kind === 'tipper' ? `${cap} body` : `${cap} · ${n} compartment${n === 1 ? '' : 's'}`;
+  return v.bulk?.kind === 'tipper'
+    ? t('bulk.summaryTipper', { cap }, locale)
+    : t(n === 1 ? 'bulk.summaryTank' : 'bulk.summaryTankPlural', { cap, n }, locale);
 }
 
 /**

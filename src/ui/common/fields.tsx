@@ -1,6 +1,7 @@
 import { useId, useState, type InputHTMLAttributes, type ReactNode, type SelectHTMLAttributes } from 'react';
 import type { MaterialState, UnitSystem } from '../../domain/types';
 import { fromKg, fromMetres, kgToLb, L_PER_CU_YD, L_PER_US_GAL, M_PER_FT, parseNumber, toKg, toMetres, type LengthUnit, type WeightUnit, LENGTH_UNITS, WEIGHT_UNITS } from '../../domain/units';
+import { useI18n } from '../../i18n';
 
 export const inputClass =
   'h-9 w-full rounded-lg border border-line bg-card px-2.5 text-sm text-ink placeholder:text-muted focus:border-accent focus:outline-none focus:ring-2 focus:ring-accent/25 disabled:bg-canvas disabled:text-muted';
@@ -148,6 +149,7 @@ export function LengthInput({
   min = 0,
   ...rest
 }: { metres: number; onChange: (metres: number) => void; unit: LengthUnit; onUnitChange?: (unit: LengthUnit) => void; min?: number } & Omit<NumberInputProps, 'value' | 'onChange' | 'suffix' | 'min'>) {
+  const { t } = useI18n();
   const input = (
     <NumberInput value={fromMetres(metres, unit)} onChange={(n) => onChange(toMetres(n, unit))} digits={LENGTH_INPUT_DIGITS[unit]} min={min} suffix={onUnitChange ? undefined : unit} {...rest} />
   );
@@ -156,7 +158,7 @@ export function LengthInput({
     <div className="flex gap-1">
       <div className="min-w-0 flex-1">{input}</div>
       <div className="w-[4.5rem] shrink-0">
-        <Select value={unit} onChange={onUnitChange} options={LENGTH_UNITS.map((u) => ({ value: u, label: u }))} aria-label="Length unit" />
+        <Select value={unit} onChange={onUnitChange} options={LENGTH_UNITS.map((u) => ({ value: u, label: u }))} aria-label={t('itemEd.length')} />
       </div>
     </div>
   );
@@ -171,13 +173,14 @@ export function WeightInput({
   min = 0,
   ...rest
 }: { kg: number; onChange: (kg: number) => void; unit: WeightUnit; onUnitChange?: (unit: WeightUnit) => void; min?: number } & Omit<NumberInputProps, 'value' | 'onChange' | 'suffix' | 'min'>) {
+  const { t } = useI18n();
   const input = <NumberInput value={fromKg(kg, unit)} onChange={(n) => onChange(toKg(n, unit))} digits={WEIGHT_INPUT_DIGITS[unit]} min={min} suffix={onUnitChange ? undefined : unit} {...rest} />;
   if (!onUnitChange) return input;
   return (
     <div className="flex gap-1">
       <div className="min-w-0 flex-1">{input}</div>
       <div className="w-[4.5rem] shrink-0">
-        <Select value={unit} onChange={onUnitChange} options={WEIGHT_UNITS.map((u) => ({ value: u, label: u }))} aria-label="Weight unit" />
+        <Select value={unit} onChange={onUnitChange} options={WEIGHT_UNITS.map((u) => ({ value: u, label: u }))} aria-label={t('table.col.weight')} />
       </div>
     </div>
   );

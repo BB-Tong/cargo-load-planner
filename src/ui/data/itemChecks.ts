@@ -4,6 +4,8 @@ import { materialWeightKg, maxFillPct, needsPressureTank } from '../../domain/ma
 import { createVehicle, VEHICLE_PRESETS } from '../../domain/presets';
 import type { BulkKind, CargoLine, Compartment, ItemSpec, MaterialContents, MaterialState, Plan, PlanSettings, Vehicle } from '../../domain/types';
 import { formatMaterialVolume } from '../../domain/units';
+import { getLocale, t, type Locale } from '../../i18n';
+import { translateLimitLabel } from '../../i18n/domain';
 import { maxLegalFill, type MassPoint } from '../../physics';
 import { evaluatePlan } from '../../state/evaluate';
 
@@ -67,33 +69,52 @@ export function splitLegalLoads(volumeL: number, legalL: number): { count: numbe
 }
 
 /** Tanker check for a liquid fill: pressure, compartment size × max fill, food grade, insulation and payload. */
-function fitTank(spec: ItemSpec, m: MaterialContents, v: Vehicle, settings: PlanSettings): VehicleFit {
+function fitTank(spec: ItemSpec, m: MaterialContents, v: Vehicle, settings: PlanSettings, locale: Locale): VehicleFit {
   const base = { id: v.id, name: v.name };
   const bulk = v.bulk!;
   const pressure = needsPressureTank(m.materialId);
-  if (pressure && !bulk.pressurised) return { ...base, fits: false, reason: 'needs a pressurised tank' };
-  if (!pressure && bulk.pressurised) return { ...base, fits: false, reason: 'pressure tank: liquefied gas only' };
+  if (pressure && !bulk.pressurised) return { ...base, fits: false, reason: t('check.fit.needsPressure', undefined, locale) };
+  if (!pressure && bulk.pressurised) return { ...base, fits: false, reason: t('check.fit.pressureOnly', undefined, locale) };
   const pct = maxFillPct(m.materialId, m.state) / 100;
   const large = bulk.compartments.filter((c) => m.volumeL <= c.capacityL * pct + EPS);
   if (!large.length) {
     const biggest = Math.max(0, ...bulk.compartments.map((c) => c.capacityL));
-    return { ...base, fits: false, reason: `no compartment large enough (max ${formatMaterialVolume(biggest * pct, 'liquid', settings.units, 0)} per fill)` };
+    return {
+      ...base,
+      fits: false,
+      reason: t('check.fit.noCompLarge', { vol: formatMaterialVolume(biggest * pct, 'liquid', settings.units, 0) }, locale),
+    };
   }
-  if (spec.isFood && !bulk.foodGrade) return { ...base, fits: false, reason: 'needs a food-grade tank' };
-  if (spec.temp !== 'ambient' && !bulk.insulated) return { ...base, fits: false, reason: 'needs an insulated tank' };
-  if (spec.weightKg > v.payloadKg) return { ...base, fits: false, reason: 'heavier than the payload' };
+  if (spec.isFood && !bulk.foodGrade) return { ...base, fits: false, reason: t('check.fit.needsFood', undefined, locale) };
+  if (spec.temp !== 'ambient' && !bulk.insulated) return { ...base, fits: false, reason: t('check.fit.needsInsulated', undefined, locale) };
+  if (spec.weightKg > v.payloadKg) return { ...base, fits: false, reason: t('check.fit.heavierPayload', undefined, locale) };
   return { ...base, fits: true, detail: large.map((c) => c.label).join(', ') };
 }
 
 /** Dump-truck check for a dry-bulk load: struck body capacity and the legal maximum from the axle / payload / gross limits. */
-function fitTipper(m: MaterialContents, v: Vehicle, settings: PlanSettings): VehicleFit {
+function fitTipper(m: MaterialContents, v: Vehicle, settings: PlanSettings, locale: Locale): VehicleFit {
   const base = { id: v.id, name: v.name };
   const legal = bestLegalFill(v, m);
-  if (!legal) return { ...base, fits: false, reason: 'no dump body' };
-  const detail = `legal max ${formatMaterialVolume(legal.litres, 'solid', settings.units, 1)} (${legal.limitedBy.toLowerCase()})`;
+  if (!legal) return { ...base, fits: false, reason: t('check.fit.noDumpBody', undefined, locale) };
+  const limitText = translateLimitLabel(legal.limitedBy, locale);
+  const detail = t(
+    'check.fit.legalMaxDetail',
+    {
+      vol: formatMaterialVolume(legal.litres, 'solid', settings.units, 1),
+      limit: locale === 'en' ? limitText.toLowerCase() : limitText,
+    },
+    locale,
+  );
   const capacity = (legal.compartment.capacityL * maxFillPct(m.materialId, m.state)) / 100;
-  if (m.volumeL > capacity + EPS) return { ...base, fits: false, detail, reason: `body too small (${formatMaterialVolume(capacity, 'solid', settings.units, 1)} level full)` };
-  if (m.volumeL > legal.litres + EPS) return { ...base, fits: false, detail, reason: 'overloaded' };
+  if (m.volumeL > capacity + EPS) {
+    return {
+      ...base,
+      fits: false,
+      detail,
+      reason: t('check.fit.bodyTooSmall', { vol: formatMaterialVolume(capacity, 'solid', settings.units, 1) }, locale),
+    };
+  }
+  if (m.volumeL > legal.litres + EPS) return { ...base, fits: false, detail, reason: t('check.fit.overloaded', undefined, locale) };
   return { ...base, fits: true, detail };
 }
 
@@ -101,15 +122,15 @@ function fitTipper(m: MaterialContents, v: Vehicle, settings: PlanSettings): Veh
  * Whether one unit can ride in a vehicle. Bulk fills: a matching tank compartment or dump body holds it
  * legally. Other units: fits the cargo space (and the door, for rear-only vehicles) in some allowed orientation.
  */
-export function fitVehicle(spec: ItemSpec, v: Vehicle, settings: PlanSettings): VehicleFit {
+export function fitVehicle(spec: ItemSpec, v: Vehicle, settings: PlanSettings, locale: Locale = getLocale()): VehicleFit {
   const base = { id: v.id, name: v.name };
   if (isBulk(spec)) {
     const m = spec.material;
-    if (!m) return { ...base, fits: false, reason: 'no material' };
-    if (!vehicleSuits(spec, v)) return { ...base, fits: false, reason: m.state === 'liquid' ? 'not a tanker' : 'not a dump truck' };
-    return m.state === 'liquid' ? fitTank(spec, m, v, settings) : fitTipper(m, v, settings);
+    if (!m) return { ...base, fits: false, reason: t('check.fit.noMaterial', undefined, locale) };
+    if (!vehicleSuits(spec, v)) return { ...base, fits: false, reason: t(m.state === 'liquid' ? 'check.fit.notTanker' : 'check.fit.notTipper', undefined, locale) };
+    return m.state === 'liquid' ? fitTank(spec, m, v, settings, locale) : fitTipper(m, v, settings, locale);
   }
-  if (v.bulk) return { ...base, fits: false, reason: v.bulk.kind === 'tank' ? 'tankers carry bulk liquids only' : 'dump trucks carry loose bulk only' };
+  if (v.bulk) return { ...base, fits: false, reason: t(v.bulk.kind === 'tank' ? 'check.fit.tankersOnly' : 'check.fit.tippersOnly', undefined, locale) };
   const maxH = usableHeight(v, settings);
   let space = false;
   let door = false;
@@ -122,10 +143,10 @@ export function fitVehicle(spec: ItemSpec, v: Vehicle, settings: PlanSettings): 
       break;
     }
   }
-  if (!space) return { ...base, fits: false, reason: 'too large for the cargo space' };
-  if (!door) return { ...base, fits: false, reason: 'does not pass the door' };
-  if (spec.weightKg > v.payloadKg) return { ...base, fits: false, reason: 'heavier than the payload' };
-  if (spec.temp !== 'ambient' && !v.tempControlled) return { ...base, fits: true, reason: 'no temperature control' };
+  if (!space) return { ...base, fits: false, reason: t('check.fit.tooLarge', undefined, locale) };
+  if (!door) return { ...base, fits: false, reason: t('check.fit.door', undefined, locale) };
+  if (spec.weightKg > v.payloadKg) return { ...base, fits: false, reason: t('check.fit.heavierPayload', undefined, locale) };
+  if (spec.temp !== 'ambient' && !v.tempControlled) return { ...base, fits: true, reason: t('check.fit.noTemp', undefined, locale) };
   return { ...base, fits: true };
 }
 
@@ -146,7 +167,7 @@ export interface Derived {
   presetFits: VehicleFit[];
 }
 
-export function deriveItem(spec: ItemSpec, plan: Plan): Derived {
+export function deriveItem(spec: ItemSpec, plan: Plan, locale: Locale = getLocale()): Derived {
   const bulk = isBulk(spec);
   const relevant = (v: Vehicle) => vehicleSuits(spec, v);
   const volume = bulk ? (spec.material?.volumeL ?? 0) / 1000 : volumeOf(spec.dims);
@@ -156,10 +177,10 @@ export function deriveItem(spec: ItemSpec, plan: Plan): Derived {
     density: volume > 0 ? spec.weightKg / volume : Number.NaN,
     footprint,
     ldm: loadingMetres(footprint),
-    planFits: plan.vehicles.filter(relevant).map((v) => fitVehicle(spec, v, plan.settings)),
+    planFits: plan.vehicles.filter(relevant).map((v) => fitVehicle(spec, v, plan.settings, locale)),
     presetFits: presetVehicleList()
       .filter(relevant)
-      .map((v) => fitVehicle(spec, v, plan.settings)),
+      .map((v) => fitVehicle(spec, v, plan.settings, locale)),
   };
 }
 
@@ -198,7 +219,7 @@ function overloadSplit(m: MaterialContents, trucks: Vehicle[]): { count: number;
 }
 
 /** Validation of an item-editor draft against the plan's vehicles, the vehicle presets and settings. */
-export function checkDraft(draft: LineDraft, plan: Plan, derived: Derived): DraftIssues {
+export function checkDraft(draft: LineDraft, plan: Plan, derived: Derived, locale: Locale = getLocale()): DraftIssues {
   const { spec } = draft;
   const sys = plan.settings.units;
   const bulk = isBulk(spec);
@@ -206,39 +227,41 @@ export function checkDraft(draft: LineDraft, plan: Plan, derived: Derived): Draf
   const blocking: string[] = [];
   const warnings: string[] = [];
 
-  if (!spec.name.trim()) errors.name = 'Name is required';
+  if (!spec.name.trim()) errors.name = t('check.draft.nameReq', undefined, locale);
   if (!bulk) {
-    if (!(spec.dims.l > 0 && spec.dims.w > 0 && spec.dims.h > 0)) errors.dims = 'All dimensions must be positive';
-    else if (spec.palletHeight < 0 || spec.palletHeight >= spec.dims.h) errors.palletHeight = 'Pallet height must be below the total height';
-    if (!(Number.isInteger(spec.maxStackLayers) && spec.maxStackLayers >= 1)) errors.maxStackLayers = 'At least 1 layer';
+    if (!(spec.dims.l > 0 && spec.dims.w > 0 && spec.dims.h > 0)) errors.dims = t('check.draft.dimsPos', undefined, locale);
+    else if (spec.palletHeight < 0 || spec.palletHeight >= spec.dims.h) errors.palletHeight = t('check.draft.palletBelow', undefined, locale);
+    if (!(Number.isInteger(spec.maxStackLayers) && spec.maxStackLayers >= 1)) errors.maxStackLayers = t('check.draft.layersMin', undefined, locale);
     const c = spec.cogOffset;
     if (Math.abs(c.x) > spec.dims.l / 2 + EPS || Math.abs(c.y) > spec.dims.w / 2 + EPS || Math.abs(c.z) > spec.dims.h / 2 + EPS) {
-      errors.cog = 'COG offset must stay inside the unit (± half of each dimension)';
+      errors.cog = t('check.draft.cogInside', undefined, locale);
     }
   }
-  if (!(spec.weightKg > 0)) errors.weight = 'Weight must be positive';
-  if (!(Number.isInteger(draft.quantity) && draft.quantity >= 1)) errors.quantity = 'Quantity must be a whole number ≥ 1';
+  if (!(spec.weightKg > 0)) errors.weight = t('check.draft.weightPos', undefined, locale);
+  if (!(Number.isInteger(draft.quantity) && draft.quantity >= 1)) errors.quantity = t('check.draft.qtyMin', undefined, locale);
   if (spec.hazmat) {
-    if (!UN_PATTERN.test(spec.hazmat.unNumber)) errors.unNumber = 'Format UN0000';
-    if (!spec.hazmat.hazClass) errors.hazClass = 'Choose a class';
+    if (!UN_PATTERN.test(spec.hazmat.unNumber)) errors.unNumber = t('check.draft.unFormat', undefined, locale);
+    if (!spec.hazmat.hazClass) errors.hazClass = t('check.draft.chooseClass', undefined, locale);
   }
-  if (!plan.stops.some((s) => s.id === draft.stopId)) errors.stop = 'Choose a delivery stop';
+  if (!plan.stops.some((s) => s.id === draft.stopId)) errors.stop = t('check.draft.chooseStop', undefined, locale);
   if (draft.timeWindow) {
     const { from, to } = draft.timeWindow;
-    if (!TIME_PATTERN.test(from) || !TIME_PATTERN.test(to)) errors.timeWindow = 'Use HH:MM';
-    else if (from >= to) errors.timeWindow = 'Window must end after it starts';
+    if (!TIME_PATTERN.test(from) || !TIME_PATTERN.test(to)) errors.timeWindow = t('check.draft.timeFormat', undefined, locale);
+    else if (from >= to) errors.timeWindow = t('check.draft.timeOrder', undefined, locale);
   }
 
   const m = spec.material;
   if (m) {
-    if (!m.name.trim()) errors.materialName = 'Name the material';
-    if (!(m.densityKgPerL > 0)) errors.density = 'Density must be positive';
-    if (!(m.volumeL > 0)) errors.volume = 'Volume must be positive';
+    if (!m.name.trim()) errors.materialName = t('check.draft.matName', undefined, locale);
+    if (!(m.densityKgPerL > 0)) errors.density = t('check.draft.densityPos', undefined, locale);
+    if (!(m.volumeL > 0)) errors.volume = t('check.draft.volPos', undefined, locale);
     const cap = bulk ? undefined : containerCapacityL(spec);
     if (cap && m.volumeL > 0) {
       const pct = maxFillPct(m.materialId, m.state);
-      if (m.volumeL > cap + EPS) errors.volume = `Exceeds the container capacity of ${formatMaterialVolume(cap, m.state, sys)}`;
-      else if (m.volumeL > (cap * pct) / 100 + EPS) warnings.push(`Above the ${pct} % max fill (${formatMaterialVolume((cap * pct) / 100, m.state, sys)}): leave room for thermal expansion`);
+      if (m.volumeL > cap + EPS) errors.volume = t('check.draft.exceedsCap', { cap: formatMaterialVolume(cap, m.state, sys) }, locale);
+      else if (m.volumeL > (cap * pct) / 100 + EPS) {
+        warnings.push(t('check.draft.aboveMaxFill', { pct, max: formatMaterialVolume((cap * pct) / 100, m.state, sys) }, locale));
+      }
     }
   }
 
@@ -249,22 +272,37 @@ export function checkDraft(draft: LineDraft, plan: Plan, derived: Derived): Draf
       // Dry bulk is order data: an over-limit load is split into legal loads rather than refused.
       const planTrucks = plan.vehicles.filter((v) => vehicleSuits(spec, v));
       const split = planOk ? null : overloadSplit(m, planTrucks.length ? planTrucks : presetVehicleList().filter((v) => vehicleSuits(spec, v)));
-      if (split) warnings.push(`Overloads every dump truck${planTrucks.length ? ' in this plan' : ''}; split into ${split.count} loads of ${formatMaterialVolume(split.volumeL, 'solid', sys, 1)}`);
-      else if (!planOk && !planTrucks.length) warnings.push('Needs a dump truck: add one that can carry it');
+      if (split) {
+        warnings.push(
+          t(
+            'check.draft.overloadsTippers',
+            {
+              inPlan: planTrucks.length ? t('check.draft.inThisPlan', undefined, locale) : '',
+              count: split.count,
+              vol: formatMaterialVolume(split.volumeL, 'solid', sys, 1),
+            },
+            locale,
+          ),
+        );
+      } else if (!planOk && !planTrucks.length) warnings.push(t('check.draft.needsTipper', undefined, locale));
     } else if (bulk) {
-      if (!planOk && !presetOk) blocking.push('Fits no tanker: no compartment of a plan vehicle or tanker preset can hold this fill');
-      else if (!planOk && !derived.planFits.length) warnings.push('Needs a tanker: add a tanker vehicle that can carry it');
+      if (!planOk && !presetOk) blocking.push(t('check.draft.fitsNoTanker', undefined, locale));
+      else if (!planOk && !derived.planFits.length) warnings.push(t('check.draft.needsTanker', undefined, locale));
       else if (!planOk) {
         for (const reason of new Set(derived.planFits.map((f) => f.reason ?? ''))) {
-          warnings.push(reason.startsWith('needs') ? capitalise(reason) : `No tanker in this plan can carry it: ${reason}`);
+          const isNeeds =
+            reason === t('check.fit.needsFood', undefined, locale) ||
+            reason === t('check.fit.needsInsulated', undefined, locale) ||
+            reason === t('check.fit.needsPressure', undefined, locale);
+          warnings.push(isNeeds ? (locale === 'en' ? capitalise(reason) : reason) : t('check.draft.noTankerInPlan', { reason }, locale));
         }
       }
     } else {
-      if (!planOk && !presetOk) blocking.push('Fits no vehicle or door: no plan vehicle and no preset can carry it');
-      else if (!planOk) warnings.push('Fits no vehicle in this plan; add a vehicle that can carry it');
-      if (Number.isFinite(derived.density) && derived.density < 10) warnings.push('Implausibly low density (< 10 kg/m³): check dimensions and weight');
-      if (Number.isFinite(derived.density) && derived.density > 8000) warnings.push('Implausibly high density (> 8,000 kg/m³): check dimensions and weight');
-      if (spec.weightKg > plan.settings.forkliftCapacityKg) warnings.push('Heavier than the forklift capacity: needs special lifting equipment');
+      if (!planOk && !presetOk) blocking.push(t('check.draft.fitsNoVehicle', undefined, locale));
+      else if (!planOk) warnings.push(t('check.draft.fitsNoPlanVehicle', undefined, locale));
+      if (Number.isFinite(derived.density) && derived.density < 10) warnings.push(t('check.draft.lowDensity', undefined, locale));
+      if (Number.isFinite(derived.density) && derived.density > 8000) warnings.push(t('check.draft.highDensity', undefined, locale));
+      if (spec.weightKg > plan.settings.forkliftCapacityKg) warnings.push(t('check.draft.forkliftWarn', undefined, locale));
     }
   }
   return { errors, blocking, warnings };
@@ -288,7 +326,7 @@ export interface SplitAdvice {
  * compartment it is placed in (with the rest of that vehicle's cargo), or of the best matching plan vehicle
  * when unplaced. Null when the fill is legal or no matching vehicle exists.
  */
-export function splitAdvice(plan: Plan, line: CargoLine): SplitAdvice | null {
+export function splitAdvice(plan: Plan, line: CargoLine, locale: Locale = getLocale()): SplitAdvice | null {
   const m = line.spec.material;
   if (!isBulk(line.spec) || !m || !(m.volumeL > 0) || !(m.densityKgPerL > 0)) return null;
   const placed = Object.values(plan.placements).find((p) => lineIdOfUnit(p.unitId) === line.id && p.compartmentId);
@@ -297,7 +335,7 @@ export function splitAdvice(plan: Plan, line: CargoLine): SplitAdvice | null {
     const v = plan.vehicles.find((x) => x.id === placed.vehicleId);
     const c = v?.bulk?.compartments.find((x) => x.id === placed.compartmentId);
     if (v && c) {
-      const others = evaluatePlan(plan).byVehicle[v.id]?.points.filter((p) => p.id !== placed.unitId) ?? [];
+      const others = evaluatePlan(plan, locale).byVehicle[v.id]?.points.filter((p) => p.id !== placed.unitId) ?? [];
       legal = { ...maxLegalFill(v, others, c, m), vehicle: v };
     }
   } else {
@@ -324,23 +362,28 @@ export interface BulkCardDefault {
  * the template volume capped at the largest legal fill of its free compartments (maxLegalFill with the
  * cargo already aboard); otherwise the template volume with the reason it does not fit.
  */
-export function bulkCardDefault(plan: Plan, vehicle: Vehicle, spec: ItemSpec): BulkCardDefault {
+export function bulkCardDefault(plan: Plan, vehicle: Vehicle, spec: ItemSpec, locale: Locale = getLocale()): BulkCardDefault {
   const m = spec.material;
   const volumeL = m?.volumeL ?? 0;
   if (!m || !isBulk(spec)) return { volumeL };
-  if (!vehicleSuits(spec, vehicle)) return { volumeL, problem: m.state === 'solid' ? 'Needs a dump truck' : 'Needs a tanker' };
+  if (!vehicleSuits(spec, vehicle)) {
+    return { volumeL, problem: t(m.state === 'solid' ? 'check.card.needsTipper' : 'check.card.needsTanker', undefined, locale) };
+  }
   // Compatibility (pressure, food grade, insulation) independent of size: check a 1-litre fill.
-  const compat = fitVehicle({ ...spec, weightKg: m.densityKgPerL, material: { ...m, volumeL: 1 } }, vehicle, plan.settings);
-  if (!compat.fits) return { volumeL, problem: capitalise(compat.reason ?? 'does not fit') };
+  const compat = fitVehicle({ ...spec, weightKg: m.densityKgPerL, material: { ...m, volumeL: 1 } }, vehicle, plan.settings, locale);
+  if (!compat.fits) return { volumeL, problem: locale === 'en' ? capitalise(compat.reason ?? 'does not fit') : (compat.reason ?? '') };
   const used = new Set(Object.values(plan.placements).filter((p) => p.vehicleId === vehicle.id && p.compartmentId).map((p) => p.compartmentId));
-  const others = evaluatePlan(plan).byVehicle[vehicle.id]?.points ?? [];
+  const others = evaluatePlan(plan, locale).byVehicle[vehicle.id]?.points ?? [];
   let best: BulkCardDefault['legal'];
   for (const c of vehicle.bulk!.compartments) {
     if (used.has(c.id)) continue;
     const fill = maxLegalFill(vehicle, others, c, m);
     if (!best || fill.litres > best.litres) best = { litres: fill.litres, limitedBy: fill.limitedBy, label: c.label, pctOfCapacity: (fill.litres / c.capacityL) * 100 };
   }
-  if (!best) return { volumeL, problem: 'No free compartment' };
-  if (best.litres < 1) return { volumeL, problem: `No legal room left (${best.limitedBy.toLowerCase()})` };
+  if (!best) return { volumeL, problem: t('check.card.noFreeComp', undefined, locale) };
+  if (best.litres < 1) {
+    const limitText = translateLimitLabel(best.limitedBy, locale);
+    return { volumeL, problem: t('check.card.noLegalRoom', { limit: locale === 'en' ? limitText.toLowerCase() : limitText }, locale) };
+  }
   return { volumeL: Math.min(volumeL, best.litres), legal: best };
 }

@@ -1,5 +1,7 @@
 import type { ReactNode } from 'react';
 import type { AxleStatus, UnitStatus } from '../../domain/types';
+import { useLocale } from '../../i18n';
+import { axleStatusLabel, unitStatusLabel } from '../../i18n/domain';
 
 export type ChipTone = 'ok' | 'warn' | 'bad' | 'info' | 'neutral' | 'accent';
 
@@ -20,29 +22,29 @@ export function Chip({ tone = 'neutral', children, className = '', title }: { to
   );
 }
 
-const AXLE_CHIP: Record<AxleStatus, [ChipTone, string]> = {
-  legal: ['ok', 'Legal'],
-  near: ['warn', 'Near limit'],
-  over: ['bad', 'Over limit'],
-  under: ['bad', 'Below minimum'],
+const AXLE_TONE: Record<AxleStatus, ChipTone> = {
+  legal: 'ok',
+  near: 'warn',
+  over: 'bad',
+  under: 'bad',
 };
 
 export function AxleStatusChip({ status }: { status: AxleStatus }) {
-  const [tone, text] = AXLE_CHIP[status];
-  return <Chip tone={tone}>{text}</Chip>;
+  const locale = useLocale();
+  return <Chip tone={AXLE_TONE[status]}>{axleStatusLabel(status, locale)}</Chip>;
 }
 
-const UNIT_CHIP: Record<UnitStatus, [ChipTone, string]> = {
-  planned: ['info', 'Planned'],
-  loaded: ['ok', 'Loaded'],
-  unplaced: ['neutral', 'Unplaced'],
-  check: ['bad', 'Check'],
-  urgent: ['accent', 'Urgent'],
+const UNIT_TONE: Record<UnitStatus, ChipTone> = {
+  planned: 'info',
+  loaded: 'ok',
+  unplaced: 'neutral',
+  check: 'bad',
+  urgent: 'accent',
 };
 
 export function UnitStatusChip({ status }: { status: UnitStatus }) {
-  const [tone, text] = UNIT_CHIP[status];
-  return <Chip tone={tone}>{text}</Chip>;
+  const locale = useLocale();
+  return <Chip tone={UNIT_TONE[status]}>{unitStatusLabel(status, locale)}</Chip>;
 }
 
 export function ColorDot({ color, size = 10, className = '' }: { color: string; size?: number; className?: string }) {

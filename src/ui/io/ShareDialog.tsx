@@ -1,6 +1,7 @@
 import { Check, Copy, ExternalLink, Link2, TriangleAlert } from 'lucide-react';
 import { useCallback, useMemo, useRef, useState } from 'react';
 import { formatNumber } from '../../domain/units';
+import { useI18n } from '../../i18n';
 import { buildShareUrl, SHARE_URL_WARN_LENGTH } from '../../io/share';
 import { useStore } from '../../state/store';
 import { Button } from '../common/Button';
@@ -24,6 +25,7 @@ async function copyText(text: string, input: HTMLInputElement | null): Promise<b
 
 /** Share link with the whole plan compressed into the URL hash. */
 export function ShareDialog() {
+  const { t } = useI18n();
   const plan = useStore((s) => s.plan);
   const closeDialog = useStore((s) => s.closeDialog);
   const toast = useStore((s) => s.toast);
@@ -40,50 +42,50 @@ export function ShareDialog() {
     if (ok) {
       setCopied(true);
       window.setTimeout(() => setCopied(false), 2000);
-    } else toast('Could not copy automatically; select the link and copy it manually.', 'error');
+    } else toast(t('share.copyFail'), 'error');
   };
 
   return (
     <Modal
       open
       icon={<Link2 />}
-      title="Share link"
+      title={t('share.title')}
       onClose={close}
       footer={
         <>
           <a href={url} target="_blank" rel="noreferrer" className="mr-auto inline-flex items-center gap-1.5 text-xs font-medium text-info hover:underline">
-            <ExternalLink className="h-3.5 w-3.5" /> Open in a new tab
+            <ExternalLink className="h-3.5 w-3.5" /> {t('share.openNewTab')}
           </a>
-          <Button onClick={close}>Done</Button>
+          <Button onClick={close}>{t('common.done')}</Button>
         </>
       }
     >
       <div className="flex flex-col gap-3">
-        <p className="text-sm text-ink-soft">
-          Anyone with this link opens a copy of <span className="font-medium text-ink">{plan.name}</span> as it is now: vehicles, items, placements and settings. Later edits are not
-          synced; share a new link after changing the plan.
-        </p>
+        <p className="text-sm text-ink-soft">{t('share.desc', { name: plan.name })}</p>
         <div className="flex gap-2">
           <input
             ref={input}
             readOnly
             value={url}
             onFocus={(e) => e.currentTarget.select()}
-            aria-label="Share link"
+            aria-label={t('share.title')}
             className={`${inputClass} font-mono text-xs`}
           />
           <Button variant="primary" icon={copied ? <Check className="h-4 w-4" /> : <Copy className="h-4 w-4" />} onClick={() => void copy()}>
-            {copied ? 'Copied' : 'Copy'}
+            {copied ? t('common.copied') : t('common.copy')}
           </Button>
         </div>
         <p className="text-xs text-muted num">
-          Link length {kb(url.length)} · plan data {kb(jsonChars)}, compressed by {formatNumber((1 - url.length / jsonChars) * 100, 0)} %
+          {t('share.lengthLine', {
+            linkKb: kb(url.length),
+            jsonKb: kb(jsonChars),
+            pct: formatNumber((1 - url.length / jsonChars) * 100, 0),
+          })}
         </p>
         {long && (
           <p className="flex items-start gap-2 rounded-lg bg-warn-soft px-3 py-2 text-xs text-warn">
             <TriangleAlert className="mt-px h-3.5 w-3.5 shrink-0" />
-            This link is longer than about {kb(SHARE_URL_WARN_LENGTH)}. Some chat apps, mail clients and browsers truncate long links; for large plans export the plan as JSON and send the
-            file instead.
+            {t('share.longWarn', { maxKb: kb(SHARE_URL_WARN_LENGTH) })}
           </p>
         )}
       </div>

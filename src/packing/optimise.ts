@@ -6,6 +6,8 @@
  */
 import { allowedOrientations, expandUnits, isBulk, orientedSize } from '../domain/geometry';
 import type { Id, Placement, TempZone, Vehicle } from '../domain/types';
+import { getLocale, t, type Locale } from '../i18n';
+import { tempLabel } from '../i18n/domain';
 import { planIndex } from '../rules/context';
 import { hardViolations } from '../rules/checkPlan';
 import { hazmatIssue, usableHeight } from '../rules/geometry';
@@ -45,6 +47,7 @@ function cloneGenome(g: Genome): Genome {
  */
 export function optimise(req: OptimiseRequest, onProgress?: (fraction: number) => void): OptimiseResult {
   const t0 = performance.now();
+  const locale = req.locale ?? getLocale();
   const { plan } = req;
   const { vehicles: byId } = planIndex(plan);
   const involved = new Set(req.vehicleIds);
@@ -64,7 +67,7 @@ export function optimise(req: OptimiseRequest, onProgress?: (fraction: number) =
   const result: OptimiseResult = { placements: {}, zones: {}, sliders: {}, unplaced: [], moved: 0, score: 0, iterations: 0, ms: 0 };
   if (carriers.length || bulk.length) {
     const fixedIds = new Set(Object.values(plan.placements).flatMap((p) => (involved.has(p.vehicleId) && !movableIds.has(p.unitId) ? [p.unitId] : [])));
-    const fillsResult = assignBulk(plan, carriers, bulk, fixedIds, { keepExisting: req.keepExisting, maxIterations: req.maxIterations, deadline: t0 + req.timeBudgetMs });
+    const fillsResult = assignBulk(plan, carriers, bulk, fixedIds, { keepExisting: req.keepExisting, maxIterations: req.maxIterations, deadline: t0 + req.timeBudgetMs, locale });
     Object.assign(result.placements, fillsResult.placements);
     result.unplaced.push(...fillsResult.unplaced);
     result.moved += fillsResult.moved;
@@ -85,7 +88,16 @@ export function optimise(req: OptimiseRequest, onProgress?: (fraction: number) =
     result.iterations += boxes.iterations;
   } else {
     for (const u of floorUnits) {
-      result.unplaced.push({ unitId: u.id, reason: !carriers.length ? 'No vehicle selected' : carriers.every((v) => v.bulk?.kind === 'tank') ? 'A tanker only carries bulk liquid' : carriers.every((v) => v.bulk?.kind === 'tipper') ? 'A dump truck only carries bulk material' : 'Tankers and dump trucks carry only bulk material' });
+      result.unplaced.push({
+        unitId: u.id,
+        reason: !carriers.length
+          ? t('pack.noVehicleSelected', undefined, locale)
+          : carriers.every((v) => v.bulk?.kind === 'tank')
+            ? t('pack.tankersOnly', undefined, locale)
+            : carriers.every((v) => v.bulk?.kind === 'tipper')
+              ? t('pack.tippersOnly', undefined, locale)
+              : t('pack.bulkOnly', undefined, locale),
+      });
       if (plan.placements[u.id]) result.moved++;
     }
   }
@@ -156,7 +168,7 @@ function packFloors(req: OptimiseRequest, onProgress?: (fraction: number) => voi
     best = starts(null);
     if (pr.units.length) best = anneal(pr, best, rng, evaluate, schedule, hasTime);
   }
-  const result = finish(pr, best, iterations, t0);
+  const result = finish(pr, best, iterations, t0, req.locale ?? getLocale());
   onProgress?.(1);
   return result;
 }
@@ -301,7 +313,7 @@ function mutate(pr: Problem, cur: Evaluated, rng: () => number): Genome {
   return g;
 }
 
-function finish(pr: Problem, best: Evaluated, iterations: number, t0: number): OptimiseResult {
+function finish(pr: Problem, best: Evaluated, iterations: number, t0: number, locale: Locale): OptimiseResult {
   const { layout, sc } = best;
   const placed = [...layout.placed];
   const unplacedIdx = new Set(layout.unplaced);
@@ -330,7 +342,7 @@ function finish(pr: Problem, best: Evaluated, iterations: number, t0: number): O
   });
   const removed = new Set(layout.placed.flatMap((p, i) => (p && !placed[i] ? [p.unitId] : [])));
   const finalLayout: Layout = { ...layout, placed, unplaced: [...unplacedIdx] };
-  const unplaced = [...unplacedIdx].map((i) => ({ unitId: pr.units[i].id, reason: unplacedReason(pr, finalLayout, i, removed) }));
+  const unplaced = [...unplacedIdx].map((i) => ({ unitId: pr.units[i].id, reason: unplacedReason(pr, finalLayout, i, removed, locale) }));
   let moved = 0;
   pr.existing.forEach((p, i) => {
     const now = placed[i];
@@ -358,7 +370,7 @@ function hardOffenders(pr: Problem, placed: (Placement | null)[], zones: Record<
 }
 
 /** Why a unit could not be placed, judged against the final layout (ignoring units the final check removed). */
-function unplacedReason(pr: Problem, layout: Layout, i: number, removed: ReadonlySet<Id>): string {
+function unplacedReason(pr: Problem, layout: Layout, i: number, removed: ReadonlySet<Id>, locale: Locale): string {
   const u = pr.units[i];
   const { settings } = pr.plan;
   const tol = settings.overlapTolerance;
@@ -371,16 +383,16 @@ function unplacedReason(pr: Problem, layout: Layout, i: number, removed: Readonl
       return s.x <= v.cargo.l + tol && s.y <= v.cargo.w + tol && s.z <= h + 1e-6;
     });
   });
-  if (!cands.length) return 'Larger than the cargo space';
+  if (!cands.length) return t('pack.largerThanCargo', undefined, locale);
   cands = cands.filter((vi) => pr.orients[i][vi].length > 0);
-  if (!cands.length) return 'Does not fit through the door';
+  if (!cands.length) return t('pack.notFitDoor', undefined, locale);
   if (u.spec.temp !== 'ambient') {
     cands = cands.filter((vi) => layout.vehicles[vi].tempControlled);
-    if (!cands.length) return 'Needs temperature control';
+    if (!cands.length) return t('pack.needsTemp', undefined, locale);
   }
   const solidsOf = (vi: number) => layout.arrs[vi].solids.filter((s) => !removed.has(s.id));
   cands = cands.filter((vi) => solidsOf(vi).reduce((kg, s) => kg + s.kg, 0) + u.spec.weightKg <= capacityKg(layout.vehicles[vi]) + 1e-6);
-  if (!cands.length) return 'Too heavy for the remaining payload';
+  if (!cands.length) return t('pack.tooHeavyPayload', undefined, locale);
   if (u.spec.hazmat) {
     let conflict: string | null = null;
     const free = cands.filter((vi) => {
@@ -389,9 +401,12 @@ function unplacedReason(pr: Problem, layout: Layout, i: number, removed: Readonl
       conflict ??= other.label;
       return false;
     });
-    if (!free.length && conflict) return `Hazmat conflict with ${conflict}`;
+    if (!free.length && conflict) return t('pack.hazmatConflict', { other: conflict }, locale);
     cands = free;
   }
-  if (cands.every((vi) => layout.vehicles[vi].tempControlled)) return `No ${u.spec.temp} zone space left`;
-  return 'No space left';
+  if (cands.every((vi) => layout.vehicles[vi].tempControlled)) {
+    const temp = tempLabel(u.spec.temp, locale);
+    return t('pack.noZoneSpace', { temp: locale === 'en' ? temp.toLowerCase() : temp }, locale);
+  }
+  return t('pack.noSpaceLeft', undefined, locale);
 }

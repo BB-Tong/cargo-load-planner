@@ -1,6 +1,7 @@
 import { memo, useMemo } from "react";
 import { LineBasicMaterial, MeshStandardMaterial } from "three";
 import type { Customer, Stop, Vehicle } from "../domain/types";
+import { useI18n } from "../i18n";
 import { MATERIALS } from "./materials";
 import { boxEdgePoints, CBox, CCyl, CLines, FloorRect } from "./prims";
 import { LABEL_SPACE, type DockLayout, type StagingLane } from "./staging";
@@ -51,6 +52,7 @@ export const DockScene = memo(function DockScene({
   customers: Customer[];
   groundOnly?: boolean;
 }) {
+  const { t } = useI18n();
   const { l, w, h } = vehicle.cargo;
   const ground = -vehicle.deckHeight;
   const { wallX, floor } = dock;
@@ -175,7 +177,7 @@ export const DockScene = memo(function DockScene({
                 key={lane.stopId}
                 lane={lane}
                 color={customer?.color ?? "#9a968c"}
-                text={`Stop ${lane.stopSeq} · ${customer?.name ?? stop?.name ?? ""}`}
+                text={t("scene.laneLabel", { seq: lane.stopSeq, name: customer?.name ?? stop?.name ?? "" })}
               />
             );
           })}

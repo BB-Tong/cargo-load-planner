@@ -1,5 +1,6 @@
 import { formatNumber, formatWeight, fromKg, kgToLb, M_PER_FT, weightUnit } from '../../domain/units';
 import type { AxleStatus, Plan, Severity, UnitSystem } from '../../domain/types';
+import { getLocale, t, type Locale } from '../../i18n';
 import type { VehicleEval } from '../../state/evaluate';
 
 /** Tailwind background class of an axle bar per status. */
@@ -17,10 +18,14 @@ export const STATUS_COLOR: Record<AxleStatus, string> = {
 };
 
 export const SEVERITY_ORDER: Severity[] = ['error', 'warning', 'info'];
-export const SEVERITY_LABEL: Record<Severity, string> = { error: 'Errors', warning: 'Warnings', info: 'Notes' };
 
-/** "Depart" for stage 0, "After 2" for stage 2. */
-export const stageShort = (stage: number): string => (stage === 0 ? 'Depart' : `After ${stage}`);
+export function severityLabel(s: Severity, locale: Locale = getLocale()): string {
+  return t(s === 'error' ? 'common.errors' : s === 'warning' ? 'common.warnings' : 'common.notes', undefined, locale);
+}
+
+/** "Depart" / "出发" for stage 0, "After 2" / "第 2 站后" for stage 2. */
+export const stageShort = (stage: number, locale: Locale = getLocale()): string =>
+  stage === 0 ? t('stage.depart', undefined, locale) : t('stage.after', { n: stage }, locale);
 
 /** Concentrated floor load: metric "1,240 kg/m", imperial "833 lb/ft". */
 export function formatLinearLoad(kgPerM: number, sys: UnitSystem): string {
@@ -42,7 +47,10 @@ export function vehicleHealth(ve: VehicleEval): Health {
 }
 
 export const HEALTH_DOT: Record<Health, string> = { ok: 'bg-ok', warn: 'bg-warn', bad: 'bg-bad' };
-export const HEALTH_LABEL: Record<Health, string> = { ok: 'All checks pass', warn: 'Warnings', bad: 'Rules broken' };
+
+export function healthLabel(h: Health, locale: Locale = getLocale()): string {
+  return t(h === 'ok' ? 'vehicles.health.ok' : h === 'warn' ? 'vehicles.health.warn' : 'vehicles.health.bad', undefined, locale);
+}
 
 /** Customer colour per stop id. */
 export function stopColors(plan: Plan): Map<string, string> {
@@ -71,12 +79,20 @@ export function niceTicks(max: number, target = 5): number[] {
 /** Lower-case first letter for running text ("Drive tandem" -> "drive tandem"). */
 export const lowerFirst = (s: string): string => (s ? s[0].toLowerCase() + s.slice(1) : s);
 
+/** "1 fill", "3 fills" or localized count label for unit/fill/stop. */
+export function countKindLabel(n: number, kind: 'unit' | 'fill' | 'stop', locale: Locale = getLocale()): string {
+  const num = formatNumber(n, 0);
+  if (kind === 'unit') return `${num} ${t(n === 1 ? 'common.unit' : 'common.units', undefined, locale)}`;
+  if (kind === 'fill') return `${num} ${t(n === 1 ? 'common.fill' : 'common.fills', undefined, locale)}`;
+  return `${num} ${t(n === 1 ? 'common.stop' : 'common.stops', undefined, locale)}`;
+}
+
 /** "1 fill", "3 fills": the count with the noun in singular or plural. */
 export const countLabel = (n: number, singular: string, plural = `${singular}s`): string => `${formatNumber(n, 0)} ${n === 1 ? singular : plural}`;
 
-/** "Sat 24 Oct" from an ISO date (YYYY-MM-DD); falls back to the raw text. */
-export function formatPlanDate(iso: string): string {
+/** "Sat 24 Oct" / "10月24日 周六" from an ISO date (YYYY-MM-DD); falls back to the raw text. */
+export function formatPlanDate(iso: string, locale: Locale = getLocale()): string {
   const d = new Date(`${iso}T00:00:00`);
   if (Number.isNaN(d.getTime())) return iso;
-  return d.toLocaleDateString('en-GB', { weekday: 'short', day: 'numeric', month: 'short' });
+  return d.toLocaleDateString(locale === 'zh' ? 'zh-CN' : 'en-GB', { weekday: 'short', day: 'numeric', month: 'short' });
 }

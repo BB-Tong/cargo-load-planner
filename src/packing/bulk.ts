@@ -8,6 +8,7 @@ import { bulkCog, compartmentOf, isBulk } from '../domain/geometry';
 import { needsPressureTank } from '../domain/materials';
 import { hazmatRule } from '../domain/settings';
 import type { CargoUnit, Id, Placement, Plan, Compartment, Vehicle } from '../domain/types';
+import { getLocale, t, type Locale } from '../i18n';
 import { computeStages, type StagePoint } from '../physics';
 import { planIndex } from '../rules/context';
 import { bodyFor, fillIssues, maxFillL, litresOf, pairIssue, stageExcessKg, surges, worstUtilisation, type FillRef } from '../rules/bulk';
@@ -59,8 +60,9 @@ export function assignBulk(
   carriers: readonly Vehicle[],
   fills: readonly CargoUnit[],
   fixedIds: ReadonlySet<Id>,
-  opts: { keepExisting: boolean; maxIterations?: number; deadline: number },
+  opts: { keepExisting: boolean; maxIterations?: number; deadline: number; locale?: Locale },
 ): BulkResult {
+  const locale = opts.locale ?? getLocale();
   const s = plan.settings;
   const { units, labels } = planIndex(plan);
   const tIndex = new Map(carriers.map((v, i) => [v.id, i]));
@@ -264,7 +266,7 @@ export function assignBulk(
       const u = fills[i];
       const prev = plan.placements[u.id];
       if (k < 0) {
-        unplaced.push({ unitId: u.id, reason: unplacedReason(plan, carriers, u, aboard) });
+        unplaced.push({ unitId: u.id, reason: unplacedReason(plan, carriers, u, aboard, locale) });
         if (prev) moved++;
         return;
       }
@@ -278,24 +280,24 @@ export function assignBulk(
 }
 
 /** Why a fill found no compartment (`aboard` = fills per vehicle in the final assignment). */
-function unplacedReason(plan: Plan, carriers: readonly Vehicle[], u: CargoUnit, aboard: readonly FillRef[][]): string {
+function unplacedReason(plan: Plan, carriers: readonly Vehicle[], u: CargoUnit, aboard: readonly FillRef[][], locale: Locale): string {
   const solid = bodyFor(u.spec) === 'tipper';
   let cands = carriers.map((_, i) => i).filter((i) => carriers[i].bulk!.kind === bodyFor(u.spec));
-  if (!cands.length) return solid ? 'Needs a dump truck' : 'Needs a tanker';
+  if (!cands.length) return t(solid ? 'pack.needsTipper' : 'pack.needsTanker', undefined, locale);
   const keep = (pred: (v: Vehicle) => boolean, reason: string): string | null => {
     const next = cands.filter((i) => pred(carriers[i]));
     if (!next.length) return reason;
     cands = next;
     return null;
   };
-  const tooSmall = solid ? 'No dump body large enough' : 'No free compartment large enough';
+  const tooSmall = t(solid ? 'pack.noDumpLarge' : 'pack.noCompLarge', undefined, locale);
   const largeEnough = (v: Vehicle) => v.bulk!.compartments.some((c) => litresOf(u.spec) <= maxFillL(u.spec, c.capacityL) + 1e-6);
   const pressure = needsPressureTank(u.spec.material?.materialId ?? '');
   const reason = solid
     ? keep(largeEnough, tooSmall)
-    : (keep((v) => v.bulk!.pressurised === pressure, pressure ? 'Needs a pressurised tank' : 'A pressurised tank only carries liquefied gas') ??
-      (u.spec.isFood ? keep((v) => v.bulk!.foodGrade, 'Needs a food-grade tank') : null) ??
-      (u.spec.temp !== 'ambient' ? keep((v) => v.bulk!.insulated, 'Needs an insulated tank') : null) ??
+    : (keep((v) => v.bulk!.pressurised === pressure, t(pressure ? 'bulkRule.rsn.pressureYes' : 'bulkRule.rsn.pressureNo', undefined, locale)) ??
+      (u.spec.isFood ? keep((v) => v.bulk!.foodGrade, t('bulkRule.rsn.foodGrade', undefined, locale)) : null) ??
+      (u.spec.temp !== 'ambient' ? keep((v) => v.bulk!.insulated, t('bulkRule.rsn.insulation', undefined, locale)) : null) ??
       keep((v) => v.bulk!.compartments.some((c) => !fillIssues(v, c, u.spec).length), tooSmall));
   if (reason) return reason;
   const hazClass = u.spec.hazmat?.hazClass;
@@ -306,6 +308,6 @@ function unplacedReason(plan: Plan, carriers: readonly Vehicle[], u: CargoUnit, 
     conflict ??= other.label;
     return false;
   });
-  if (!free.length && conflict) return `Hazmat conflict with ${conflict}`;
+  if (!free.length && conflict) return t('pack.hazmatConflict', { other: conflict }, locale);
   return tooSmall;
 }

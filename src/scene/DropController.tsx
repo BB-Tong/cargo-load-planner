@@ -5,6 +5,7 @@ import { templateById } from '../data/templates';
 import { withMaterialVolume } from '../domain/materials';
 import { allowedOrientations, expandUnits, isBulk, orientedSize, placementBox, type Box } from '../domain/geometry';
 import type { Id, ItemSpec, ItemTemplate, Placement, Plan, Vehicle } from '../domain/types';
+import { getLocale, t } from '../i18n';
 import { validateMove } from '../rules';
 import { useStore } from '../state/store';
 import { CARGO_TEMPLATE_MIME, CARGO_UNIT_MIME, isCargoDrag, type TemplateDragData } from '../ui/common/dragTypes';
@@ -86,30 +87,33 @@ type Candidate = { error: string } | { candidate: Placement; box: Box; ok: boole
 
 /** Candidate placement of the dragged subject under the pointer, validated against hard constraints. */
 function candidateAt(subject: DropSubject, v: Vehicle, point: { x: number; y: number } | null): Candidate {
+  const locale = getLocale();
   const { spec, plan, unitId } = subject;
   const bulk = isBulk(spec);
   if (bulk !== !!v.bulk) {
     return {
       error: bulk
-        ? `bulk ${spec.material?.state === 'solid' ? 'material needs a dump truck body' : 'liquid needs a tanker compartment'}`
-        : `a ${v.bulk?.kind === 'tipper' ? 'dump truck' : 'tanker'} carries only bulk material`,
+        ? t(spec.material?.state === 'solid' ? 'scene.dropMismatchBulkSolid' : 'scene.dropMismatchBulkLiquid', undefined, locale)
+        : t(v.bulk?.kind === 'tipper' ? 'scene.dropMismatchTipper' : 'scene.dropMismatchTanker', undefined, locale),
     };
   }
   if (!point || point.x < -1 || point.x > v.cargo.l + 1 || point.y < -1 || point.y > v.cargo.w + 1) {
-    return { error: bulk ? `drop it onto ${v.bulk?.kind === 'tipper' ? 'the dump body' : 'a tank compartment'}` : 'drop it onto the cargo floor' };
+    return {
+      error: t(bulk ? (v.bulk?.kind === 'tipper' ? 'scene.dropOnBody' : 'scene.dropOnTank') : 'scene.dropOnFloor', undefined, locale),
+    };
   }
   if (bulk) {
     const c = compartmentAtX(v, point.x);
-    if (!c) return { error: 'no compartment here' };
+    if (!c) return { error: t('scene.dropNoComp', undefined, locale) };
     const candidate: Placement = { unitId, vehicleId: v.id, compartmentId: c.id, pos: { x: c.fromX, y: 0, z: 0 }, orient: 0 };
-    const check = validateMove(plan, candidate);
+    const check = validateMove(plan, candidate, locale);
     return { candidate, box: { min: { x: c.fromX, y: 0, z: 0 }, max: { x: c.toX, y: v.cargo.w, z: v.cargo.h } }, ok: check.ok, reason: check.reasons[0] ?? '', label: c.label };
   }
   const ctx = dragContext(plan, v.id, unitId);
-  if (!ctx) return { error: 'unknown vehicle' };
+  if (!ctx) return { error: t('scene.dropUnknownVeh', undefined, locale) };
   const orient = allowedOrientations(spec)[0];
   const candidate: Placement = { unitId, vehicleId: v.id, pos: dragCandidate(ctx, point, orientedSize(spec.dims, orient)), orient };
-  const check = validateMove(plan, candidate);
+  const check = validateMove(plan, candidate, locale);
   return { candidate, box: placementBox(candidate, spec), ok: check.ok, reason: check.reasons[0] ?? '', label: '' };
 }
 
@@ -201,24 +205,31 @@ export function useCargoDrops(vehicle: Vehicle, enabled: boolean): DropPreview |
       const store = useStore.getState();
       const payload = readPayload(ev.dataTransfer) ?? activePayload;
       if (!payload) return;
+      const locale = getLocale();
       if (!enabledRef.current) {
-        store.toast('Finish the optimiser preview or the animation before adding cargo', 'error');
+        store.toast(t('scene.dropBusy', undefined, locale), 'error');
         return;
       }
       const subject = subjectOf(payload, store.plan, store.library);
       if (!subject) {
-        store.toast(payload.kind === 'template' ? 'That cargo template is no longer available' : 'That unit is no longer in the plan', 'error');
+        store.toast(t(payload.kind === 'template' ? 'scene.dropMissingTpl' : 'scene.dropMissingUnit', undefined, locale), 'error');
         return;
       }
       const v = vehicleRef.current;
       const name = subject.spec.name;
       const c = candidateAt(subject, v, pointAt(toNdc(ev, new Vector2()), isBulk(subject.spec)));
       if ('error' in c) {
-        store.toast(`Can't place ${name} here: ${c.error}`, 'error');
+        store.toast(t('scene.dragCantPlace', { name, reason: c.error }, locale), 'error');
         return;
       }
       if (!c.ok) {
-        store.toast(c.label ? `Can't fill ${c.label} with ${name}: ${c.reason || 'blocked'}` : `Can't place ${name} here: ${c.reason || 'blocked'}`, 'error');
+        const blocked = t('scene.dragBlocked', undefined, locale);
+        store.toast(
+          c.label
+            ? t('scene.dragCantFillComp', { label: c.label, name, reason: c.reason || blocked }, locale)
+            : t('scene.dragCantPlace', { name, reason: c.reason || blocked }, locale),
+          'error',
+        );
         return;
       }
       // Dropped at the cursor: a short drop-in, not a forklift delivery.
@@ -236,8 +247,8 @@ export function useCargoDrops(vehicle: Vehicle, enabled: boolean): DropPreview |
       if (result.placed.length) after.select([result.placed[0]], 'replace');
       after.toast(
         result.unplaced.length === 0
-          ? `Added ${payload.quantity} × ${name} to ${v.name}`
-          : `${result.placed.length} placed, ${result.unplaced.length} didn't fit: Optimise or add a vehicle`,
+          ? t('palette.toastAdded', { qty: payload.quantity, what: name, name: v.name }, locale)
+          : t('palette.toastPartial', { placed: result.placed.length, unplaced: result.unplaced.length }, locale),
         result.unplaced.length === 0 ? 'success' : 'info',
       );
     };

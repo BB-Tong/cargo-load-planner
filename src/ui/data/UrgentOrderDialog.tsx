@@ -1,10 +1,11 @@
 import { Plus, Siren, Trash2, TriangleAlert } from 'lucide-react';
 import { useCallback, useState } from 'react';
 import { makeSpec } from '../../data/seed';
-import { TEMP_LABELS } from '../../domain/colors';
 import { isBulk, unitIdOf } from '../../domain/geometry';
 import type { CargoLine, Dims, Id, ItemSpec, TempClass } from '../../domain/types';
 import { formatDims, formatMaterialVolume, formatWeight, itemLengthUnit, weightUnit } from '../../domain/units';
+import { useI18n } from '../../i18n';
+import { materialName, tempLabel, templateGroupLabel } from '../../i18n/domain';
 import { useStore } from '../../state/store';
 import { Button, IconButton } from '../common/Button';
 import { Field, inputClass, LengthInput, NumberInput, Select, TextInput, Toggle, WeightInput } from '../common/fields';
@@ -39,6 +40,7 @@ const templateRow = (): TemplateRow => ({ key: ++rowSeq, kind: 'template', templ
 const customRow = (): CustomRow => ({ key: ++rowSeq, kind: 'custom', name: '', dims: { l: 1.2, w: 0.8, h: 1.2 }, weightKg: 0, temp: 'ambient', stackable: false, quantity: 1 });
 
 export function UrgentOrderDialog() {
+  const { t, locale } = useI18n();
   const plan = useStore((s) => s.plan);
   const running = useStore((s) => s.ui.optimise.running || !!s.ui.optimise.diff);
   const closeDialog = useStore((s) => s.closeDialog);
@@ -76,19 +78,19 @@ export function UrgentOrderDialog() {
   };
 
   const rowError = (r: Row): string | null => {
-    if (!(Number.isInteger(r.quantity) && r.quantity >= 1)) return 'Quantity must be a whole number ≥ 1';
-    if (r.kind === 'template') return r.templateId ? null : 'Choose a template';
-    if (!r.name.trim()) return 'Name is required';
-    if (!(r.dims.l > 0 && r.dims.w > 0 && r.dims.h > 0)) return 'Dimensions must be positive';
-    if (!(r.weightKg > 0)) return 'Weight must be positive';
+    if (!(Number.isInteger(r.quantity) && r.quantity >= 1)) return t('check.draft.qtyMin');
+    if (r.kind === 'template') return r.templateId ? null : t('urgent.chooseTpl');
+    if (!r.name.trim()) return t('check.draft.nameReq');
+    if (!(r.dims.l > 0 && r.dims.w > 0 && r.dims.h > 0)) return t('check.draft.dimsPos');
+    if (!(r.weightKg > 0)) return t('check.draft.weightPos');
     return null;
   };
 
   const rowWarning = (r: Row): string | null => {
     const spec = specOf(r);
     if (!spec || rowError(r)) return null;
-    const fits = plan.vehicles.map((v) => fitVehicle(spec, v, plan.settings));
-    if (!fits.some((f) => f.fits)) return `Fits no vehicle in this plan (${fits[0]?.reason ?? 'no vehicle'})`;
+    const fits = plan.vehicles.map((v) => fitVehicle(spec, v, plan.settings, locale));
+    if (!fits.some((f) => f.fits)) return t('urgent.fitsNoVeh', { reason: fits[0]?.reason ?? t('urgent.noVehFallback') });
     if (fits.every((f) => !f.fits || f.reason)) return fits.find((f) => f.reason)?.reason ?? null;
     return null;
   };
@@ -103,7 +105,7 @@ export function UrgentOrderDialog() {
     if (!valid || running) return;
     const addedAt = Date.now();
     const lines: Omit<CargoLine, 'id'>[] = rows.map((r) => {
-      const template = r.kind === 'template' ? templates.find((t) => t.id === r.templateId) : undefined;
+      const template = r.kind === 'template' ? templates.find((tpl) => tpl.id === r.templateId) : undefined;
       return { spec: specOf(r)!, quantity: r.quantity, contents: template?.contents, stopId, priority: 'urgent', addedAt };
     });
     const ids = addLines(lines);
@@ -116,26 +118,28 @@ export function UrgentOrderDialog() {
     });
     setHighlightLines(ids);
     closeDialog('urgent');
-    toast(`Urgent order: ${totalUnits} unit${totalUnits === 1 ? '' : 's'} added${filled ? ` (${filled} bulk fill${filled === 1 ? '' : 's'} assigned)` : ''}, re-planning…`, 'info');
+    const unitsText = locale === 'zh' ? `${totalUnits} 件` : `${totalUnits} unit${totalUnits === 1 ? '' : 's'}`;
+    const bulkText = filled ? t(filled === 1 ? 'urgent.toastBulk' : 'urgent.toastBulkPlural', { n: filled }) : '';
+    toast(t('urgent.toast', { units: unitsText, bulk: bulkText }), 'info');
     startOptimise({ keepExisting: true });
   };
 
   const footer = (
     <>
-      <div className="mr-auto text-xs text-muted">{running ? 'Finish the running optimisation first' : 'Existing placements are kept where possible'}</div>
+      <div className="mr-auto text-xs text-muted">{running ? t('urgent.finishOptFirst') : t('urgent.keepPlacementsHint')}</div>
       <Button variant="ghost" onClick={close}>
-        Cancel
+        {t('common.cancel')}
       </Button>
       <Button variant="primary" onClick={submit} disabled={running || (tried && !valid)}>
-        Add &amp; re-plan
+        {t('urgent.addReplan')}
       </Button>
     </>
   );
 
   return (
-    <Modal open title="Urgent order" icon={<Siren />} onClose={close} width="max-w-3xl" footer={footer}>
+    <Modal open title={t('urgent.title')} icon={<Siren />} onClose={close} width="max-w-3xl" footer={footer}>
       <div className="flex flex-col gap-4">
-        <Field label="Deliver to stop" error={tried && !stopValid ? 'Choose a delivery stop' : undefined}>
+        <Field label={t('urgent.deliverTo')} error={tried && !stopValid ? t('check.draft.chooseStop') : undefined}>
           <StopPicker value={stopId} onChange={setStopId} invalid={tried && !stopValid} />
         </Field>
 
@@ -147,21 +151,21 @@ export function UrgentOrderDialog() {
               <div key={r.key} className="rounded-lg border border-line p-3">
                 <div className="flex items-end gap-2">
                   {r.kind === 'template' ? (
-                    <Field label={`Item ${i + 1} · template`} className="flex-1">
+                    <Field label={t('urgent.itemTpl', { n: i + 1 })} className="flex-1">
                       <select
                         value={r.templateId}
                         onChange={(e) => patchRow(r.key, { templateId: e.target.value })}
-                        aria-label={`Template for item ${i + 1}`}
+                        aria-label={t('urgent.itemTpl', { n: i + 1 })}
                         className={`${inputClass} pr-7`}
                       >
-                        <option value="">Choose a template…</option>
+                        <option value="">{t('urgent.chooseTpl')}</option>
                         {TEMPLATE_GROUPS.map((g) => {
-                          const items = templates.filter((t) => templateGroup(t) === g);
+                          const items = templates.filter((tpl) => templateGroup(tpl) === g);
                           return items.length ? (
-                            <optgroup key={g} label={g}>
-                              {items.map((t) => (
-                                <option key={t.id} value={t.id}>
-                                  {t.spec.name}
+                            <optgroup key={g} label={templateGroupLabel(g, locale)}>
+                              {items.map((tpl) => (
+                                <option key={tpl.id} value={tpl.id}>
+                                  {tpl.spec.name}
                                 </option>
                               ))}
                             </optgroup>
@@ -170,42 +174,45 @@ export function UrgentOrderDialog() {
                       </select>
                     </Field>
                   ) : (
-                    <Field label={`Item ${i + 1} · custom`} className="flex-1">
-                      <TextInput value={r.name} onChange={(e) => patchRow(r.key, { name: e.target.value })} placeholder="Item name" aria-label={`Name of item ${i + 1}`} />
+                    <Field label={t('urgent.itemCustom', { n: i + 1 })} className="flex-1">
+                      <TextInput value={r.name} onChange={(e) => patchRow(r.key, { name: e.target.value })} placeholder={t('urgent.itemNamePlaceholder')} aria-label={t('urgent.itemNamePlaceholder')} />
                     </Field>
                   )}
-                  <Field label="Qty" className="w-20">
-                    <NumberInput value={r.quantity} onChange={(quantity) => patchRow(r.key, { quantity })} digits={0} min={1} aria-label={`Quantity of item ${i + 1}`} />
+                  <Field label={t('table.col.qty')} className="w-20">
+                    <NumberInput value={r.quantity} onChange={(quantity) => patchRow(r.key, { quantity })} digits={0} min={1} aria-label={t('table.col.qty')} />
                   </Field>
-                  <IconButton label={`Remove item ${i + 1}`} onClick={() => setRows((rs) => rs.filter((x) => x.key !== r.key))} disabled={rows.length === 1}>
+                  <IconButton label={t('urgent.removeItem', { n: i + 1 })} onClick={() => setRows((rs) => rs.filter((x) => x.key !== r.key))} disabled={rows.length === 1}>
                     <Trash2 className="h-4 w-4" />
                   </IconButton>
                 </div>
                 {spec && (
                   <p className="mt-1.5 font-mono num text-xs text-muted">
-                    {spec.material ? `${formatMaterialVolume(spec.material.volumeL, spec.material.state, sys)} ${spec.material.name}${isBulk(spec) ? (spec.material.state === 'solid' ? ' · dump-truck load' : ' · tanker fill') : ''}` : formatDims(spec.dims, sys)} · {formatWeight(spec.weightKg, sys)} · {TEMP_LABELS[spec.temp]}
-                    {spec.hazmat ? ` · ${spec.hazmat.unNumber} (class ${spec.hazmat.hazClass})` : ''}
+                    {spec.material
+                      ? `${formatMaterialVolume(spec.material.volumeL, spec.material.state, sys)} ${materialName(spec.material.materialId, spec.material.name, locale)}${isBulk(spec) ? ` · ${t(spec.material.state === 'solid' ? 'tpl.dumpLoad' : 'tpl.tankerFill')}` : ''}`
+                      : formatDims(spec.dims, sys)}{' '}
+                    · {formatWeight(spec.weightKg, sys)} · {tempLabel(spec.temp, locale)}
+                    {spec.hazmat ? ` · ${spec.hazmat.unNumber} (${t('scene.legendClass', { cls: spec.hazmat.hazClass })})` : ''}
                   </p>
                 )}
                 {r.kind === 'custom' && (
                   <div className="mt-2 grid grid-cols-2 items-end gap-2 sm:grid-cols-6">
-                    <Field label="Length">
-                      <LengthInput metres={r.dims.l} onChange={(l) => patchRow(r.key, { dims: { ...r.dims, l } })} unit={lenUnit} aria-label="Length" />
+                    <Field label={t('itemEd.length')}>
+                      <LengthInput metres={r.dims.l} onChange={(l) => patchRow(r.key, { dims: { ...r.dims, l } })} unit={lenUnit} aria-label={t('itemEd.length')} />
                     </Field>
-                    <Field label="Width">
-                      <LengthInput metres={r.dims.w} onChange={(w) => patchRow(r.key, { dims: { ...r.dims, w } })} unit={lenUnit} aria-label="Width" />
+                    <Field label={t('itemEd.width')}>
+                      <LengthInput metres={r.dims.w} onChange={(w) => patchRow(r.key, { dims: { ...r.dims, w } })} unit={lenUnit} aria-label={t('itemEd.width')} />
                     </Field>
-                    <Field label="Height">
-                      <LengthInput metres={r.dims.h} onChange={(h) => patchRow(r.key, { dims: { ...r.dims, h } })} unit={lenUnit} aria-label="Height" />
+                    <Field label={t('itemEd.height')}>
+                      <LengthInput metres={r.dims.h} onChange={(h) => patchRow(r.key, { dims: { ...r.dims, h } })} unit={lenUnit} aria-label={t('itemEd.height')} />
                     </Field>
-                    <Field label="Weight / unit">
-                      <WeightInput kg={r.weightKg} onChange={(weightKg) => patchRow(r.key, { weightKg })} unit={wUnit} aria-label="Weight per unit" />
+                    <Field label={t('table.weightPerUnit', { unit: wUnit })}>
+                      <WeightInput kg={r.weightKg} onChange={(weightKg) => patchRow(r.key, { weightKg })} unit={wUnit} aria-label={t('table.col.weight')} />
                     </Field>
-                    <Field label="Temperature">
-                      <Select<TempClass> value={r.temp} onChange={(temp) => patchRow(r.key, { temp })} options={(['ambient', 'chilled', 'frozen'] as const).map((t) => ({ value: t, label: TEMP_LABELS[t] }))} aria-label="Temperature" />
+                    <Field label={t('itemEd.tempClass')}>
+                      <Select<TempClass> value={r.temp} onChange={(temp) => patchRow(r.key, { temp })} options={(['ambient', 'chilled', 'frozen'] as const).map((k) => ({ value: k, label: tempLabel(k, locale) }))} aria-label={t('itemEd.tempClass')} />
                     </Field>
                     <div className="pb-1.5">
-                      <Toggle checked={r.stackable} onChange={(stackable) => patchRow(r.key, { stackable })} label="Stackable" />
+                      <Toggle checked={r.stackable} onChange={(stackable) => patchRow(r.key, { stackable })} label={t('itemEd.stackable')} />
                     </div>
                   </div>
                 )}
@@ -222,10 +229,10 @@ export function UrgentOrderDialog() {
 
         <div className="flex gap-2">
           <Button size="sm" icon={<Plus className="h-3.5 w-3.5" />} onClick={() => setRows((rs) => [...rs, templateRow()])}>
-            From template
+            {t('urgent.fromTpl')}
           </Button>
           <Button size="sm" icon={<Plus className="h-3.5 w-3.5" />} onClick={() => setRows((rs) => [...rs, customRow()])}>
-            Quick custom item
+            {t('urgent.quickCustom')}
           </Button>
         </div>
       </div>

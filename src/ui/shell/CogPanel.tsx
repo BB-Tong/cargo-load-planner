@@ -2,6 +2,7 @@ import { Crosshair } from 'lucide-react';
 import type { ReactNode } from 'react';
 import { formatLength, formatPercent, formatWeight, lbToKg, M_PER_FT } from '../../domain/units';
 import { bridgeFormulaChecks, lateralImbalance } from '../../physics';
+import { useI18n } from '../../i18n';
 import { useUnitSystem } from '../../state/hooks';
 import { Chip } from '../common/Chip';
 import { frontLabel } from './bulk';
@@ -10,6 +11,7 @@ import { formatLinearLoad } from './shellFormat';
 import type { ShownState } from './useShownState';
 
 function Row({ label, value, sub, ok }: { label: string; value: ReactNode; sub?: ReactNode; ok?: boolean }) {
+  const { t } = useI18n();
   return (
     <div className="flex items-baseline gap-2 py-1 text-xs">
       <span className="w-28 shrink-0 text-ink-soft">{label}</span>
@@ -19,7 +21,7 @@ function Row({ label, value, sub, ok }: { label: string; value: ReactNode; sub?:
       </span>
       {ok !== undefined && (
         <Chip tone={ok ? 'ok' : 'bad'} className="w-11 justify-center">
-          {ok ? 'OK' : 'Over'}
+          {t(ok ? 'common.ok' : 'common.over')}
         </Chip>
       )}
     </div>
@@ -28,6 +30,7 @@ function Row({ label, value, sub, ok }: { label: string; value: ReactNode; sub?:
 
 /** Cargo COG (longitudinal, lateral, height), floor load and Bridge Formula readout for the shown state. */
 export function CogPanel({ shown }: { shown: ShownState }) {
+  const { locale, t } = useI18n();
   const sys = useUnitSystem();
   const { axle, vehicleEval: ve } = shown;
   const v = ve.vehicle;
@@ -35,47 +38,52 @@ export function CogPanel({ shown }: { shown: ShownState }) {
   const lateral = lateralImbalance(v, cog);
   const bridge = v.bridgeFormula ? (shown.stage === 0 ? ve.bridge : bridgeFormulaChecks(v, axle)) : [];
   const worstBridge = bridge.reduce<(typeof bridge)[number] | null>((w, b) => (!w || b.actualLb / b.allowedLb > w.actualLb / w.allowedLb ? b : w), null);
+  const space = t(v.bulk ? (v.bulk.kind === 'tipper' ? 'cog.spaceBody' : 'cog.spaceTank') : 'cog.spaceFloor');
 
   return (
-    <Section title="Centre of gravity" icon={<Crosshair />}>
+    <Section title={t('cog.title')} icon={<Crosshair />}>
       {cog ? (
         <div className="divide-y divide-line/70">
           <Row
-            label={`From ${frontLabel(v)}`}
+            label={t('cog.fromFront', { front: frontLabel(v, locale) })}
             value={formatLength(cog.x, sys, { big: true })}
-            sub={`of ${formatLength(v.cargo.l, sys, { big: true })} ${v.bulk ? (v.bulk.kind === 'tipper' ? 'body' : 'tank') : 'floor'}`}
+            sub={t('cog.ofFloor', { len: formatLength(v.cargo.l, sys, { big: true }), space })}
           />
           <Row
-            label="Lateral offset"
-            value={Math.abs(cog.y - v.cargo.w / 2) < 0.005 ? 'centred' : `${formatLength(Math.abs(cog.y - v.cargo.w / 2), sys, { unit: sys === 'metric' ? 'cm' : 'in' })} ${cog.y < v.cargo.w / 2 ? 'left' : 'right'}`}
-            sub={`imbalance ${formatPercent(lateral)} (max ${formatPercent(v.lateralMaxImbalance)})`}
+            label={t('cog.lateralOffset')}
+            value={
+              Math.abs(cog.y - v.cargo.w / 2) < 0.005
+                ? t('cog.centred')
+                : `${formatLength(Math.abs(cog.y - v.cargo.w / 2), sys, { unit: sys === 'metric' ? 'cm' : 'in' })} ${t(cog.y < v.cargo.w / 2 ? 'cog.left' : 'cog.right')}`
+            }
+            sub={t('cog.imbalance', { pct: formatPercent(lateral), max: formatPercent(v.lateralMaxImbalance) })}
             ok={lateral <= v.lateralMaxImbalance + 1e-9}
           />
           <Row
-            label="Height above floor"
+            label={t('cog.heightAboveFloor')}
             value={formatLength(cog.z, sys, { big: true })}
-            sub={`${formatLength(cog.z + v.deckHeight, sys, { big: true })} above ground · max ${formatLength(v.maxCogHeight, sys, { big: true })}`}
+            sub={t('cog.aboveGroundMax', { ground: formatLength(cog.z + v.deckHeight, sys, { big: true }), max: formatLength(v.maxCogHeight, sys, { big: true }) })}
             ok={cog.z <= v.maxCogHeight + 1e-9}
           />
           {shown.stage === 0 && !v.bulk && (
             <Row
-              label="Floor peak load"
+              label={t('cog.floorPeakLoad')}
               value={formatLinearLoad(ve.floorPeak.kgPerM, sys)}
-              sub={`rating ${formatLinearLoad(v.floorKgPerM, sys)} · at ${formatLength(ve.floorPeak.x, sys, { big: true })}`}
+              sub={t('cog.floorRatingAt', { rating: formatLinearLoad(v.floorKgPerM, sys), pos: formatLength(ve.floorPeak.x, sys, { big: true }) })}
               ok={ve.floorPeak.kgPerM <= v.floorKgPerM + 0.5}
             />
           )}
           {worstBridge && (
             <Row
-              label="Bridge Formula"
+              label={t('cog.bridgeFormula')}
               value={`${formatWeight(lbToKg(worstBridge.actualLb), sys)} / ${formatWeight(lbToKg(worstBridge.allowedLb), sys)}`}
-              sub={`worst group: ${worstBridge.label}, ${worstBridge.n} axles over ${formatLength(worstBridge.lengthFt * M_PER_FT, sys, { big: true })}`}
+              sub={t('cog.bridgeDetail', { label: worstBridge.label, n: worstBridge.n, len: formatLength(worstBridge.lengthFt * M_PER_FT, sys, { big: true }) })}
               ok={bridge.every((b) => b.ok)}
             />
           )}
         </div>
       ) : (
-        <p className="text-xs text-muted">No cargo aboard{shown.stage ? ` ${shown.caption}` : ''}.</p>
+        <p className="text-xs text-muted">{t('cog.noCargo', { when: shown.stage ? ` ${shown.caption}` : '' })}</p>
       )}
     </Section>
   );

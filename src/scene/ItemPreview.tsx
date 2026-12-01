@@ -7,6 +7,7 @@ import { isBulk } from '../domain/geometry';
 import { materialColor, maxFillPct } from '../domain/materials';
 import type { ItemSpec } from '../domain/types';
 import { formatLength, formatMaterialDensity, formatLitres, formatMass } from '../domain/units';
+import { useI18n } from '../i18n';
 import { useUnitSystem } from '../state/hooks';
 import { toThree, vecToThree } from './coords';
 import { LabelContext, LabelLayer, LabelProjector, LabelStore, SceneLabel } from './labels';
@@ -27,9 +28,10 @@ const PREVIEW_TAG = '#f59e0b';
 
 /** Small orbitable 3D preview of one item with L/W/H dimension callouts and its centre-of-gravity marker. */
 export function ItemPreview({ spec, className = '' }: { spec: ItemSpec; className?: string }) {
+  const { t } = useI18n();
   const [labels] = useState(() => new LabelStore());
   return (
-    <div className={`relative overflow-hidden rounded-card border border-line bg-canvas ${className}`} aria-label={`3D preview of ${spec.name}`}>
+    <div className={`relative overflow-hidden rounded-card border border-line bg-canvas ${className}`} aria-label={t('scene.previewAria', { name: spec.name })}>
       <LabelContext.Provider value={labels}>
         <Canvas
           shadows="percentage"
@@ -90,6 +92,7 @@ function BulkPreview({ spec }: { spec: ItemSpec }) {
 }
 
 function PreviewContent({ spec }: { spec: ItemSpec }) {
+  const { t } = useI18n();
   const units = useUnitSystem();
   const camera = useThree((s) => s.camera);
   const invalidate = useThree((s) => s.invalidate);
@@ -141,13 +144,13 @@ function PreviewContent({ spec }: { spec: ItemSpec }) {
       <CLines points={cogLine} material={LINE_MATERIALS.cog} />
       <mesh geometry={COG_SPHERE} material={COG_OVERLAY} position={toThree(cx, cy, h / 2 + cz)} scale={Math.max(0.025, size * 0.035)} renderOrder={10} />
       <SceneLabel position={dims.labels.length}>
-        <div className={LABEL}>L {formatLength(l, units)}</div>
+        <div className={LABEL}>{t('scene.dimL', { val: formatLength(l, units) })}</div>
       </SceneLabel>
       <SceneLabel position={dims.labels.width}>
-        <div className={LABEL}>W {formatLength(w, units)}</div>
+        <div className={LABEL}>{t('scene.dimW', { val: formatLength(w, units) })}</div>
       </SceneLabel>
       <SceneLabel position={dims.labels.height}>
-        <div className={LABEL}>H {formatLength(h, units)}</div>
+        <div className={LABEL}>{t('scene.dimH', { val: formatLength(h, units) })}</div>
       </SceneLabel>
       <OrbitControls ref={controls} enablePan={false} enableDamping={false} minDistance={size * 0.6} maxDistance={size * 8} />
     </>

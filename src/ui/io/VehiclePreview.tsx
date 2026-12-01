@@ -2,6 +2,8 @@ import { TEMP_COLORS } from '../../domain/colors';
 import { sliderPositions, vehicleTareKg } from '../../domain/presets';
 import type { CurvePoint, UnitSystem, Vehicle } from '../../domain/types';
 import { formatLength, formatLitres, formatMass, formatMaterialVolume } from '../../domain/units';
+import { useI18n } from '../../i18n';
+import { translateAxleLabel, translateLimitLabel } from '../../i18n/domain';
 import { axleGroups, axlePositions } from '../../physics';
 
 /** viewBox width; matches the editor's preview column so 10–11 px text stays legible. */
@@ -10,6 +12,7 @@ const WHEEL_R = 0.5;
 
 /** Side-view schematic of a vehicle definition: cab, cargo box with temperature zones (or tank compartments / dump body), axles, kingpin and slider holes. */
 export function VehicleSchematic({ vehicle: v, sys, peakX }: { vehicle: Vehicle; sys: UnitSystem; peakX?: number }) {
+  const { t, locale } = useI18n();
   const s = v.statics;
   const L = v.cargo.l;
   // Vehicle frame: rigid = cargo frame; articulated = tractor frame (steer axle at 0).
@@ -28,7 +31,7 @@ export function VehicleSchematic({ vehicle: v, sys, peakX }: { vehicle: Vehicle;
 
   const scale = (W - 24) / (maxX - minX);
   if (!Number.isFinite(scale) || scale <= 0 || !(top > 0)) {
-    return <p className="rounded-lg bg-canvas p-4 text-xs text-muted">Enter valid dimensions to see the side view.</p>;
+    return <p className="rounded-lg bg-canvas p-4 text-xs text-muted">{t('vehPrev.invalidDims')}</p>;
   }
   const padTop = 30;
   const padBottom = 56;
@@ -74,7 +77,7 @@ export function VehicleSchematic({ vehicle: v, sys, peakX }: { vehicle: Vehicle;
           />
           <line x1={X(frame(0))} x2={X(frame(L))} y1={Y(top)} y2={Y(top)} stroke="var(--color-accent-strong)" strokeDasharray="5 4" />
           <text x={(X(frame(0)) + X(frame(L))) / 2} y={Y(deck + v.cargo.h / 2) + 4} textAnchor="middle" fontSize={10.5} fontWeight={600} fill="var(--color-ink-soft)" className="num">
-            Body {formatMaterialVolume(v.bulk.compartments[0]?.capacityL ?? 0, 'solid', sys, 1)}
+            {t('vehPrev.bodyVol', { vol: formatMaterialVolume(v.bulk.compartments[0]?.capacityL ?? 0, 'solid', sys, 1) })}
           </text>
         </g>
       ) : v.bulk ? (
@@ -135,7 +138,7 @@ export function VehicleSchematic({ vehicle: v, sys, peakX }: { vehicle: Vehicle;
         <g>
           <line x1={X(frame(peakX))} x2={X(frame(peakX))} y1={Y(top) - 4} y2={Y(deck)} stroke="var(--color-accent-strong)" strokeWidth={1.5} strokeDasharray="4 3" />
           <text x={X(frame(peakX))} y={Y(top) + 14} textAnchor="middle" fontSize={10.5} fill="var(--color-accent-strong)" fontWeight={600}>
-            Best COG
+            {t('vehPrev.bestCog')}
           </text>
         </g>
       )}
@@ -159,13 +162,13 @@ export function VehicleSchematic({ vehicle: v, sys, peakX }: { vehicle: Vehicle;
       ))}
       {groups.map((g, i) => (
         <text key={g.id} x={X(centres[i])} y={Y(0) + 14} textAnchor="middle" fontSize={10.5} fill="var(--color-ink-soft)">
-          {g.label}
+          {translateAxleLabel(g.label, locale)}
         </text>
       ))}
-      {dim(frame(0), frame(L), Y(top) - 12, `Cargo ${big(L)}`)}
+      {dim(frame(0), frame(L), Y(top) - 12, t('vehPrev.cargoDim', { len: big(L) }))}
       {s.type === 'rigid'
-        ? dim(s.front.x, s.rear.x, Y(0) + 40, `Wheelbase ${big(s.rear.x - s.front.x)}`)
-        : dim(s.fifthWheelX, frame(s.trailerAxle.x), Y(0) + 40, `Kingpin → trailer axle ${big(s.trailerAxle.x - s.kingpinX)}`)}
+        ? dim(s.front.x, s.rear.x, Y(0) + 40, t('vehPrev.wheelbaseDim', { len: big(s.rear.x - s.front.x) }))
+        : dim(s.fifthWheelX, frame(s.trailerAxle.x), Y(0) + 40, t('vehPrev.kingpinTrailerDim', { len: big(s.trailerAxle.x - s.kingpinX) }))}
     </svg>
   );
 }
@@ -183,6 +186,7 @@ function limitSegments(curve: readonly CurvePoint[]): { from: number; to: number
 
 /** Load distribution diagram: maximum legal payload against the cargo COG position. */
 export function LoadCurveChart({ vehicle: v, curve, peak, sys }: { vehicle: Vehicle; curve: CurvePoint[]; peak: CurvePoint; sys: UnitSystem }) {
+  const { t, locale } = useI18n();
   const H = 190;
   const pad = { l: 60, r: 8, t: 12, b: 26 };
   const L = v.cargo.l;
@@ -199,10 +203,10 @@ export function LoadCurveChart({ vehicle: v, curve, peak, sys }: { vehicle: Vehi
   return (
     <div>
       <p className="mb-1 text-sm text-ink">
-        Max legal payload <span className="num font-mono font-semibold">{formatMass(peak.maxKg, sys)}</span> at COG{' '}
-        <span className="num font-mono font-semibold">{big(peak.x)}</span> <span className="text-muted">from the front wall</span>
+        {t('vehPrev.curveSummary', { max: formatMass(peak.maxKg, sys), x: big(peak.x) })}
+        {t('vehPrev.fromFrontWall') && <span className="text-muted">{t('vehPrev.fromFrontWall')}</span>}
       </p>
-      <svg viewBox={`0 0 ${W} ${H}`} className="h-auto w-full" role="img" aria-label="Load distribution diagram">
+      <svg viewBox={`0 0 ${W} ${H}`} className="h-auto w-full" role="img" aria-label={locale === 'zh' ? '载重分布图' : 'Load distribution diagram'}>
         {yTicks.map((kg) => (
           <g key={kg}>
             <line x1={pad.l} x2={W - pad.r} y1={Y(kg)} y2={Y(kg)} stroke="var(--color-line)" />
@@ -222,7 +226,7 @@ export function LoadCurveChart({ vehicle: v, curve, peak, sys }: { vehicle: Vehi
           <g>
             <line x1={pad.l} x2={W - pad.r} y1={Y(cap)} y2={Y(cap)} stroke="var(--color-muted)" strokeDasharray="5 4" />
             <text x={W - pad.r - 4} y={Y(cap) - 5} textAnchor="end" fontSize={10.5} fill="var(--color-muted)">
-              {v.payloadKg <= v.grossLimitKg - vehicleTareKg(v) ? 'Rated payload' : 'Gross limit'}
+              {v.payloadKg <= v.grossLimitKg - vehicleTareKg(v) ? t('vehEd.ratedPayload') : t('vehEd.grossLimit')}
             </text>
           </g>
         )}
@@ -235,7 +239,7 @@ export function LoadCurveChart({ vehicle: v, curve, peak, sys }: { vehicle: Vehi
             <span className="num font-mono">
               {big(seg.from)}–{big(seg.to)}
             </span>
-            : {seg.limitedBy}
+            : {translateLimitLabel(seg.limitedBy, locale)}
           </li>
         ))}
       </ul>

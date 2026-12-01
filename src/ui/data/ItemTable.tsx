@@ -19,12 +19,13 @@ import {
 } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState, type KeyboardEvent, type MouseEvent, type ReactNode } from 'react';
 import { useShallow } from 'zustand/react/shallow';
-import { TEMP_COLORS, TEMP_LABELS, hazmatColor } from '../../domain/colors';
+import { TEMP_COLORS, hazmatColor } from '../../domain/colors';
 import { isBulk, lineIdOfUnit, volumeOf } from '../../domain/geometry';
-import { HAZMAT_CLASS_NAMES } from '../../domain/settings';
 import type { CargoLine, CargoUnit, Customer, Id, Placement, Plan, Stop, UnitStatus, Vehicle } from '../../domain/types';
 import { formatDims, formatMaterialVolume, formatWeight, fromKg, parseNumber, toKg, weightUnit } from '../../domain/units';
 import { materialWeightKg } from '../../domain/materials';
+import { useI18n } from '../../i18n';
+import { hazmatClassName, materialName, tempLabel } from '../../i18n/domain';
 import { downloadItemsCsv } from '../../io/csv';
 import { loadingSequence } from '../../sim/sequence';
 import { useDisplayPlan, useEvaluation } from '../../state/hooks';
@@ -56,22 +57,6 @@ const HIGHLIGHT_MS = 6000;
 const STATUS_ORDER: Record<UnitStatus, number> = { check: 0, urgent: 1, unplaced: 2, planned: 3, loaded: 4 };
 const TEMP_ORDER = { ambient: 0, chilled: 1, frozen: 2 } as const;
 const MUTED = '#A8A49A';
-
-const COLUMNS: { key: SortKey; label: string; className?: string }[] = [
-  { key: 'item', label: 'Item' },
-  { key: 'sku', label: 'SKU' },
-  { key: 'origin', label: 'Origin' },
-  { key: 'category', label: 'Category' },
-  { key: 'qty', label: 'Qty', className: 'text-right' },
-  { key: 'dims', label: 'Dims' },
-  { key: 'weight', label: 'Weight', className: 'text-right' },
-  { key: 'bay', label: 'Bay' },
-  { key: 'customer', label: 'Customer' },
-  { key: 'stop', label: 'Stop' },
-  { key: 'temp', label: 'Temp' },
-  { key: 'hazmat', label: 'Hazmat' },
-  { key: 'status', label: 'Status' },
-];
 
 function sortValue(r: Row, key: SortKey): string | number {
   const s = r.unit.spec;
@@ -126,14 +111,16 @@ const stopPropagation = (e: { stopPropagation: () => void }) => e.stopPropagatio
 
 /** Click-to-edit number cell; commits on Enter or blur, Esc cancels. */
 function InlineNumber({ display, value, digits, label, onCommit, disabled, min }: { display: ReactNode; value: number; digits: number; label: string; onCommit: (n: number) => void; disabled?: boolean; min: number }) {
+  const { t, locale } = useI18n();
   const [text, setText] = useState<string | null>(null);
   if (text === null) {
+    const editLabel = t('table.editTitle', { label: locale === 'en' ? label.toLowerCase() : label });
     return (
       <button
         type="button"
         disabled={disabled}
-        title={disabled ? undefined : `Edit ${label.toLowerCase()}`}
-        aria-label={`Edit ${label.toLowerCase()}`}
+        title={disabled ? undefined : editLabel}
+        aria-label={editLabel}
         onClick={(e) => {
           e.stopPropagation();
           setText(String(Number(value.toFixed(digits))));
@@ -177,14 +164,15 @@ function StopChip({ seq, color }: { seq: number; color: string }) {
 }
 
 function StopCell({ row, stops, customers, disabled, onChange }: { row: Row; stops: Stop[]; customers: Customer[]; disabled: boolean; onChange: (stopId: Id) => void }) {
+  const { t } = useI18n();
   const [editing, setEditing] = useState(false);
   if (!editing) {
     return (
       <button
         type="button"
         disabled={disabled}
-        aria-label={`Change stop (stop ${row.stop?.sequence ?? '?'})`}
-        title={row.stop ? `${row.stop.name} · click to change` : undefined}
+        aria-label={t('table.changeStopAria', { seq: row.stop?.sequence ?? '?' })}
+        title={row.stop ? t('table.changeStopTitle', { name: row.stop.name }) : undefined}
         onClick={(e) => {
           e.stopPropagation();
           setEditing(true);
@@ -198,7 +186,7 @@ function StopCell({ row, stops, customers, disabled, onChange }: { row: Row; sto
   return (
     <select
       autoFocus
-      aria-label="Stop"
+      aria-label={t('table.col.stop')}
       value={row.line.stopId}
       onClick={stopPropagation}
       onKeyDown={(e) => {
@@ -225,6 +213,7 @@ function StopCell({ row, stops, customers, disabled, onChange }: { row: Row; sto
 
 /** Bulk compartment of a fill on the active tanker or dump truck: choosing a filled compartment swaps the fills, "—" unloads. */
 function CompartmentCell({ plan, vehicle, unitId, current, disabled }: { plan: Plan; vehicle: Vehicle; unitId: Id; current?: Id; disabled: boolean }) {
+  const { t } = useI18n();
   const sys = plan.settings.units;
   const bulk = vehicle.bulk!;
   const occupantName = (compartmentId: Id): string | undefined => {
@@ -238,11 +227,11 @@ function CompartmentCell({ plan, vehicle, unitId, current, disabled }: { plan: P
       <select
         value={current ?? ''}
         disabled={disabled}
-        aria-label={bulk.kind === 'tank' ? 'Tanker compartment' : 'Dump body'}
+        aria-label={t(bulk.kind === 'tank' ? 'table.compTankAria' : 'table.compTipperAria')}
         onClick={stopPropagation}
         onKeyDown={stopPropagation}
         onChange={(e) => (e.target.value ? assignCompartment(unitId, vehicle.id, e.target.value) : unplaceUnits([unitId]))}
-        title={current ? bulk.compartments.find((c) => c.id === current)?.label : 'Not loaded'}
+        title={current ? bulk.compartments.find((c) => c.id === current)?.label : t('table.notLoaded')}
         className={`${inputClass} h-7 px-1 pr-5 text-[11px] num`}
       >
       <option value="">—</option>
@@ -253,7 +242,7 @@ function CompartmentCell({ plan, vehicle, unitId, current, disabled }: { plan: P
         return (
           <option key={c.id} value={c.id}>
             {short}
-            {c.id === current ? '' : occupant ? (current ? ` · swap with ${occupant}` : ` · unloads ${occupant}`) : ' · empty'}
+            {c.id === current ? '' : occupant ? t(current ? 'table.compSwapWith' : 'table.compUnloads', { name: occupant }) : t('table.compEmpty')}
           </option>
         );
       })}
@@ -263,6 +252,7 @@ function CompartmentCell({ plan, vehicle, unitId, current, disabled }: { plan: P
 }
 
 export function ItemTable() {
+  const { t, locale } = useI18n();
   const plan = useDisplayPlan();
   const ev = useEvaluation();
   const sys = plan.settings.units;
@@ -283,10 +273,26 @@ export function ItemTable() {
   const [sort, setSort] = useState<{ key: SortKey; dir: 1 | -1 } | null>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
 
+  const columns: { key: SortKey; label: string; className?: string }[] = [
+    { key: 'item', label: t('table.col.item') },
+    { key: 'sku', label: t('table.col.sku') },
+    { key: 'origin', label: t('table.col.origin') },
+    { key: 'category', label: t('table.col.category') },
+    { key: 'qty', label: t('table.col.qty'), className: 'text-right' },
+    { key: 'dims', label: t('table.col.dims') },
+    { key: 'weight', label: t('table.col.weight'), className: 'text-right' },
+    { key: 'bay', label: t('table.col.bay') },
+    { key: 'customer', label: t('table.col.customer') },
+    { key: 'stop', label: t('table.col.stop') },
+    { key: 'temp', label: t('table.col.temp') },
+    { key: 'hazmat', label: t('table.col.hazmat') },
+    { key: 'status', label: t('table.col.status') },
+  ];
+
   const loaded = useMemo(() => {
     if (animation.mode !== 'load' || !animation.vehicleId) return null;
-    return new Set(loadingSequence(plan, animation.vehicleId).slice(0, animation.step).map((s) => s.unitId));
-  }, [plan, animation.mode, animation.vehicleId, animation.step]);
+    return new Set(loadingSequence(plan, animation.vehicleId, locale).slice(0, animation.step).map((s) => s.unitId));
+  }, [plan, animation.mode, animation.vehicleId, animation.step, locale]);
 
   const rows = useMemo<Row[]>(() => {
     const lineById = new Map(plan.lines.map((l) => [l.id, l]));
@@ -315,13 +321,14 @@ export function ItemTable() {
   const activeId = plan.vehicles.some((v) => v.id === activeVehicleId) ? activeVehicleId : plan.vehicles[0]?.id;
   const activeBulk = plan.vehicles.find((v) => v.id === activeId && v.bulk);
   const tab: TableTab = tableTab === 'vehicle2' && !secondId ? 'all' : tableTab;
+  const activeName = plan.vehicles.find((v) => v.id === activeId)?.name.split(' · ')[0] ?? t('common.vehicle');
   const tabs: { key: TableTab; label: string }[] = [
-    { key: 'all', label: 'All' },
-    { key: 'onVehicle', label: plan.vehicles.length > 1 ? `On ${plan.vehicles.find((v) => v.id === activeId)?.name.split(' · ')[0] ?? 'vehicle'}` : 'On vehicle' },
-    { key: 'unplaced', label: 'Unplaced' },
-    ...(secondId ? [{ key: 'vehicle2' as const, label: 'Vehicle 2' }] : []),
-    { key: 'hazmat', label: 'Hazmat' },
-    { key: 'temperature', label: 'Temperature' },
+    { key: 'all', label: t('table.tab.all') },
+    { key: 'onVehicle', label: plan.vehicles.length > 1 ? t('table.tab.onNamed', { name: activeName }) : t('table.tab.onVehicle') },
+    { key: 'unplaced', label: t('table.tab.unplaced') },
+    ...(secondId ? [{ key: 'vehicle2' as const, label: t('table.tab.vehicle2') }] : []),
+    { key: 'hazmat', label: t('table.tab.hazmat') },
+    { key: 'temperature', label: t('table.tab.temperature') },
   ];
 
   const q = search.trim().toLowerCase();
@@ -330,7 +337,16 @@ export function ItemTable() {
       if (!inTab(r, tab, activeId, secondId)) return false;
       if (!q) return true;
       const s = r.unit.spec;
-      return [s.name, s.sku, s.material?.name ?? '', r.customer?.name ?? '', r.stop?.name ?? '', `stop ${r.unit.stopSeq}`].some((t) => t.toLowerCase().includes(q));
+      return [
+        s.name,
+        s.sku,
+        s.material?.name ?? '',
+        s.material ? materialName(s.material.materialId, s.material.name, locale) : '',
+        r.customer?.name ?? '',
+        r.stop?.name ?? '',
+        `stop ${r.unit.stopSeq}`,
+        t('common.stopLabel', { seq: r.unit.stopSeq }),
+      ].some((str) => str.toLowerCase().includes(q));
     });
     if (!sort) return list;
     return list
@@ -342,26 +358,26 @@ export function ItemTable() {
         return c * sort.dir || a.i - b.i;
       })
       .map((x) => x.r);
-  }, [rows, tab, q, sort, activeId, secondId]);
+  }, [rows, tab, q, sort, activeId, secondId, locale, t]);
 
   const highlighted = useMemo(() => new Set(highlightLines), [highlightLines]);
   /** "Split into legal loads" advice per bulk line whose fill exceeds the legal maximum. */
   const splits = useMemo(() => {
     const map = new Map<Id, SplitAdvice>();
     for (const line of plan.lines) {
-      const advice = splitAdvice(plan, line);
+      const advice = splitAdvice(plan, line, locale);
       if (advice) map.set(line.id, advice);
     }
     return map;
-  }, [plan]);
+  }, [plan, locale]);
   const selected = useMemo(() => new Set(selection), [selection]);
 
   // Fade highlighted (e.g. urgent) rows after a few seconds and bring the first one into view.
   useEffect(() => {
     if (!highlightLines.length) return;
     scrollRowIntoView(scrollRef.current, `[data-line="${CSS.escape(highlightLines[0])}"]`);
-    const t = setTimeout(() => useStore.getState().setHighlightLines([]), HIGHLIGHT_MS);
-    return () => clearTimeout(t);
+    const timer = setTimeout(() => useStore.getState().setHighlightLines([]), HIGHLIGHT_MS);
+    return () => clearTimeout(timer);
   }, [highlightLines]);
 
   // Selecting a unit elsewhere (3D) scrolls its row into view inside the table.
@@ -379,14 +395,24 @@ export function ItemTable() {
     const { toast, plan: committed } = store();
     const s = r.unit.spec;
     const vehicleId = targetVehicleId(s);
-    const needed = !isBulk(s) ? 'box or flatbed vehicle' : s.material?.state === 'solid' ? 'dump truck' : 'tanker';
+    const neededKey = !isBulk(s) ? 'table.neededBox' : s.material?.state === 'solid' ? 'table.neededTipper' : 'table.neededTanker';
+    const needed = t(neededKey);
     if (!vehicleId) {
-      toast(`${s.name} needs a ${needed}: add one to this plan`, 'error');
+      toast(t('table.toastNeedsVehicle', { name: s.name, needed }), 'error');
       return;
     }
-    const name = committed.vehicles.find((v) => v.id === vehicleId)?.name ?? 'the vehicle';
-    if (placeOnVehicle([r.unit.id], vehicleId)) toast(`Placed ${s.name} on ${name}`, 'success');
-    else toast(isBulk(s) ? `No free ${needed === 'tanker' ? 'compartment' : 'dump body'} on ${name} can take ${s.name}` : `No legal space for ${s.name} on ${name}`, 'error');
+    const name = committed.vehicles.find((v) => v.id === vehicleId)?.name ?? t('common.vehicle');
+    if (placeOnVehicle([r.unit.id], vehicleId)) toast(t('table.toastPlaced', { name: s.name, vehicle: name }), 'success');
+    else if (isBulk(s)) {
+      toast(
+        t('table.toastNoBulkSpace', {
+          space: t(neededKey === 'table.neededTanker' ? 'table.spaceComp' : 'table.spaceBody'),
+          vehicle: name,
+          name: s.name,
+        }),
+        'error',
+      );
+    } else toast(t('table.toastNoFloorSpace', { name: s.name, vehicle: name }), 'error');
   };
 
   /** Turns each over-limit fill into `count` equal legal fills (quantity × count, volume ÷ count, weight recomputed). */
@@ -397,20 +423,31 @@ export function ItemTable() {
     store().updateLine(line.id, { quantity, spec: { material, weightKg: materialWeightKg(material) } });
     store().setHighlightLines([line.id]);
     const each = formatMaterialVolume(advice.volumeL, m.state, sys, 1);
-    store().toast(`Split ${line.spec.name} into ${quantity} loads of ${each} (legal max ${formatMaterialVolume(advice.legalL, m.state, sys, 1)} on ${advice.vehicleName}). Place the new loads or add a vehicle.`, 'success');
+    store().toast(
+      t('table.toastSplit', {
+        name: line.spec.name,
+        qty: quantity,
+        each,
+        max: formatMaterialVolume(advice.legalL, m.state, sys, 1),
+        vehicle: advice.vehicleName,
+      }),
+      'success',
+    );
   };
+
+  const qtyText = (qty: number) => (locale === 'zh' ? `${qty} 件` : `${qty} unit${qty === 1 ? '' : 's'}`);
 
   const duplicate = (r: Row) => {
     const id = store().duplicateLine(r.line.id);
     if (id) {
       store().setHighlightLines([id]);
-      store().toast(`Duplicated ${r.unit.spec.name} (${r.line.quantity} unit${r.line.quantity === 1 ? '' : 's'}, unplaced)`, 'success');
+      store().toast(t('table.toastDuplicated', { name: r.unit.spec.name, qty: qtyText(r.line.quantity) }), 'success');
     }
   };
 
   const remove = (r: Row) => {
     store().removeLines([r.line.id]);
-    store().toast(`Deleted ${r.unit.spec.name} (${r.line.quantity} unit${r.line.quantity === 1 ? '' : 's'}). Ctrl+Z to undo`, 'info');
+    store().toast(t('table.toastDeleted', { name: r.unit.spec.name, qty: qtyText(r.line.quantity) }), 'info');
   };
 
   const toggleSort = (key: SortKey) =>
@@ -426,9 +463,9 @@ export function ItemTable() {
           className="mr-auto"
           title={
             <span>
-              Items{' '}
+              {t('table.title')}{' '}
               <span className="font-normal text-muted">
-                · <span className="font-mono num">{ev.units.length}</span> units in <span className="font-mono num">{plan.lines.length}</span> lines · <span className="font-mono num">{formatWeight(totalKg, sys)}</span>
+                {t('table.summary', { units: ev.units.length, lines: plan.lines.length, weight: formatWeight(totalKg, sys) })}
               </span>
             </span>
           }
@@ -438,43 +475,43 @@ export function ItemTable() {
           <input
             value={search}
             onChange={(e) => store().setSearch(e.target.value)}
-            placeholder="Search name, SKU, customer, stop"
-            aria-label="Search items"
+            placeholder={t('table.searchPlaceholder')}
+            aria-label={t('table.searchAria')}
             className={`${inputClass} h-8 pl-8 pr-8`}
           />
           {search && (
-            <button type="button" aria-label="Clear search" onClick={() => store().setSearch('')} className="absolute right-2 top-1/2 -translate-y-1/2 text-muted hover:text-ink">
+            <button type="button" aria-label={t('table.clearSearch')} onClick={() => store().setSearch('')} className="absolute right-2 top-1/2 -translate-y-1/2 text-muted hover:text-ink">
               <X className="h-4 w-4" />
             </button>
           )}
         </div>
         <Button size="sm" variant="primary" icon={<Plus className="h-3.5 w-3.5" />} onClick={() => store().openDialog('itemEditor', { mode: 'create' })}>
-          New item
+          {locale === 'zh' ? '新增货物' : 'New item'}
         </Button>
         <Button size="sm" icon={<Upload className="h-3.5 w-3.5" />} onClick={() => store().openDialog('import', true)}>
-          Import CSV
+          {t('topbar.menu.importCsv').replace(/…$/, '')}
         </Button>
         <Button size="sm" icon={<Download className="h-3.5 w-3.5" />} disabled={!plan.lines.length} onClick={() => downloadItemsCsv(store().plan)}>
-          Export CSV
+          {t('table.exportCsv')}
         </Button>
       </div>
 
-      <div role="tablist" aria-label="Item filters" className="flex gap-1 overflow-x-auto border-b border-line px-3">
-        {tabs.map((t) => {
-          const count = rows.filter((r) => inTab(r, t.key, activeId, secondId)).length;
-          const active = t.key === tab;
+      <div role="tablist" aria-label={t('table.filtersAria')} className="flex gap-1 overflow-x-auto border-b border-line px-3">
+        {tabs.map((item) => {
+          const count = rows.filter((r) => inTab(r, item.key, activeId, secondId)).length;
+          const active = item.key === tab;
           return (
             <button
-              key={t.key}
+              key={item.key}
               type="button"
               role="tab"
               aria-selected={active}
-              onClick={() => store().setTableTab(t.key)}
+              onClick={() => store().setTableTab(item.key)}
               className={`-mb-px flex items-center gap-1.5 whitespace-nowrap border-b-2 px-2.5 py-2 text-xs font-medium transition-colors focus-visible:outline-2 focus-visible:outline-accent ${
                 active ? 'border-accent text-ink' : 'border-transparent text-muted hover:text-ink'
               }`}
             >
-              {t.label}
+              {item.label}
               <span className={`rounded-full px-1.5 font-mono num text-[10.5px] ${active ? 'bg-accent-soft text-accent-strong' : 'bg-black/5 text-muted'}`}>{count}</span>
             </button>
           );
@@ -483,14 +520,14 @@ export function ItemTable() {
 
       {plan.lines.length === 0 ? (
         <div className="flex flex-col items-center gap-3 px-6 py-10 text-center">
-          <p className="text-sm font-medium text-ink">No items in this plan yet</p>
-          <p className="max-w-md text-xs text-muted">Add cargo with dimensions, weight and handling rules, start from one of the templates, or import a spreadsheet.</p>
+          <p className="text-sm font-medium text-ink">{t('table.emptyTitle')}</p>
+          <p className="max-w-md text-xs text-muted">{t('table.emptyDesc')}</p>
           <div className="flex gap-2">
             <Button variant="primary" size="sm" icon={<Plus className="h-3.5 w-3.5" />} onClick={() => store().openDialog('itemEditor', { mode: 'create' })}>
-              New item
+              {locale === 'zh' ? '新增货物' : 'New item'}
             </Button>
             <Button size="sm" icon={<Upload className="h-3.5 w-3.5" />} onClick={() => store().openDialog('import', true)}>
-              Import CSV
+              {t('topbar.menu.importCsv').replace(/…$/, '')}
             </Button>
           </div>
         </div>
@@ -499,8 +536,9 @@ export function ItemTable() {
           <table className="w-full border-separate border-spacing-0 text-xs">
             <thead className="sticky top-0 z-10 bg-card">
               <tr>
-                {COLUMNS.map((c) => {
+                {columns.map((c) => {
                   const dir = sort?.key === c.key ? sort.dir : 0;
+                  const colName = locale === 'en' ? c.label.toLowerCase() : c.label;
                   return (
                     <th
                       key={c.key}
@@ -511,7 +549,7 @@ export function ItemTable() {
                       <button
                         type="button"
                         onClick={() => toggleSort(c.key)}
-                        title={dir === 1 ? `Sorted by ${c.label.toLowerCase()} (ascending)` : dir === -1 ? `Sorted by ${c.label.toLowerCase()} (descending)` : `Sort by ${c.label.toLowerCase()}`}
+                        title={t(dir === 1 ? 'table.sortAsc' : dir === -1 ? 'table.sortDesc' : 'table.sortBy', { col: colName })}
                         className={`inline-flex items-center gap-0.5 whitespace-nowrap rounded hover:text-ink hover:underline decoration-dotted underline-offset-2 focus-visible:outline-2 focus-visible:outline-accent ${dir ? 'text-ink' : ''}`}
                       >
                         {c.label}
@@ -521,7 +559,7 @@ export function ItemTable() {
                   );
                 })}
                 <th scope="col" className="border-b border-line px-1.5 py-1.5 pr-3 text-right font-medium text-muted">
-                  Actions
+                  {t('table.col.actions')}
                 </th>
               </tr>
             </thead>
@@ -564,7 +602,7 @@ export function ItemTable() {
                             {unit.index + 1}/{line.quantity}
                           </span>
                         )}
-                        {placement?.pinned && <Pin aria-label="Pinned" className="h-3 w-3 text-accent-strong" />}
+                        {placement?.pinned && <Pin aria-label={t('table.pinned')} className="h-3 w-3 text-accent-strong" />}
                       </div>
                     </td>
                     <td className={`${cell} font-mono text-ink-soft`}>
@@ -583,19 +621,19 @@ export function ItemTable() {
                       </span>
                     </td>
                     <td className={`${cell} text-right`}>
-                      <InlineNumber display={line.quantity} value={line.quantity} digits={0} min={1} label="Quantity" disabled={locked} onCommit={(n) => store().updateLine(line.id, { quantity: Math.round(n) })} />
+                      <InlineNumber display={line.quantity} value={line.quantity} digits={0} min={1} label={t('table.quantity')} disabled={locked} onCommit={(n) => store().updateLine(line.id, { quantity: Math.round(n) })} />
                       {s.material ? (
-                        <div className="ml-auto max-w-20 truncate text-[10.5px] text-muted" title={`${formatMaterialVolume(s.material.volumeL, s.material.state, sys)} ${s.material.name}`}>
-                          {formatMaterialVolume(s.material.volumeL, s.material.state, sys)} {s.material.name}
+                        <div className="ml-auto max-w-20 truncate text-[10.5px] text-muted" title={`${formatMaterialVolume(s.material.volumeL, s.material.state, sys)} ${materialName(s.material.materialId, s.material.name, locale)}`}>
+                          {formatMaterialVolume(s.material.volumeL, s.material.state, sys)} {materialName(s.material.materialId, s.material.name, locale)}
                         </div>
                       ) : (
                         line.contents && <div className="ml-auto max-w-20 truncate text-[10.5px] text-muted" title={line.contents}>{line.contents}</div>
                       )}
                     </td>
-                    <td className={`${cell} num text-[11px] text-ink-soft`}>{isBulk(s) ? <span className="text-muted" title="Loose bulk: carried in a tank compartment or dump body">—</span> : formatDims(s.dims, sys)}</td>
+                    <td className={`${cell} num text-[11px] text-ink-soft`}>{isBulk(s) ? <span className="text-muted" title={t('table.bulkDashTitle')}>—</span> : formatDims(s.dims, sys)}</td>
                     <td className={`${cell} text-right`}>
                       {s.material ? (
-                        <span className="px-1 font-mono num" title="Calculated: volume × density + container">
+                        <span className="px-1 font-mono num" title={t('table.weightCalcTitle')}>
                           {formatWeight(s.weightKg, sys)}
                         </span>
                       ) : (
@@ -604,7 +642,7 @@ export function ItemTable() {
                           value={fromKg(s.weightKg, wUnit)}
                           digits={1}
                           min={Number.MIN_VALUE}
-                          label={`Weight per unit (${wUnit})`}
+                          label={t('table.weightPerUnit', { unit: wUnit })}
                           disabled={locked}
                           onCommit={(n) => store().updateLine(line.id, { spec: { weightKg: toKg(n, wUnit) } })}
                         />
@@ -615,7 +653,7 @@ export function ItemTable() {
                         <CompartmentCell plan={plan} vehicle={activeBulk} unitId={unit.id} current={placement?.compartmentId} disabled={locked} />
                       ) : placement ? (
                         <>
-                          {plan.vehicles.length > 1 && <span className="text-muted">T{r.vehicleIndex + 1} · </span>}
+                          {plan.vehicles.length > 1 && <span className="text-muted">{locale === 'zh' ? `${r.vehicleIndex + 1}号车 · ` : `T${r.vehicleIndex + 1} · `}</span>}
                           {r.bay}
                         </>
                       ) : (
@@ -633,17 +671,20 @@ export function ItemTable() {
                     </td>
                     <td className={cell}>
                       {s.temp === 'ambient' ? (
-                        <span className="text-muted">Ambient</span>
+                        <span className="text-muted">{tempLabel('ambient', locale)}</span>
                       ) : (
                         <span className="inline-flex items-center gap-1 font-medium" style={{ color: TEMP_COLORS[s.temp] }}>
                           <ColorDot color={TEMP_COLORS[s.temp]} size={7} />
-                          {TEMP_LABELS[s.temp]}
+                          {tempLabel(s.temp, locale)}
                         </span>
                       )}
                     </td>
                     <td className={cell}>
                       {s.hazmat ? (
-                        <span className="inline-flex items-center gap-1" title={`Class ${s.hazmat.hazClass} · ${HAZMAT_CLASS_NAMES[s.hazmat.hazClass] ?? ''}${s.hazmat.packingGroup ? ` · PG ${s.hazmat.packingGroup}` : ''}`}>
+                        <span
+                          className="inline-flex items-center gap-1"
+                          title={`${t('scene.legendClass', { cls: s.hazmat.hazClass })} · ${hazmatClassName(s.hazmat.hazClass, locale)}${s.hazmat.packingGroup ? ` · ${locale === 'zh' ? `包装 ${s.hazmat.packingGroup}` : `PG ${s.hazmat.packingGroup}`}` : ''}`}
+                        >
                           <span className="inline-grid h-4 min-w-6 place-items-center rounded px-1 font-mono text-[10px] font-bold text-white" style={{ background: hazmatColor(s.hazmat.hazClass) }}>
                             {s.hazmat.hazClass}
                           </span>
@@ -662,28 +703,31 @@ export function ItemTable() {
                       <div className="flex items-center justify-end [&>button]:h-6! [&>button]:w-6!">
                         {placement ? (
                           <>
-                            <IconButton size="sm" label={placement.pinned ? 'Unpin' : 'Pin (optimiser keeps it)'} active={placement.pinned} disabled={locked} onClick={() => store().togglePin(unit.id)}>
+                            <IconButton size="sm" label={t(placement.pinned ? 'table.unpinLabel' : 'table.pinLabel')} active={placement.pinned} disabled={locked} onClick={() => store().togglePin(unit.id)}>
                               {placement.pinned ? <PinOff className="h-3.5 w-3.5" /> : <Pin className="h-3.5 w-3.5" />}
                             </IconButton>
-                            <IconButton size="sm" label="Remove from vehicle" disabled={locked} onClick={() => store().unplaceUnits([unit.id])}>
+                            <IconButton size="sm" label={t('table.removeFromVehicle')} disabled={locked} onClick={() => store().unplaceUnits([unit.id])}>
                               <PackageMinus className="h-3.5 w-3.5" />
                             </IconButton>
                           </>
                         ) : (
-                          <IconButton size="sm" label="Place on a vehicle (active vehicle first)" disabled={locked} onClick={() => place(r)}>
+                          <IconButton size="sm" label={t('table.placeOnVehicle')} disabled={locked} onClick={() => place(r)}>
                             <PackagePlus className="h-3.5 w-3.5" />
                           </IconButton>
                         )}
-                        <IconButton size="sm" label="Edit line" disabled={locked} onClick={() => store().openDialog('itemEditor', { mode: 'edit', lineId: line.id })}>
+                        <IconButton size="sm" label={t('table.editLine')} disabled={locked} onClick={() => store().openDialog('itemEditor', { mode: 'edit', lineId: line.id })}>
                           <Pencil className="h-3.5 w-3.5" />
                         </IconButton>
-                        <IconButton size="sm" label="Duplicate line" disabled={locked} onClick={() => duplicate(r)}>
+                        <IconButton size="sm" label={t('table.duplicateLine')} disabled={locked} onClick={() => duplicate(r)}>
                           <Copy className="h-3.5 w-3.5" />
                         </IconButton>
                         {splits.get(line.id) && (
                           <IconButton
                             size="sm"
-                            label={`Split into legal loads: ${splits.get(line.id)!.count * line.quantity} × ${formatMaterialVolume(splits.get(line.id)!.volumeL, s.material!.state, sys, 1)}`}
+                            label={t('table.splitTitle', {
+                              count: splits.get(line.id)!.count * line.quantity,
+                              vol: formatMaterialVolume(splits.get(line.id)!.volumeL, s.material!.state, sys, 1),
+                            })}
                             disabled={locked}
                             onClick={() => split(line, splits.get(line.id)!)}
                             className="text-bad hover:bg-bad-soft"
@@ -691,7 +735,7 @@ export function ItemTable() {
                             <Scissors className="h-3.5 w-3.5" />
                           </IconButton>
                         )}
-                        <IconButton size="sm" label="Delete line" disabled={locked} onClick={() => remove(r)} className="hover:text-bad">
+                        <IconButton size="sm" label={t('table.deleteLine')} disabled={locked} onClick={() => remove(r)} className="hover:text-bad">
                           <Trash2 className="h-3.5 w-3.5" />
                         </IconButton>
                       </div>
@@ -705,19 +749,19 @@ export function ItemTable() {
             <div className="flex flex-col items-center gap-2 px-6 py-8 text-center text-xs text-muted">
               {q ? (
                 <>
-                  No units match “{search}”{tab !== 'all' ? ' in this tab' : ''}.
+                  {t('table.noMatch', { query: search, inTab: tab !== 'all' ? t('table.inThisTab') : '' })}
                   <Button size="sm" variant="ghost" onClick={() => store().setSearch('')}>
-                    Clear search
+                    {t('table.clearSearch')}
                   </Button>
                 </>
               ) : tab === 'unplaced' ? (
-                'Every unit is on a vehicle.'
+                t('table.emptyUnplaced')
               ) : tab === 'hazmat' ? (
-                'No dangerous goods in this plan.'
+                t('table.emptyHazmat')
               ) : tab === 'temperature' ? (
-                'No chilled or frozen items in this plan.'
+                t('table.emptyTemp')
               ) : (
-                'No units on this vehicle yet. Place items from the Unplaced tab or run Optimise.'
+                t('table.emptyVehicle')
               )}
             </div>
           )}

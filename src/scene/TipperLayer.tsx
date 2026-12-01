@@ -5,6 +5,8 @@ import { heatColor } from '../domain/colors';
 import type { Customer, Stop, UnitSystem, Vehicle } from '../domain/types';
 import { materialColor } from '../domain/materials';
 import { formatMass, formatMaterialDensity, formatMaterialVolume, formatPercent } from '../domain/units';
+import { useI18n } from '../i18n';
+import { materialName, translateLimitLabel } from '../i18n/domain';
 import { maxLegalFill, type MassPoint } from '../physics';
 import type { LoadStep } from '../sim/sequence';
 import { useStore } from '../state/store';
@@ -280,6 +282,7 @@ function bandMaterial(color: string): MeshStandardMaterial {
 }
 
 function BodyTooltip({ vehicle, fill, points, stops, customers, units }: TipperLayerProps) {
+  const { t, locale } = useI18n();
   const body = vehicle.bulk?.compartments[0];
   const { l, w, h } = vehicle.cargo;
   const pos = toThree(l / 2, w / 2, h + 0.5);
@@ -293,7 +296,7 @@ function BodyTooltip({ vehicle, fill, points, stops, customers, units }: TipperL
     return (
       <SceneLabel position={pos} zIndex={40}>
         <div className="num w-max -translate-x-1/2 -translate-y-full rounded-lg border border-line bg-card/95 px-2.5 py-1.5 font-mono text-xs text-ink-soft shadow-card">
-          Dump body · empty · {formatMaterialVolume(body.capacityL, 'solid', units)}
+          {t('scene.tipDumpEmpty', { cap: formatMaterialVolume(body.capacityL, 'solid', units) })}
         </div>
       </SceneLabel>
     );
@@ -306,29 +309,29 @@ function BodyTooltip({ vehicle, fill, points, stops, customers, units }: TipperL
       <div className="w-max max-w-72 -translate-x-1/2 -translate-y-full rounded-lg border border-line bg-card/95 px-2.5 py-2 text-xs shadow-card">
         <div className="mb-1 flex items-center gap-1.5 font-semibold text-ink">
           <span className="inline-block h-2.5 w-2.5 shrink-0 rounded-full" style={{ background: materialColor(material.materialId, 'solid') }} />
-          <span className="truncate">{material.name}</span>
+          <span className="truncate">{materialName(material.materialId, material.name, locale)}</span>
         </div>
         <dl className="grid grid-cols-[auto_1fr] gap-x-2 gap-y-0.5 text-muted">
-          <dt>Volume</dt>
+          <dt>{t('itemEd.volume')}</dt>
           <dd className="num font-mono text-ink-soft">
             {formatMaterialVolume(material.volumeL, 'solid', units)} / {formatMaterialVolume(body.capacityL, 'solid', units)}
           </dd>
-          <dt>Fill</dt>
+          <dt>{locale === 'zh' ? '充装率' : 'Fill'}</dt>
           <dd className="num font-mono text-ink-soft">{formatPercent(fill.fill)}</dd>
-          <dt>Weight</dt>
+          <dt>{t('table.col.weight')}</dt>
           <dd className="num font-mono text-ink-soft">{formatMass(fill.unit.spec.weightKg, units)}</dd>
-          <dt>Density</dt>
+          <dt>{t('itemEd.density')}</dt>
           <dd className="num font-mono text-ink-soft">{formatMaterialDensity(material.densityKgPerL, 'solid', units)}</dd>
           {legal && (
             <>
-              <dt>Legal max</dt>
+              <dt>{locale === 'zh' ? '合法上限' : 'Legal max'}</dt>
               <dd className={`num font-mono ${over ? 'font-semibold text-bad' : 'text-ink-soft'}`}>
-                {formatMaterialVolume(legal.litres, 'solid', units)} ({legal.limitedBy})
+                {formatMaterialVolume(legal.litres, 'solid', units)} ({translateLimitLabel(legal.limitedBy, locale)})
               </dd>
             </>
           )}
-          <dt>Stop</dt>
-          <dd className="text-ink-soft">{stop ? `${stop.sequence} · ${customer?.name ?? stop.name}` : 'No stop'}</dd>
+          <dt>{t('table.col.stop')}</dt>
+          <dd className="text-ink-soft">{stop ? `${stop.sequence} · ${customer?.name ?? stop.name}` : t('scene.tipNoStop')}</dd>
         </dl>
       </div>
     </SceneLabel>

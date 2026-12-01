@@ -1,11 +1,12 @@
 import { ChevronDown, ChevronUp, CircleAlert, Plus, Trash2, TriangleAlert, Truck } from 'lucide-react';
 import { useCallback, useMemo, useState, type ReactNode } from 'react';
-import { TEMP_LABELS } from '../../domain/colors';
 import { uid } from '../../domain/ids';
 import { materialDef } from '../../domain/materials';
 import { createCustomVehicle, createVehicle, PRESET_CATEGORIES, sliderPositions, VEHICLE_PRESETS, vehicleTareKg } from '../../domain/presets';
 import type { AccessSide, ArticStatics, AxleGroup, BodyStyle, BulkSpec, Compartment, FuelProfile, Id, Region, TempClass, UnitSystem, Vehicle, VehicleKind } from '../../domain/types';
 import { bigLengthUnit, formatLength, formatLitres, formatMass, formatMaterialVolume, formatPercent, kgToLb, L_PER_US_GAL, lbToKg, lPer100kmToMpg, M_PER_FT, weightUnit } from '../../domain/units';
+import { useI18n } from '../../i18n';
+import { bodyStyleLabel, materialName, presetCategoryLabel, presetDisplayName, presetDisplaySummary, regionLabel, tempLabel, translateLimitLabel, vehicleKindLabel } from '../../i18n/domain';
 import { curvePeak, loadDistributionCurve, maxLegalFill } from '../../physics';
 import { useUnitSystem } from '../../state/hooks';
 import { useStore } from '../../state/store';
@@ -32,41 +33,15 @@ import {
 import { LoadCurveChart, VehicleSchematic } from './VehiclePreview';
 
 const CUSTOM = 'custom';
-const REGIONS: { value: Region; label: string }[] = [
-  { value: 'ID', label: 'Indonesia' },
-  { value: 'EU', label: 'EU' },
-  { value: 'US', label: 'US' },
-  { value: 'INTL', label: 'International (ISO)' },
-  { value: 'custom', label: 'Other' },
-];
-/** Region names shown in the "Start from" options (same wording as the vehicle picker). */
-const REGION_LABELS: Record<Region, string> = { ID: 'Indonesia', EU: 'Europe', US: 'North America', INTL: 'International', custom: 'Other' };
-const KINDS: { value: VehicleKind; label: string }[] = [
-  { value: 'van', label: 'Van' },
-  { value: 'rigid', label: 'Rigid truck' },
-  { value: 'semi', label: 'Semi-trailer' },
-  { value: 'container', label: 'Container chassis' },
-  { value: 'flatbed', label: 'Flatbed' },
-  { value: 'tanker', label: 'Tanker' },
-  { value: 'tipper', label: 'Dump truck' },
-];
+const REGION_VALUES: Region[] = ['ID', 'EU', 'US', 'INTL', 'custom'];
+const KIND_VALUES: VehicleKind[] = ['van', 'rigid', 'semi', 'container', 'flatbed', 'tanker', 'tipper'];
 /** Kinds whose body can be a box, curtainsider, wingbox or dropside. */
 const STYLED_KINDS: VehicleKind[] = ['van', 'rigid', 'semi'];
-const BODY_STYLES: { value: BodyStyle; label: string }[] = [
-  { value: 'box', label: 'Box' },
-  { value: 'curtain', label: 'Curtainsider' },
-  { value: 'wingbox', label: 'Wingbox' },
-  { value: 'dropside', label: 'Dropside' },
-];
+const BODY_STYLE_VALUES: BodyStyle[] = ['box', 'curtain', 'wingbox', 'dropside'];
 /** Reference loads shown for a dump body: struck capacity × bulk density. */
 const DUMP_REFERENCE = ['sand-dry', 'sand-wet', 'gravel', 'coal'].flatMap((id) => materialDef(id) ?? []);
-const ACCESS: { value: AccessSide; label: string }[] = [
-  { value: 'rear', label: 'Rear' },
-  { value: 'side', label: 'Side' },
-  { value: 'top', label: 'Top' },
-];
-const TEMPS = (Object.keys(TEMP_LABELS) as TempClass[]).map((t) => ({ value: t, label: TEMP_LABELS[t] }));
-const COUNTS = ['1', '2', '3', '4'].map((c) => ({ value: c, label: c === '1' ? 'Single' : c === '2' ? 'Tandem' : c === '3' ? 'Tridem' : '4 axles' }));
+const ACCESS_VALUES: AccessSide[] = ['rear', 'side', 'top'];
+const TEMP_KEYS: TempClass[] = ['ambient', 'chilled', 'frozen'];
 const DEFAULT_SLIDER_STEP = 0.1524;
 
 function Section({ title, children, right }: { title: string; children: ReactNode; right?: ReactNode }) {
@@ -130,44 +105,52 @@ interface GroupFieldsProps {
   xInput?: ReactNode;
 }
 
-function GroupFields({ group: g, onChange, sys, xLabel = 'Position', xHint, fixedX, showTare = true, xInput }: GroupFieldsProps) {
+function GroupFields({ group: g, onChange, sys, xLabel, xHint, fixedX, showTare = true, xInput }: GroupFieldsProps) {
+  const { t } = useI18n();
   const lu = bigLengthUnit(sys);
   const wu = weightUnit(sys);
+  const resolvedXLabel = xLabel ?? t('vehEd.position');
+  const counts = [
+    { value: '1', label: t('vehEd.axleCount.1') },
+    { value: '2', label: t('vehEd.axleCount.2') },
+    { value: '3', label: t('vehEd.axleCount.3') },
+    { value: '4', label: t('vehEd.axleCount.4') },
+  ];
   const set = (patch: Partial<AxleGroup>) => onChange({ ...g, ...patch });
   return (
     <div className="rounded-lg bg-canvas/70 p-3">
       <div className={grid}>
-        <Field label="Label">
+        <Field label={t('vehEd.compLabel')}>
           <TextInput value={g.label} onChange={(e) => set({ label: e.target.value })} />
         </Field>
         {!fixedX && (
-          <Field label={xLabel} hint={xHint}>
-            {xInput ?? <LengthInput metres={g.x} onChange={(x) => set({ x })} unit={lu} min={-30} aria-label={`${g.label} ${xLabel}`} />}
+          <Field label={resolvedXLabel} hint={xHint}>
+            {xInput ?? <LengthInput metres={g.x} onChange={(x) => set({ x })} unit={lu} min={-30} aria-label={`${g.label} ${resolvedXLabel}`} />}
           </Field>
         )}
-        <Field label="Axles">
+        <Field label={t('vehEd.axlesLabel')}>
           <Select
             value={String(g.count)}
             onChange={(c) => set({ count: Number(c), spread: Number(c) === 1 ? 0 : g.spread || 1.3 })}
-            options={COUNTS}
-            aria-label={`${g.label} axle count`}
+            options={counts}
+            aria-label={`${g.label} ${t('vehEd.axlesLabel')}`}
           />
         </Field>
         {g.count > 1 && (
-          <Field label="Spread (first to last axle)">
-            <LengthInput metres={g.spread} onChange={(spread) => set({ spread })} unit={lu} aria-label={`${g.label} spread`} />
+          <Field label={t('vehEd.spread')}>
+            <LengthInput metres={g.spread} onChange={(spread) => set({ spread })} unit={lu} aria-label={`${g.label} ${t('vehEd.spread')}`} />
           </Field>
         )}
         {showTare && (
-          <Field label="Tare load" hint="From registration papers or a weighbridge ticket">
-            <WeightInput kg={g.tareKg} onChange={(tareKg) => set({ tareKg })} unit={wu} aria-label={`${g.label} tare`} />
+          <Field label={t('vehEd.tareLoad')} hint={t('vehEd.tareHint')}>
+            <WeightInput kg={g.tareKg} onChange={(tareKg) => set({ tareKg })} unit={wu} aria-label={`${g.label} ${t('vehEd.tareLoad')}`} />
           </Field>
         )}
-        <Field label="Max load">
-          <WeightInput kg={g.maxKg} onChange={(maxKg) => set({ maxKg })} unit={wu} aria-label={`${g.label} max load`} />
+        <Field label={t('vehEd.maxLoad')}>
+          <WeightInput kg={g.maxKg} onChange={(maxKg) => set({ maxKg })} unit={wu} aria-label={`${g.label} ${t('vehEd.maxLoad')}`} />
         </Field>
-        <Field label="Min share of gross" hint="0 = no minimum">
-          <NumberInput value={(g.minShare ?? 0) * 100} onChange={(p) => set({ minShare: p > 0 ? p / 100 : undefined })} digits={1} min={0} max={90} suffix="%" aria-label={`${g.label} minimum share`} />
+        <Field label={t('vehEd.minShare')} hint={t('vehEd.minShareHint')}>
+          <NumberInput value={(g.minShare ?? 0) * 100} onChange={(p) => set({ minShare: p > 0 ? p / 100 : undefined })} digits={1} min={0} max={90} suffix="%" aria-label={`${g.label} ${t('vehEd.minShare')}`} />
         </Field>
       </div>
     </div>
@@ -184,6 +167,7 @@ function initialDraft(request: { mode: 'create' | 'edit'; vehicleId?: Id }, vehi
 
 /** Custom vehicle editor (create from a preset or edit an existing vehicle) with live side view and load curve. */
 export function VehicleEditor({ request }: { request: { mode: 'create' | 'edit'; vehicleId?: Id } }) {
+  const { t, locale } = useI18n();
   const sys = useUnitSystem();
   const vehicles = useStore((s) => s.plan.vehicles);
   const closeDialog = useStore((s) => s.closeDialog);
@@ -200,15 +184,15 @@ export function VehicleEditor({ request }: { request: { mode: 'create' | 'edit';
   const [autoLayout, setAutoLayout] = useState(() => !draft?.bulk || isAutoLayout(draft.bulk.compartments, draft.cargo.l));
   const close = useCallback(() => closeDialog('vehicleEditor'), [closeDialog]);
 
-  const issues = useMemo(() => (draft ? validateVehicle(draft, sys) : []), [draft, sys]);
+  const issues = useMemo(() => (draft ? validateVehicle(draft, sys, locale) : []), [draft, sys, locale]);
   const errors = issues.filter((i) => i.level === 'error');
   const curve = useMemo(() => (draft && !errors.length ? loadDistributionCurve(draft) : null), [draft, errors.length]);
   const peak = curve ? curvePeak(curve) : null;
 
   if (!draft) {
     return (
-      <Modal open title="Vehicle not found" onClose={close} icon={<Truck />}>
-        <p className="text-sm text-muted">This vehicle no longer exists in the plan.</p>
+      <Modal open title={t('vehEd.notFound')} onClose={close} icon={<Truck />}>
+        <p className="text-sm text-muted">{t('vehEd.notFoundDesc')}</p>
       </Modal>
     );
   }
@@ -274,15 +258,22 @@ export function VehicleEditor({ request }: { request: { mode: 'create' | 'edit';
           if (i >= 0) d.vehicles[i] = structuredClone(v);
           for (const id of orphanIds) delete d.placements[id];
         });
-        toast(`Saved ${v.name}; ${orphanIds.length} fill${orphanIds.length === 1 ? '' : 's'} returned to Unplaced`, 'success');
+        toast(
+          t('vehEd.toastSavedOrphan', {
+            name: v.name,
+            n: orphanIds.length,
+            plural: orphanIds.length === 1 ? '' : 's',
+          }),
+          'success',
+        );
       } else {
         updateVehicle(v);
-        toast(`Saved ${v.name}`, 'success');
+        toast(t('vehEd.toastSaved', { name: v.name }), 'success');
       }
     } else {
       const id = addVehicle(v);
       setActiveVehicle(id);
-      toast(`Added ${v.name}`, 'success');
+      toast(t('vehEd.toastAdded', { name: v.name }), 'success');
     }
     close();
   };
@@ -300,105 +291,113 @@ export function VehicleEditor({ request }: { request: { mode: 'create' | 'edit';
     set({ statics: snapToHole({ ...s, slider: { ...s.slider, ...patch } }) });
   };
 
+  const regions = REGION_VALUES.map((r) => ({ value: r, label: regionLabel(r, r === 'EU' || r === 'US' ? 'short' : 'full', locale) }));
+  const kinds = KIND_VALUES.map((k) => ({ value: k, label: vehicleKindLabel(k, locale) }));
+  const bodyStyles = BODY_STYLE_VALUES.map((b) => ({ value: b, label: bodyStyleLabel(b, locale) }));
+  const accessSides = ACCESS_VALUES.map((a) => ({ value: a, label: t(`vehEd.side.${a}`) }));
+  const temps = TEMP_KEYS.map((k) => ({ value: k, label: tempLabel(k, locale) }));
+
   return (
     <Modal
       open
       width="max-w-5xl"
       icon={<Truck />}
-      title={request.mode === 'edit' ? `Edit vehicle · ${v.name}` : 'New vehicle'}
+      title={request.mode === 'edit' ? t('vehEd.editTitle', { name: v.name }) : t('vehEd.createTitle')}
       onClose={close}
       footer={
         <>
           <span className={`mr-auto text-xs ${errors.length ? 'text-bad' : 'text-muted'}`}>
-            {errors.length ? `${errors.length} problem${errors.length === 1 ? '' : 's'} to fix before saving` : 'All values are approximate defaults; verify against vehicle documents.'}
+            {errors.length
+              ? t('vehEd.problemsToFix', { n: errors.length, plural: errors.length === 1 ? '' : 's' })
+              : t('vehEd.approxNote')}
           </span>
-          <Button onClick={close}>Cancel</Button>
+          <Button onClick={close}>{t('common.cancel')}</Button>
           <Button variant="primary" onClick={save} disabled={errors.length > 0}>
-            {request.mode === 'edit' ? 'Save vehicle' : 'Add vehicle'}
+            {request.mode === 'edit' ? t('vehEd.saveVehicle') : t('vehEd.addVehicle')}
           </Button>
         </>
       }
     >
       <div className="grid gap-4 lg:grid-cols-[minmax(0,1fr)_400px]">
         <div className="flex min-w-0 flex-col gap-4">
-          <Section title="General">
+          <Section title={t('vehEd.general')}>
             <div className={grid}>
               {request.mode === 'create' && (
-                <Field label="Start from" className="col-span-2 sm:col-span-3">
-                  <select value={presetId} onChange={(e) => choosePreset(e.target.value)} className={`${inputClass} pr-7`} aria-label="Start from preset">
+                <Field label={locale === 'zh' ? '基于预设模板' : 'Start from'} className="col-span-2 sm:col-span-3">
+                  <select value={presetId} onChange={(e) => choosePreset(e.target.value)} className={`${inputClass} pr-7`} aria-label={locale === 'zh' ? '选择预设车型' : 'Start from preset'}>
                     {PRESET_CATEGORIES.map((c) => (
-                      <optgroup key={c.id} label={c.label}>
+                      <optgroup key={c.id} label={presetCategoryLabel(c.id, locale)}>
                         {VEHICLE_PRESETS.filter((p) => p.category === c.id).map((p) => (
-                          <option key={p.id} value={p.id} title={p.summary}>
-                            {p.name} · {REGION_LABELS[p.region]}
+                          <option key={p.id} value={p.id} title={presetDisplaySummary(p.id, p.summary, locale)}>
+                            {presetDisplayName(p.id, p.name, locale)} · {regionLabel(p.region, 'full', locale)}
                           </option>
                         ))}
                       </optgroup>
                     ))}
-                    <optgroup label="Custom">
-                      <option value={CUSTOM}>Blank custom vehicle (rigid)</option>
+                    <optgroup label={t('common.custom')}>
+                      <option value={CUSTOM}>{t('vehEd.blankCustom')}</option>
                     </optgroup>
                   </select>
                 </Field>
               )}
-              <Field label="Name" className="col-span-2 sm:col-span-1">
+              <Field label={locale === 'zh' ? '名称' : 'Name'} className="col-span-2 sm:col-span-1">
                 <TextInput value={v.name} onChange={(e) => set({ name: e.target.value })} />
               </Field>
-              <Field label="Region">
-                <Select value={v.region} onChange={(region) => set({ region })} options={REGIONS} aria-label="Region" />
+              <Field label={t('vehEd.region')}>
+                <Select value={v.region} onChange={(region) => set({ region })} options={regions} aria-label={t('vehEd.region')} />
               </Field>
-              <Field label="Vehicle type">
-                <Select value={v.kind} onChange={setKind} options={KINDS} aria-label="Vehicle type" />
+              <Field label={t('vehEd.vehicleType')}>
+                <Select value={v.kind} onChange={setKind} options={kinds} aria-label={t('vehEd.vehicleType')} />
               </Field>
               {styled && (
                 <Field
-                  label="Body style"
-                  hint={v.body === 'wingbox' ? 'Both sides lift: loads from the rear, sides and top' : v.body === 'dropside' ? 'Open bed: the height is a load cap, sides and top open' : undefined}
+                  label={t('vehEd.bodyStyle')}
+                  hint={v.body === 'wingbox' ? t('vehEd.wingboxHint') : v.body === 'dropside' ? t('vehEd.dropsideHint') : undefined}
                 >
-                  <Select value={v.body ?? 'box'} onChange={(body) => setDraft(withBody(v, body))} options={BODY_STYLES} aria-label="Body style" />
+                  <Select value={v.body ?? 'box'} onChange={(body) => setDraft(withBody(v, body))} options={bodyStyles} aria-label={t('vehEd.bodyStyle')} />
                 </Field>
               )}
-              <Field label="Statics" className="col-span-2 sm:col-span-3">
+              <Field label={t('vehEd.statics')} className="col-span-2 sm:col-span-3">
                 <SegmentedControl
-                  label="Statics type"
+                  label={t('vehEd.statics')}
                   value={s.type}
-                  onChange={(t) => setDraft(withStaticsType(v, t))}
+                  onChange={(nextType) => setDraft(withStaticsType(v, nextType))}
                   options={[
-                    { value: 'rigid', label: 'Rigid (two axle groups)' },
-                    { value: 'artic', label: 'Tractor + semi-trailer' },
+                    { value: 'rigid', label: t('vehEd.staticsRigid') },
+                    { value: 'artic', label: t('vehEd.staticsArtic') },
                   ]}
                 />
               </Field>
             </div>
           </Section>
 
-          <Section title={tank ? 'Tank barrel and access' : dumpBody ? 'Dump body (inside) and access' : 'Cargo space and doors'}>
+          <Section title={t(tank ? 'vehEd.secTank' : dumpBody ? 'vehEd.secDump' : 'vehEd.secCargo')}>
             <div className={grid}>
-              <Field label={tank ? 'Barrel length' : dumpBody ? 'Body inside length' : 'Cargo length'}>
-                <LengthInput metres={v.cargo.l} onChange={(l) => setCargo({ l })} unit={lu} aria-label="Cargo length" />
+              <Field label={t(tank ? 'vehEd.barrelLen' : dumpBody ? 'vehEd.bodyLen' : 'vehEd.cargoLen')}>
+                <LengthInput metres={v.cargo.l} onChange={(l) => setCargo({ l })} unit={lu} aria-label={t('vehEd.cargoLen')} />
               </Field>
-              <Field label={tank ? 'Barrel width' : dumpBody ? 'Body inside width' : 'Cargo width'}>
-                <LengthInput metres={v.cargo.w} onChange={(w) => setCargo({ w })} unit={lu} aria-label="Cargo width" />
+              <Field label={t(tank ? 'vehEd.barrelWid' : dumpBody ? 'vehEd.bodyWid' : 'vehEd.cargoWid')}>
+                <LengthInput metres={v.cargo.w} onChange={(w) => setCargo({ w })} unit={lu} aria-label={t('vehEd.cargoWid')} />
               </Field>
-              <Field label={tank ? 'Barrel height' : dumpBody ? 'Side height' : v.walls ? 'Cargo height' : 'Height cap'}>
-                <LengthInput metres={v.cargo.h} onChange={(h) => setCargo({ h })} unit={lu} aria-label="Cargo height" />
+              <Field label={t(tank ? 'vehEd.barrelHt' : dumpBody ? 'vehEd.sideHt' : v.walls ? 'vehEd.cargoHt' : 'vehEd.heightCap')}>
+                <LengthInput metres={v.cargo.h} onChange={(h) => setCargo({ h })} unit={lu} aria-label={t('vehEd.cargoHt')} />
               </Field>
-              <Field label="Door width">
-                <LengthInput metres={v.door.w} onChange={(w) => set({ door: { ...v.door, w } })} unit={lu} aria-label="Door width" />
+              <Field label={t('vehEd.doorW')}>
+                <LengthInput metres={v.door.w} onChange={(w) => set({ door: { ...v.door, w } })} unit={lu} aria-label={t('vehEd.doorW')} />
               </Field>
-              <Field label="Door height">
-                <LengthInput metres={v.door.h} onChange={(h) => set({ door: { ...v.door, h } })} unit={lu} aria-label="Door height" />
+              <Field label={t('vehEd.doorH')}>
+                <LengthInput metres={v.door.h} onChange={(h) => set({ door: { ...v.door, h } })} unit={lu} aria-label={t('vehEd.doorH')} />
               </Field>
-              <Field label="Deck height" hint="Floor above ground">
-                <LengthInput metres={v.deckHeight} onChange={(deckHeight) => set({ deckHeight })} unit={lu} aria-label="Deck height" />
+              <Field label={t('vehEd.deckH')} hint={t('vehEd.deckHHint')}>
+                <LengthInput metres={v.deckHeight} onChange={(deckHeight) => set({ deckHeight })} unit={lu} aria-label={t('vehEd.deckH')} />
               </Field>
-              <Field label="Bay length" hint="Numbered floor bays B.01…">
-                <LengthInput metres={v.bayLength} onChange={(bayLength) => set({ bayLength })} unit={lu} aria-label="Bay length" />
+              <Field label={t('vehEd.bayLen')} hint={t('vehEd.bayLenHint')}>
+                <LengthInput metres={v.bayLength} onChange={(bayLength) => set({ bayLength })} unit={lu} aria-label={t('vehEd.bayLen')} />
               </Field>
               <div className="col-span-2 flex flex-col gap-1 text-xs">
-                <span className="font-medium text-ink-soft">Access sides</span>
+                <span className="font-medium text-ink-soft">{t('vehEd.accessSides')}</span>
                 <div className="flex flex-wrap gap-1.5">
-                  {ACCESS.map((a) => (
+                  {accessSides.map((a) => (
                     <button
                       key={a.value}
                       type="button"
@@ -415,32 +414,29 @@ export function VehicleEditor({ request }: { request: { mode: 'create' | 'edit';
               </div>
             </div>
             <div className="mt-3">
-              <Toggle checked={v.walls} onChange={(walls) => set({ walls })} label="Closed body (walls)" hint="Off for flatbeds and open decks" />
+              <Toggle checked={v.walls} onChange={(walls) => set({ walls })} label={t('vehEd.closedBody')} hint={t('vehEd.closedBodyHint')} />
             </div>
           </Section>
 
           {dumpBody && (
             <Section
-              title="Dump body"
+              title={vehicleKindLabel('tipper', locale)}
               right={
                 <span className="text-[11px] text-muted num">
-                  Struck capacity {formatMaterialVolume(dumpBody.capacityL, 'solid', sys, 2)} (level with the sides)
+                  {t('vehEd.struckCap', { vol: formatMaterialVolume(dumpBody.capacityL, 'solid', sys, 2) })}
                 </span>
               }
             >
               <div className="flex flex-col gap-3">
-                <p className="text-xs text-muted">
-                  The capacity follows the inside length × width × side height above. Heaping above the sides is over-dimension (ODOL); dense materials hit the payload long
-                  before the body looks full.
-                </p>
+                <p className="text-xs text-muted">{t('vehEd.dumpDesc')}</p>
                 <div className="overflow-x-auto rounded-lg border border-line">
                   <table className="w-full text-xs">
                     <thead className="bg-canvas text-left text-muted">
                       <tr>
-                        <th className="px-2 py-1.5 font-medium">Material</th>
-                        <th className="px-2 py-1.5 font-medium">Level-full weight</th>
-                        <th className="px-2 py-1.5 font-medium">Legal fill (empty truck)</th>
-                        <th className="px-2 py-1.5 font-medium">Limited by</th>
+                        <th className="px-2 py-1.5 font-medium">{locale === 'zh' ? '物料' : 'Material'}</th>
+                        <th className="px-2 py-1.5 font-medium">{t('vehEd.levelFullWeight')}</th>
+                        <th className="px-2 py-1.5 font-medium">{t('vehEd.legalFillEmpty')}</th>
+                        <th className="px-2 py-1.5 font-medium">{t('vehEd.limitedBy')}</th>
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-line">
@@ -449,12 +445,12 @@ export function VehicleEditor({ request }: { request: { mode: 'create' | 'edit';
                         const legal = errors.length ? null : maxLegalFill(v, [], dumpBody, { materialId: m.id, state: m.state, densityKgPerL: m.densityKgPerL });
                         return (
                           <tr key={m.id}>
-                            <td className="px-2 py-1.5 text-ink">{m.name}</td>
+                            <td className="px-2 py-1.5 text-ink">{materialName(m.id, m.name, locale)}</td>
                             <td className={`whitespace-nowrap px-2 py-1.5 font-mono num ${fullKg > v.payloadKg ? 'text-bad' : ''}`}>{formatMass(fullKg, sys)}</td>
                             <td className="whitespace-nowrap px-2 py-1.5 font-mono num">
                               {legal ? `${formatMaterialVolume(legal.litres, 'solid', sys, 2)} · ${formatPercent(legal.litres / dumpBody.capacityL)}` : '-'}
                             </td>
-                            <td className="px-2 py-1.5 text-muted">{legal?.limitedBy ?? 'Fix the problems first'}</td>
+                            <td className="px-2 py-1.5 text-muted">{legal ? translateLimitLabel(legal.limitedBy, locale) : t('vehEd.fixFirst')}</td>
                           </tr>
                         );
                       })}
@@ -467,63 +463,68 @@ export function VehicleEditor({ request }: { request: { mode: 'create' | 'edit';
 
           {tank && (
             <Section
-              title="Tank"
+              title={t('vehEd.tank')}
               right={
                 <span className="text-[11px] text-muted num">
-                  {formatLitres(tankLitres, sys, 0)} in {tank.compartments.length} compartment{tank.compartments.length === 1 ? '' : 's'} · {formatPercent(tankLitres / barrelLitres(v))} of the barrel
+                  {t('vehEd.tankHeaderRight', {
+                    vol: formatLitres(tankLitres, sys, 0),
+                    n: tank.compartments.length,
+                    plural: tank.compartments.length === 1 ? '' : 's',
+                    pct: formatPercent(tankLitres / barrelLitres(v)),
+                  })}
                 </span>
               }
             >
               <div className="flex flex-col gap-3">
-                <p className="text-xs text-muted">The cargo space above is the barrel (length × width × height of its elliptical section).</p>
+                <p className="text-xs text-muted">{t('vehEd.tankDesc')}</p>
                 <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-                  <Toggle checked={tank.baffled} onChange={(baffled) => setTank({ baffled })} label="Surge baffles" hint="Partial fills are safe to drive" />
-                  <Toggle checked={tank.foodGrade} onChange={(foodGrade) => setTank({ foodGrade })} label="Food-grade" hint="Stainless; milk, edible oil, drinking water" />
-                  <Toggle checked={tank.insulated} onChange={(insulated) => setTank({ insulated })} label="Insulated" hint="Keeps chilled liquids such as milk cold" />
-                  <Toggle checked={tank.pressurised} onChange={(pressurised) => setTank({ pressurised })} label="Pressure vessel (LPG)" hint="Liquefied gases; carries only liquids that need it" />
+                  <Toggle checked={tank.baffled} onChange={(baffled) => setTank({ baffled })} label={t('vehEd.baffles')} hint={t('vehEd.bafflesHint')} />
+                  <Toggle checked={tank.foodGrade} onChange={(foodGrade) => setTank({ foodGrade })} label={t('matPick.food')} hint={t('vehEd.foodGradeHint')} />
+                  <Toggle checked={tank.insulated} onChange={(insulated) => setTank({ insulated })} label={locale === 'zh' ? '保温罐体' : 'Insulated'} hint={t('vehEd.insulatedHint')} />
+                  <Toggle checked={tank.pressurised} onChange={(pressurised) => setTank({ pressurised })} label={t('vehEd.pressureTitle')} hint={t('vehEd.pressureHint')} />
                 </div>
-                <Toggle checked={autoLayout} onChange={setAuto} label="Position compartments by capacity" hint="Off: set each bulkhead position yourself" />
+                <Toggle checked={autoLayout} onChange={setAuto} label={t('vehEd.autoLayout')} hint={t('vehEd.autoLayoutHint')} />
                 <div className="flex items-center gap-2 text-xs font-medium text-ink-soft">
-                  <span className="flex-1">Compartments (front to rear)</span>
+                  <span className="flex-1">{t('vehEd.compsFrontRear')}</span>
                   <Button
                     size="sm"
                     icon={<Plus className="h-3.5 w-3.5" />}
                     onClick={() => setCompartments(splitCompartment(tank.compartments, v.cargo.l, autoLayout))}
                     disabled={tank.compartments.length >= 12}
-                    title="Adds a bulkhead: the largest compartment is split in two"
+                    title={t('vehEd.addCompTitle')}
                   >
-                    Add compartment
+                    {t('vehEd.addComp')}
                   </Button>
                 </div>
                 {tank.compartments.map((c, i) => {
                   const last = i === tank.compartments.length - 1;
                   return (
                     <div key={c.id} className="grid grid-cols-[4.5rem_minmax(0,1.3fr)_minmax(0,1fr)_minmax(0,1.2fr)_auto] items-end gap-2">
-                      <Field label="Label">
-                        <TextInput value={c.label} onChange={(e) => setCompartments(tank.compartments.map((x) => (x.id === c.id ? { ...x, label: e.target.value } : x)))} aria-label={`Compartment ${i + 1} label`} />
+                      <Field label={t('vehEd.compLabel')}>
+                        <TextInput value={c.label} onChange={(e) => setCompartments(tank.compartments.map((x) => (x.id === c.id ? { ...x, label: e.target.value } : x)))} aria-label={`${c.label} ${t('vehEd.compLabel')}`} />
                       </Field>
-                      <Field label="Capacity (brim)">
-                        <LitresInput litres={c.capacityL} onChange={(litres) => setCapacity(c.id, litres)} sys={sys} aria-label={`${c.label} capacity`} />
+                      <Field label={t('vehEd.compCap')}>
+                        <LitresInput litres={c.capacityL} onChange={(litres) => setCapacity(c.id, litres)} sys={sys} aria-label={`${c.label} ${t('vehEd.compCap')}`} />
                       </Field>
-                      <Field label="From">
+                      <Field label={t('itemEd.from')}>
                         <div className="flex h-9 items-center px-1 text-sm text-muted num font-mono">{formatLength(c.fromX, sys, { big: true })}</div>
                       </Field>
-                      <Field label={last || autoLayout ? 'To' : 'Bulkhead at'}>
+                      <Field label={t(last || autoLayout ? 'vehEd.to' : 'vehEd.bulkheadAt')}>
                         {last || autoLayout ? (
                           <div className="flex h-9 items-center px-1 text-sm text-muted num font-mono">{formatLength(c.toX, sys, { big: true })}</div>
                         ) : (
-                          <LengthInput metres={c.toX} onChange={(x) => setCompartments(moveTankBulkhead(tank.compartments, i, x))} unit={lu} aria-label={`Bulkhead behind ${c.label}`} />
+                          <LengthInput metres={c.toX} onChange={(x) => setCompartments(moveTankBulkhead(tank.compartments, i, x))} unit={lu} aria-label={`${c.label} ${t('vehEd.bulkheadAt')}`} />
                         )}
                       </Field>
                       <div className="flex">
-                        <IconButton label={`Move ${c.label} forward`} size="sm" disabled={i === 0} onClick={() => setCompartments(moveCompartment(tank.compartments, i, -1, v.cargo.l, autoLayout))}>
+                        <IconButton label={locale === 'zh' ? `将 ${c.label} 前移` : `Move ${c.label} forward`} size="sm" disabled={i === 0} onClick={() => setCompartments(moveCompartment(tank.compartments, i, -1, v.cargo.l, autoLayout))}>
                           <ChevronUp className="h-4 w-4" />
                         </IconButton>
-                        <IconButton label={`Move ${c.label} back`} size="sm" disabled={last} onClick={() => setCompartments(moveCompartment(tank.compartments, i, 1, v.cargo.l, autoLayout))}>
+                        <IconButton label={locale === 'zh' ? `将 ${c.label} 后移` : `Move ${c.label} back`} size="sm" disabled={last} onClick={() => setCompartments(moveCompartment(tank.compartments, i, 1, v.cargo.l, autoLayout))}>
                           <ChevronDown className="h-4 w-4" />
                         </IconButton>
                         <IconButton
-                          label={`Remove ${c.label} (merge into its neighbour)`}
+                          label={locale === 'zh' ? `移除 ${c.label}` : `Remove ${c.label} (merge into its neighbour)`}
                           size="sm"
                           disabled={tank.compartments.length <= 1}
                           onClick={() => setCompartments(mergeCompartment(tank.compartments, i, v.cargo.l, autoLayout))}
@@ -542,58 +543,66 @@ export function VehicleEditor({ request }: { request: { mode: 'create' | 'edit';
             <div className="flex flex-col gap-1.5 rounded-lg bg-warn-soft px-3 py-2 text-xs text-warn" role="status">
               {orphanIds.length > 0 && (
                 <p>
-                  {orphanIds.length} bulk fill{orphanIds.length === 1 ? ' sits' : 's sit'} in a compartment this edit removes; saving returns {orphanIds.length === 1 ? 'it' : 'them'} to Unplaced.
+                  {t('vehEd.orphanWarn', {
+                    n: orphanIds.length,
+                    s: orphanIds.length === 1 ? ' sits' : 's sit',
+                    pron: orphanIds.length === 1 ? 'it' : 'them',
+                  })}
                 </p>
               )}
               {packagedAboard > 0 && (
                 <p>
-                  {packagedAboard} packaged unit{packagedAboard === 1 ? ' is' : 's are'} on this vehicle; a tanker carries only bulk fills, so {packagedAboard === 1 ? 'it' : 'they'} will be flagged.
+                  {t('vehEd.packagedWarn', {
+                    n: packagedAboard,
+                    is: packagedAboard === 1 ? ' is' : 's are',
+                    pron: packagedAboard === 1 ? 'it' : 'they',
+                  })}
                 </p>
               )}
             </div>
           )}
 
-          <Section title="Temperature">
+          <Section title={t('vehEd.temperature')}>
             <div className="flex flex-col gap-3">
               <div className="flex flex-wrap gap-x-6 gap-y-3">
-                <Toggle checked={v.tempControlled} onChange={setTempControlled} label="Temperature controlled" hint="Reefer unit; required for chilled or frozen cargo" />
-                <Toggle checked={v.multiTemp} onChange={(multiTemp) => set({ multiTemp })} disabled={!v.tempControlled} label="Movable bulkheads" hint="Optimise sizes the zones" />
+                <Toggle checked={v.tempControlled} onChange={setTempControlled} label={t('vehEd.tempControlled')} hint={t('vehEd.tempControlledHint')} />
+                <Toggle checked={v.multiTemp} onChange={(multiTemp) => set({ multiTemp })} disabled={!v.tempControlled} label={t('vehEd.movableBulkheads')} hint={t('vehEd.movableBulkheadsHint')} />
               </div>
               {v.tempControlled && (
                 <>
                   <div className="max-w-56">
-                    <Field label="Airflow gap below ceiling">
-                      <LengthInput metres={v.airflowTopGap} onChange={(airflowTopGap) => set({ airflowTopGap })} unit={lu} aria-label="Airflow gap" />
+                    <Field label={t('vehEd.airflowGap')}>
+                      <LengthInput metres={v.airflowTopGap} onChange={(airflowTopGap) => set({ airflowTopGap })} unit={lu} aria-label={t('vehEd.airflowGap')} />
                     </Field>
                   </div>
                   <div className="flex flex-col gap-2">
                     <div className="flex items-center gap-2 text-xs font-medium text-ink-soft">
-                      <span className="flex-1">Zones (front wall to doors)</span>
+                      <span className="flex-1">{t('vehEd.zonesHeader')}</span>
                       <Button size="sm" icon={<Plus className="h-3.5 w-3.5" />} onClick={() => set({ zones: addZone(v.zones, v.cargo.l) })} disabled={v.zones.length >= 4}>
-                        Add zone
+                        {t('vehEd.addZone')}
                       </Button>
                     </div>
                     {v.zones.map((z, i) => (
                       <div key={z.id} className="grid grid-cols-[minmax(0,1fr)_minmax(0,1fr)_minmax(0,1fr)_auto] items-end gap-2">
-                        <Field label={`Zone ${i + 1}`}>
+                        <Field label={t('vehEd.zoneN', { n: i + 1 })}>
                           <Select
                             value={z.temp}
                             onChange={(temp) => set({ zones: v.zones.map((x) => (x.id === z.id ? { ...x, temp } : x)) })}
-                            options={TEMPS}
-                            aria-label={`Zone ${i + 1} temperature`}
+                            options={temps}
+                            aria-label={t('vehEd.zoneN', { n: i + 1 })}
                           />
                         </Field>
-                        <Field label="From">
+                        <Field label={t('itemEd.from')}>
                           <div className="flex h-9 items-center px-1 text-sm text-muted num font-mono">{formatLength(z.fromX, sys, { big: true })}</div>
                         </Field>
-                        <Field label={i < v.zones.length - 1 ? 'Bulkhead at' : 'To (doors)'}>
+                        <Field label={t(i < v.zones.length - 1 ? 'vehEd.bulkheadAt' : 'vehEd.toDoors')}>
                           {i < v.zones.length - 1 ? (
-                            <LengthInput metres={z.toX} onChange={(x) => set({ zones: moveBulkhead(v.zones, i, x, v.cargo.l) })} unit={lu} aria-label={`Bulkhead ${i + 1} position`} />
+                            <LengthInput metres={z.toX} onChange={(x) => set({ zones: moveBulkhead(v.zones, i, x, v.cargo.l) })} unit={lu} aria-label={`${t('vehEd.bulkheadAt')} ${i + 1}`} />
                           ) : (
                             <div className="flex h-9 items-center px-1 text-sm text-muted num font-mono">{formatLength(z.toX, sys, { big: true })}</div>
                           )}
                         </Field>
-                        <IconButton label={`Remove zone ${i + 1}`} size="sm" disabled={v.zones.length <= 1} onClick={() => set({ zones: removeZone(v.zones, i, v.cargo.l) })}>
+                        <IconButton label={`${t('common.remove')} ${t('vehEd.zoneN', { n: i + 1 })}`} size="sm" disabled={v.zones.length <= 1} onClick={() => set({ zones: removeZone(v.zones, i, v.cargo.l) })}>
                           <Trash2 className="h-4 w-4" />
                         </IconButton>
                       </div>
@@ -604,51 +613,51 @@ export function VehicleEditor({ request }: { request: { mode: 'create' | 'edit';
             </div>
           </Section>
 
-          <Section title="Weights and limits">
+          <Section title={t('vehEd.weightsLimits')}>
             <div className={grid}>
-              <Field label={s.type === 'rigid' ? 'Gross vehicle weight (GVW)' : 'Gross combination weight (GCW)'}>
-                <WeightInput kg={v.grossLimitKg} onChange={(grossLimitKg) => set({ grossLimitKg })} unit={wu} aria-label="Gross limit" />
+              <Field label={t(s.type === 'rigid' ? 'vehEd.gvw' : 'vehEd.gcw')}>
+                <WeightInput kg={v.grossLimitKg} onChange={(grossLimitKg) => set({ grossLimitKg })} unit={wu} aria-label={t('vehEd.grossLimit')} />
               </Field>
-              <Field label="Rated payload">
-                <WeightInput kg={v.payloadKg} onChange={(payloadKg) => set({ payloadKg })} unit={wu} aria-label="Payload" />
+              <Field label={t('vehEd.ratedPayload')}>
+                <WeightInput kg={v.payloadKg} onChange={(payloadKg) => set({ payloadKg })} unit={wu} aria-label={t('vehEd.payload')} />
               </Field>
-              <Field label="Floor rating" hint="Per running metre / foot">
+              <Field label={t('vehEd.floorRating')} hint={t('vehEd.floorRatingHint')}>
                 <FloorRatingInput kgPerM={v.floorKgPerM} onChange={(floorKgPerM) => set({ floorKgPerM })} sys={sys} />
               </Field>
-              <Field label="Max cargo COG height" hint="Above the floor (rollover)">
-                <LengthInput metres={v.maxCogHeight} onChange={(maxCogHeight) => set({ maxCogHeight })} unit={lu} aria-label="Max COG height" />
+              <Field label={t('vehEd.maxCogHeight')} hint={t('vehEd.maxCogHeightHint')}>
+                <LengthInput metres={v.maxCogHeight} onChange={(maxCogHeight) => set({ maxCogHeight })} unit={lu} aria-label={t('vehEd.maxCogHeight')} />
               </Field>
-              <Field label="Lateral imbalance limit">
-                <NumberInput value={v.lateralMaxImbalance * 100} onChange={(p) => set({ lateralMaxImbalance: p / 100 })} digits={1} min={0} max={100} suffix="%" aria-label="Lateral imbalance limit" />
+              <Field label={t('vehEd.latMax')}>
+                <NumberInput value={v.lateralMaxImbalance * 100} onChange={(p) => set({ lateralMaxImbalance: p / 100 })} digits={1} min={0} max={100} suffix="%" aria-label={t('vehEd.latMax')} />
               </Field>
               <div className="flex items-end pb-1">
-                <Toggle checked={v.bridgeFormula} onChange={(bridgeFormula) => set({ bridgeFormula })} label="US Bridge Formula" />
+                <Toggle checked={v.bridgeFormula} onChange={(bridgeFormula) => set({ bridgeFormula })} label={t('vehEd.bridgeFormula')} />
               </div>
             </div>
           </Section>
 
-          <Section title="Fuel" right={<span className="text-[11px] text-muted">Consumption is linear in the cargo weight between empty and full</span>}>
+          <Section title={t('fuel.title')} right={<span className="text-[11px] text-muted">{t('vehEd.fuelHint')}</span>}>
             <div className={grid}>
-              <Field label={`Empty (${consumptionUnit})`}>
-                <ConsumptionInput lPer100km={v.fuel.emptyLPer100km} onChange={(emptyLPer100km) => setFuel({ emptyLPer100km })} sys={sys} label="Consumption empty" />
+              <Field label={t('vehEd.fuelEmpty', { unit: consumptionUnit })}>
+                <ConsumptionInput lPer100km={v.fuel.emptyLPer100km} onChange={(emptyLPer100km) => setFuel({ emptyLPer100km })} sys={sys} label={t('vehEd.fuelEmpty', { unit: consumptionUnit })} />
               </Field>
-              <Field label={`At full payload (${consumptionUnit})`}>
-                <ConsumptionInput lPer100km={v.fuel.fullLPer100km} onChange={(fullLPer100km) => setFuel({ fullLPer100km })} sys={sys} label="Consumption at full payload" />
+              <Field label={t('vehEd.fuelFull', { unit: consumptionUnit })}>
+                <ConsumptionInput lPer100km={v.fuel.fullLPer100km} onChange={(fullLPer100km) => setFuel({ fullLPer100km })} sys={sys} label={t('vehEd.fuelFull', { unit: consumptionUnit })} />
               </Field>
-              <Field label="Fuel tank">
-                <FuelVolumeInput litres={v.fuel.tankL} onChange={(tankL) => setFuel({ tankL })} sys={sys} label="Fuel tank capacity" />
+              <Field label={t('vehEd.fuelTank')}>
+                <FuelVolumeInput litres={v.fuel.tankL} onChange={(tankL) => setFuel({ tankL })} sys={sys} label={t('vehEd.fuelTank')} />
               </Field>
-              <Field label="Engine idling" hint="While stopped at a delivery">
-                <FuelVolumeInput litres={v.fuel.idleLPerHour} onChange={(idleLPerHour) => setFuel({ idleLPerHour })} sys={sys} perHour label="Idle fuel use" />
+              <Field label={t('vehEd.fuelIdle')} hint={t('vehEd.fuelIdleHint')}>
+                <FuelVolumeInput litres={v.fuel.idleLPerHour} onChange={(idleLPerHour) => setFuel({ idleLPerHour })} sys={sys} perHour label={t('vehEd.fuelIdle')} />
               </Field>
-              <Field label="Reefer unit" hint={v.tempControlled ? 'While chilled or frozen cargo is aboard' : 'Turn on temperature control first'}>
-                <FuelVolumeInput litres={v.fuel.reeferLPerHour} onChange={(reeferLPerHour) => setFuel({ reeferLPerHour })} sys={sys} perHour label="Reefer fuel use" disabled={!v.tempControlled} />
+              <Field label={t('vehEd.fuelReefer')} hint={t(v.tempControlled ? 'vehEd.fuelReeferOnHint' : 'vehEd.fuelReeferOffHint')}>
+                <FuelVolumeInput litres={v.fuel.reeferLPerHour} onChange={(reeferLPerHour) => setFuel({ reeferLPerHour })} sys={sys} perHour label={t('vehEd.fuelReefer')} disabled={!v.tempControlled} />
               </Field>
             </div>
           </Section>
 
           {s.type === 'rigid' ? (
-            <Section title="Axles (rigid)" right={<span className="text-[11px] text-muted">Positions from the cargo front wall; negative = ahead of it</span>}>
+            <Section title={t('vehEd.axlesRigid')} right={<span className="text-[11px] text-muted">{t('vehEd.axlesRigidHint')}</span>}>
               <div className="flex flex-col gap-3">
                 <GroupFields group={s.front} onChange={(front) => set({ statics: { ...s, front } })} sys={sys} />
                 <GroupFields group={s.rear} onChange={(rear) => set({ statics: { ...s, rear } })} sys={sys} />
@@ -656,17 +665,17 @@ export function VehicleEditor({ request }: { request: { mode: 'create' | 'edit';
             </Section>
           ) : (
             <>
-              <Section title="Trailer" right={<span className="text-[11px] text-muted">Positions from the cargo front wall</span>}>
+              <Section title={t('vehEd.trailer')} right={<span className="text-[11px] text-muted">{t('vehEd.trailerHint')}</span>}>
                 <div className="flex flex-col gap-3">
                   <div className={grid}>
-                    <Field label="Kingpin position">
-                      <LengthInput metres={s.kingpinX} onChange={(kingpinX) => setArtic({ kingpinX })} unit={lu} aria-label="Kingpin position" />
+                    <Field label={t('vehEd.kingpinPos')}>
+                      <LengthInput metres={s.kingpinX} onChange={(kingpinX) => setArtic({ kingpinX })} unit={lu} aria-label={t('vehEd.kingpinPos')} />
                     </Field>
-                    <Field label="Trailer tare">
-                      <WeightInput kg={s.trailerTareKg} onChange={(trailerTareKg) => setArtic({ trailerTareKg })} unit={wu} aria-label="Trailer tare" />
+                    <Field label={t('vehEd.trailerTare')}>
+                      <WeightInput kg={s.trailerTareKg} onChange={(trailerTareKg) => setArtic({ trailerTareKg })} unit={wu} aria-label={t('vehEd.trailerTare')} />
                     </Field>
-                    <Field label="Trailer tare COG">
-                      <LengthInput metres={s.trailerTareX} onChange={(trailerTareX) => setArtic({ trailerTareX })} unit={lu} aria-label="Trailer tare COG" />
+                    <Field label={t('vehEd.trailerTareCog')}>
+                      <LengthInput metres={s.trailerTareX} onChange={(trailerTareX) => setArtic({ trailerTareX })} unit={lu} aria-label={t('vehEd.trailerTareCog')} />
                     </Field>
                   </div>
                   <GroupFields
@@ -674,14 +683,14 @@ export function VehicleEditor({ request }: { request: { mode: 'create' | 'edit';
                     onChange={(trailerAxle) => set({ statics: snapToHole({ ...s, trailerAxle }) })}
                     sys={sys}
                     showTare={false}
-                    xLabel={s.slider ? 'Slider hole' : 'Position'}
+                    xLabel={t(s.slider ? 'vehEd.sliderHole' : 'vehEd.position')}
                     xInput={
                       s.slider ? (
                         <Select
                           value={String(Math.max(0, holes.findIndex((x) => Math.abs(x - s.trailerAxle.x) < 0.001)))}
                           onChange={(i) => setArtic({ trailerAxle: { ...s.trailerAxle, x: holes[Number(i)] } })}
-                          options={holes.map((x, i) => ({ value: String(i), label: `Hole ${i + 1} · ${formatLength(x, sys, { big: true })}` }))}
-                          aria-label="Trailer axle slider hole"
+                          options={holes.map((x, i) => ({ value: String(i), label: t('vehEd.holeDotLen', { n: i + 1, len: formatLength(x, sys, { big: true }) }) }))}
+                          aria-label={t('vehEd.sliderHole')}
                         />
                       ) : undefined
                     }
@@ -696,31 +705,31 @@ export function VehicleEditor({ request }: { request: { mode: 'create' | 'edit';
                         setDraft({ ...v, statics: rest });
                       }
                     }}
-                    label="Sliding tandem"
-                    hint="Trailer axle group moves over a row of holes"
+                    label={t('axle.slidingTandem')}
+                    hint={t('vehEd.sliderHint')}
                   />
                   {s.slider && (
                     <div className={grid}>
-                      <Field label="Foremost hole">
-                        <LengthInput metres={s.slider.minX} onChange={(minX) => setSliderPart({ minX })} unit={lu} aria-label="Foremost slider hole" />
+                      <Field label={t('vehEd.foremostHole')}>
+                        <LengthInput metres={s.slider.minX} onChange={(minX) => setSliderPart({ minX })} unit={lu} aria-label={t('vehEd.foremostHole')} />
                       </Field>
-                      <Field label="Hole spacing">
-                        <LengthInput metres={s.slider.step} onChange={(step) => setSliderPart({ step })} unit={sys === 'metric' ? 'cm' : 'in'} aria-label="Slider hole spacing" />
+                      <Field label={t('vehEd.holeSpacing')}>
+                        <LengthInput metres={s.slider.step} onChange={(step) => setSliderPart({ step })} unit={sys === 'metric' ? 'cm' : 'in'} aria-label={t('vehEd.holeSpacing')} />
                       </Field>
-                      <Field label="Number of holes">
-                        <NumberInput value={s.slider.holes} onChange={(n) => setSliderPart({ holes: Math.round(n) })} digits={0} min={2} max={60} aria-label="Number of slider holes" />
+                      <Field label={t('vehEd.numHoles')}>
+                        <NumberInput value={s.slider.holes} onChange={(n) => setSliderPart({ holes: Math.round(n) })} digits={0} min={2} max={60} aria-label={t('vehEd.numHoles')} />
                       </Field>
                     </div>
                   )}
                 </div>
               </Section>
-              <Section title="Tractor" right={<span className="text-[11px] text-muted">Positions from the steer axle</span>}>
+              <Section title={t('vehEd.tractor')} right={<span className="text-[11px] text-muted">{t('vehEd.tractorHint')}</span>}>
                 <div className="flex flex-col gap-3">
                   <GroupFields group={s.steer} onChange={(steer) => setArtic({ steer: { ...steer, x: 0 } })} sys={sys} fixedX />
-                  <GroupFields group={s.drive} onChange={(drive) => setArtic({ drive })} sys={sys} xLabel="Steer to drive" />
+                  <GroupFields group={s.drive} onChange={(drive) => setArtic({ drive })} sys={sys} xLabel={t('vehEd.steerToDrive')} />
                   <div className="max-w-56">
-                    <Field label="Fifth wheel position" hint="Behind the steer axle">
-                      <LengthInput metres={s.fifthWheelX} onChange={(fifthWheelX) => setArtic({ fifthWheelX })} unit={lu} aria-label="Fifth wheel position" />
+                    <Field label={t('vehEd.fifthWheelPos')} hint={t('vehEd.fifthWheelHint')}>
+                      <LengthInput metres={s.fifthWheelX} onChange={(fifthWheelX) => setArtic({ fifthWheelX })} unit={lu} aria-label={t('vehEd.fifthWheelPos')} />
                     </Field>
                   </div>
                 </div>
@@ -731,29 +740,29 @@ export function VehicleEditor({ request }: { request: { mode: 'create' | 'edit';
 
         <aside className="flex min-w-0 flex-col gap-4 lg:sticky lg:top-0 lg:self-start">
           <div className="rounded-card border border-line p-3">
-            <h3 className="mb-2 text-[13px] font-semibold">Side view</h3>
+            <h3 className="mb-2 text-[13px] font-semibold">{t('vehEd.sideView')}</h3>
             <VehicleSchematic vehicle={v} sys={sys} peakX={peak?.x} />
             <dl className="mt-2 grid grid-cols-3 gap-2 text-xs">
               <div>
-                <dt className="text-muted">Tare</dt>
+                <dt className="text-muted">{t('vehEd.tare')}</dt>
                 <dd className="num font-mono">{formatMass(vehicleTareKg(v), sys)}</dd>
               </div>
               <div>
-                <dt className="text-muted">Gross limit</dt>
+                <dt className="text-muted">{t('vehEd.grossLimit')}</dt>
                 <dd className="num font-mono">{formatMass(v.grossLimitKg, sys)}</dd>
               </div>
               <div>
-                <dt className="text-muted">Payload</dt>
+                <dt className="text-muted">{t('vehEd.payload')}</dt>
                 <dd className="num font-mono">{formatMass(v.payloadKg, sys)}</dd>
               </div>
             </dl>
           </div>
           <div className="rounded-card border border-line p-3">
-            <h3 className="mb-2 text-[13px] font-semibold">Load distribution</h3>
+            <h3 className="mb-2 text-[13px] font-semibold">{locale === 'zh' ? '载重分布曲线' : 'Load distribution'}</h3>
             {curve && peak ? (
               <LoadCurveChart vehicle={v} curve={curve} peak={peak} sys={sys} />
             ) : (
-              <p className="text-xs text-muted">Fix the problems below to see the maximum legal payload along the floor.</p>
+              <p className="text-xs text-muted">{t('vehEd.curveFixPrompt')}</p>
             )}
           </div>
           {issues.length > 0 && (

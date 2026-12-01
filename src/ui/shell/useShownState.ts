@@ -1,5 +1,6 @@
 import { useMemo } from 'react';
 import type { AxleState, Plan } from '../../domain/types';
+import { t, useLocale, type Locale } from '../../i18n';
 import { computeAxleState, remainingCapacity, type MassPoint, type Remaining } from '../../physics';
 import { loadingSequence, type LoadStep } from '../../sim/sequence';
 import type { VehicleEval } from '../../state/evaluate';
@@ -21,15 +22,16 @@ export interface ShownState {
 /** Memoised loading sequence of a vehicle in the displayed plan. */
 export function useLoadingSequence(vehicleId: string): LoadStep[] {
   const plan = useDisplayPlan();
-  return useMemo(() => loadingSequence(plan, vehicleId), [plan, vehicleId]);
+  const locale = useLocale();
+  return useMemo(() => loadingSequence(plan, vehicleId, locale), [plan, vehicleId, locale]);
 }
 
-function partialState(plan: Plan, ve: VehicleEval, sequence: LoadStep[], step: number): Omit<ShownState, 'vehicleEval'> {
+function partialState(plan: Plan, ve: VehicleEval, sequence: LoadStep[], step: number, locale: Locale): Omit<ShownState, 'vehicleEval'> {
   const n = Math.max(0, Math.min(step, sequence.length));
   const aboard = new Set(sequence.slice(0, n).map((s) => s.unitId));
   const points = ve.points.filter((p) => aboard.has(p.id));
   const axle = computeAxleState(ve.vehicle, points, plan.settings.nearLimit);
-  return { stage: null, axle, points, remaining: remainingCapacity(ve.vehicle, axle), caption: `loading, ${n}/${sequence.length} aboard` };
+  return { stage: null, axle, points, remaining: remainingCapacity(ve.vehicle, axle), caption: t('stage.loading', { n, total: sequence.length }, locale) };
 }
 
 /**
@@ -37,6 +39,7 @@ function partialState(plan: Plan, ve: VehicleEval, sequence: LoadStep[], step: n
  * stage during the unload simulation, or the partial load during the load simulation.
  */
 export function useShownState(): ShownState {
+  const locale = useLocale();
   const plan = useDisplayPlan();
   const ve = useActiveVehicleEval();
   const anim = useStore((s) => s.ui.animation);
@@ -44,7 +47,7 @@ export function useShownState(): ShownState {
   const sequence = useLoadingSequence(ve.vehicle.id);
 
   return useMemo(() => {
-    if (animating && anim.mode === 'load') return { vehicleEval: ve, ...partialState(plan, ve, sequence, anim.step) };
+    if (animating && anim.mode === 'load') return { vehicleEval: ve, ...partialState(plan, ve, sequence, anim.step, locale) };
     const stageIndex = animating && anim.mode === 'unload' ? Math.max(0, Math.min(anim.step, ve.stages.length - 1)) : 0;
     const st = ve.stages[stageIndex];
     const aboard = new Set(st.unitIds);
@@ -55,7 +58,7 @@ export function useShownState(): ShownState {
       axle: st.axle,
       points,
       remaining: stageIndex === 0 ? ve.remaining : remainingCapacity(ve.vehicle, st.axle),
-      caption: st.stage === 0 ? 'at departure' : `after stop ${st.stage}`,
+      caption: st.stage === 0 ? t('stage.atDeparture', undefined, locale) : t('stage.afterStop', { n: st.stage }, locale),
     };
-  }, [animating, anim.mode, anim.step, plan, ve, sequence]);
+  }, [animating, anim.mode, anim.step, plan, ve, sequence, locale]);
 }

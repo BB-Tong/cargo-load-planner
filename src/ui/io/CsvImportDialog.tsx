@@ -1,8 +1,9 @@
 import { ArrowLeft, ArrowRight, CircleAlert, ClipboardPaste, FileSpreadsheet, Info, MapPin, TriangleAlert, Upload } from 'lucide-react';
 import { useCallback, useMemo, useRef, useState, type DragEvent } from 'react';
-import { TEMP_LABELS } from '../../domain/colors';
 import type { UnitSystem } from '../../domain/types';
 import { formatDims, formatMaterialDensity, formatMaterialVolume, formatWeight, LENGTH_UNITS, WEIGHT_UNITS, type LengthUnit, type WeightUnit } from '../../domain/units';
+import { useI18n } from '../../i18n';
+import { importFieldLabel, importGroupLabel, materialName, tempLabel, vehicleKindLabel } from '../../i18n/domain';
 import {
   autoMapColumns,
   bindNewStops,
@@ -27,23 +28,16 @@ import { Field, Select, inputClass } from '../common/fields';
 import { Modal } from '../common/Modal';
 
 type Step = 'source' | 'mapping' | 'review';
-const STEPS: { key: Step; label: string }[] = [
-  { key: 'source', label: '1 · Source' },
-  { key: 'mapping', label: '2 · Map columns' },
-  { key: 'review', label: '3 · Review' },
-];
 const PREVIEW_ROWS = 5;
 const NOT_MAPPED = '';
 const GROUPS: FieldDef['group'][] = ['Item', 'Delivery', 'Handling', 'Material', 'Hazmat', 'Details'];
-const DELIMITER_LABEL: Record<ParsedCsv['delimiter'], string> = { ',': 'comma', ';': 'semicolon', '\t': 'tab' };
 
 const defaultLengthUnit = (sys: UnitSystem): LengthUnit => (sys === 'metric' ? 'cm' : 'in');
 const defaultWeightUnit = (sys: UnitSystem): WeightUnit => (sys === 'metric' ? 'kg' : 'lb');
-const VOLUME_LABELS: Record<VolumeUnit, string> = { auto: 'By material', L: 'L', gal: 'US gal', m3: 'm³', yd3: 'yd³' };
-const DENSITY_LABELS: Record<DensityUnit, string> = { auto: 'By material', 'kg/L': 'kg/L', 't/m3': 't/m³', 'kg/m3': 'kg/m³', 'lb/gal': 'lb/gal', 'lb/ft3': 'lb/ft³' };
 
 function ReportList({ entries }: { entries: ImportReportEntry[] }) {
-  if (!entries.length) return <p className="rounded-lg bg-ok-soft px-3 py-2 text-xs text-ok">Every row is valid.</p>;
+  const { t } = useI18n();
+  if (!entries.length) return <p className="rounded-lg bg-ok-soft px-3 py-2 text-xs text-ok">{t('csv.everyValid')}</p>;
   return (
     <ul className="flex max-h-72 flex-col divide-y divide-line overflow-y-auto rounded-lg border border-line">
       {entries.map((e, i) => {
@@ -52,7 +46,7 @@ function ReportList({ entries }: { entries: ImportReportEntry[] }) {
         return (
           <li key={i} className="flex items-start gap-2 px-3 py-1.5 text-xs">
             <Icon className={`mt-px h-3.5 w-3.5 shrink-0 ${tone}`} />
-            <span className="w-14 shrink-0 font-mono text-muted num">{e.row ? `Row ${e.row}` : 'File'}</span>
+            <span className="w-14 shrink-0 font-mono text-muted num">{e.row ? t('csv.rowN', { n: e.row }) : t('csv.fileScope')}</span>
             <span className="text-ink">{e.message}</span>
           </li>
         );
@@ -63,6 +57,7 @@ function ReportList({ entries }: { entries: ImportReportEntry[] }) {
 
 /** Bulk item import: file or paste -> column mapping with live preview -> per-row report -> import. */
 export function CsvImportDialog() {
+  const { t, locale } = useI18n();
   const sys = useUnitSystem();
   const plan = useStore((s) => s.plan);
   const closeDialog = useStore((s) => s.closeDialog);
@@ -70,6 +65,22 @@ export function CsvImportDialog() {
   const addLines = useStore((s) => s.addLines);
   const setHighlightLines = useStore((s) => s.setHighlightLines);
   const toast = useStore((s) => s.toast);
+
+  const steps: { key: Step; label: string }[] = [
+    { key: 'source', label: t('csv.step.source') },
+    { key: 'mapping', label: t('csv.step.mapping') },
+    { key: 'review', label: t('csv.step.review') },
+  ];
+  const volumeLabels: Record<VolumeUnit, string> = { auto: t('csv.volByMaterial'), L: 'L', gal: 'US gal', m3: 'm³', yd3: 'yd³' };
+  const densityLabels: Record<DensityUnit, string> = {
+    auto: t('csv.volByMaterial'),
+    'kg/L': 'kg/L',
+    't/m3': 't/m³',
+    'kg/m3': 'kg/m³',
+    'lb/gal': 'lb/gal',
+    'lb/ft3': 'lb/ft³',
+  };
+  const delimiterLabel = (delim: ParsedCsv['delimiter']) => t(delim === ',' ? 'csv.delim.,' : delim === ';' ? 'csv.delim.;' : 'csv.delim.\t');
 
   const [step, setStep] = useState<Step>('source');
   const [text, setText] = useState('');
@@ -85,10 +96,10 @@ export function CsvImportDialog() {
   const fileInput = useRef<HTMLInputElement>(null);
   const close = useCallback(() => closeDialog('import'), [closeDialog]);
 
-  const result = useMemo(
-    () => (parsed ? rowsToLines(parsed.rows, mapping, { lengthUnit, weightUnit, volumeUnit, densityUnit }, plan) : null),
-    [parsed, mapping, lengthUnit, weightUnit, volumeUnit, densityUnit, plan],
-  );
+  const result = useMemo(() => {
+    void locale;
+    return parsed ? rowsToLines(parsed.rows, mapping, { lengthUnit, weightUnit, volumeUnit, densityUnit }, plan) : null;
+  }, [parsed, mapping, lengthUnit, weightUnit, volumeUnit, densityUnit, plan, locale]);
   const missingRequired = missingRequiredFields(mapping);
   const materialMapped = mapping.material !== undefined;
 
@@ -128,9 +139,15 @@ export function CsvImportDialog() {
     const ids = addLines(bindNewStops(result.lines, result.newStops, stopIds));
     setHighlightLines(ids);
     const units = result.lines.reduce((n, l) => n + l.quantity, 0);
-    const parts = [`Imported ${ids.length} line${ids.length === 1 ? '' : 's'} (${units} unit${units === 1 ? '' : 's'})`];
-    if (result.newStops.length) parts.push(`${result.newStops.length} new stop${result.newStops.length === 1 ? '' : 's'}`);
-    if (result.skipped) parts.push(`${result.skipped} row${result.skipped === 1 ? '' : 's'} skipped`);
+    const linesStr = locale === 'zh' ? `${ids.length} 行` : `${ids.length} line${ids.length === 1 ? '' : 's'}`;
+    const unitsStr = locale === 'zh' ? `${units} 件` : `${units} unit${units === 1 ? '' : 's'}`;
+    const parts = [t('csv.toastImported', { lines: linesStr, units: unitsStr })];
+    if (result.newStops.length) {
+      parts.push(t('csv.toastNewStops', { n: result.newStops.length, plural: result.newStops.length === 1 ? '' : 's' }));
+    }
+    if (result.skipped) {
+      parts.push(t('csv.toastSkipped', { n: result.skipped, plural: result.skipped === 1 ? '' : 's' }));
+    }
     toast(parts.join(' · '), result.skipped ? 'info' : 'success');
     close();
   };
@@ -144,7 +161,7 @@ export function CsvImportDialog() {
     : null;
 
   const columnOptions = parsed
-    ? [{ value: NOT_MAPPED, label: '— not mapped —' }, ...parsed.headers.map((h, i) => ({ value: String(i), label: h || `Column ${i + 1}` }))]
+    ? [{ value: NOT_MAPPED, label: t('csv.notMapped') }, ...parsed.headers.map((h, i) => ({ value: String(i), label: h || t('csv.colN', { n: i + 1 }) }))]
     : [];
   const stopName = (id: string) => plan.stops.find((s) => s.id === id)?.name ?? result?.newStops.find((s) => s.key === id)?.name ?? '';
 
@@ -152,32 +169,32 @@ export function CsvImportDialog() {
     <>
       {step !== 'source' && (
         <Button icon={<ArrowLeft className="h-4 w-4" />} onClick={() => setStep(step === 'review' ? 'mapping' : 'source')} className="mr-auto">
-          Back
+          {t('common.back')}
         </Button>
       )}
-      <Button onClick={close}>Cancel</Button>
+      <Button onClick={close}>{t('common.cancel')}</Button>
       {step === 'source' && (
         <Button variant="primary" icon={<ArrowRight className="h-4 w-4" />} disabled={!text.trim()} onClick={goToMapping}>
-          Map columns
+          {t('csv.mapColumnsBtn')}
         </Button>
       )}
       {step === 'mapping' && (
         <Button variant="primary" icon={<ArrowRight className="h-4 w-4" />} disabled={missingRequired.length > 0} onClick={() => setStep('review')}>
-          Review
+          {t('csv.reviewBtn')}
         </Button>
       )}
       {step === 'review' && (
         <Button variant="primary" disabled={!result?.lines.length} onClick={doImport}>
-          Import {result?.lines.length ?? 0} line{result?.lines.length === 1 ? '' : 's'}
+          {t((result?.lines.length ?? 0) === 1 ? 'csv.importBtn' : 'csv.importBtnPlural', { n: result?.lines.length ?? 0 })}
         </Button>
       )}
     </>
   );
 
   return (
-    <Modal open width="max-w-4xl" icon={<FileSpreadsheet />} title="Import items from CSV or spreadsheet" onClose={close} footer={footer}>
-      <ol className="mb-4 flex gap-2 text-xs" aria-label="Import steps">
-        {STEPS.map((s) => (
+    <Modal open width="max-w-4xl" icon={<FileSpreadsheet />} title={t('csv.title')} onClose={close} footer={footer}>
+      <ol className="mb-4 flex gap-2 text-xs" aria-label={t('csv.title')}>
+        {steps.map((s) => (
           <li key={s.key} aria-current={s.key === step ? 'step' : undefined} className={`rounded-full px-3 py-1 font-medium ${s.key === step ? 'bg-accent-soft text-accent-strong' : 'bg-canvas text-muted'}`}>
             {s.label}
           </li>
@@ -196,25 +213,25 @@ export function CsvImportDialog() {
             className={`flex flex-col items-center gap-2 rounded-card border-2 border-dashed px-4 py-7 text-center transition-colors ${dragOver ? 'border-accent bg-accent-soft' : 'border-line-strong bg-canvas/60'}`}
           >
             <Upload className="h-6 w-6 text-muted" />
-            <p className="text-sm text-ink">Drop a .csv, .tsv or .txt file here</p>
+            <p className="text-sm text-ink">{t('csv.dropText')}</p>
             <Button size="sm" onClick={() => fileInput.current?.click()}>
-              Choose file…
+              {t('csv.chooseFile')}
             </Button>
             <input
               ref={fileInput}
               type="file"
               accept=".csv,.tsv,.txt,text/csv,text/tab-separated-values,text/plain"
               className="hidden"
-              aria-label="CSV file"
+              aria-label={t('csv.chooseFile')}
               onChange={(e) => {
                 const file = e.target.files?.[0];
                 if (file) void readFile(file);
                 e.target.value = '';
               }}
             />
-            {fileName && <p className="text-xs text-muted">Loaded {fileName}</p>}
+            {fileName && <p className="text-xs text-muted">{t('csv.loadedFile', { name: fileName })}</p>}
           </div>
-          <Field label={<span className="inline-flex items-center gap-1.5"><ClipboardPaste className="h-3.5 w-3.5" /> Or paste cells from Excel / Google Sheets (first row = headers)</span>}>
+          <Field label={<span className="inline-flex items-center gap-1.5"><ClipboardPaste className="h-3.5 w-3.5" /> {t('csv.pasteLabel')}</span>}>
             <textarea
               value={text}
               onChange={(e) => {
@@ -229,12 +246,7 @@ export function CsvImportDialog() {
             />
           </Field>
           {parseError && <p className="rounded-lg bg-bad-soft px-3 py-2 text-xs text-bad">{parseError}</p>}
-          <p className="text-xs text-muted">
-            Columns are matched automatically (name, SKU, length, width, height, weight, quantity, stop, customer, temperature, UN number, hazmat class and more). Unit suffixes such as
-            “Length (in)”, “weight_kg”, “Volume (gal)” or “Volume (m³)” are detected; units written in a cell (“48 in”, “500 lb”, “1000 L”, “10 m³”) override the column unit. Liquids and
-            dry bulk: add a material column (e.g. diesel, water, sand, gravel, coal) with a volume and, for packaged goods, a container (drum, IBC, jerrycan; bulk = tanker or dump
-            truck); the weight then follows from the density. Unknown materials need a density column.
-          </p>
+          <p className="text-xs text-muted">{t('csv.helpText')}</p>
         </div>
       )}
 
@@ -242,70 +254,82 @@ export function CsvImportDialog() {
         <div className="flex flex-col gap-4">
           <div className="flex flex-wrap items-end gap-3">
             <p className="mr-auto text-xs text-muted">
-              {parsed.rows.length} data row{parsed.rows.length === 1 ? '' : 's'} · {parsed.headers.length} columns · {DELIMITER_LABEL[parsed.delimiter]}-separated
+              {t('csv.summaryLine', {
+                rows: parsed.rows.length,
+                plural: parsed.rows.length === 1 ? '' : 's',
+                cols: parsed.headers.length,
+                delim: delimiterLabel(parsed.delimiter),
+              })}
             </p>
-            <Field label="Lengths in" className="w-28">
-              <Select value={lengthUnit} onChange={setLengthUnit} options={LENGTH_UNITS.map((u) => ({ value: u, label: u }))} aria-label="Length unit" />
+            <Field label={t('csv.lengthsIn')} className="w-28">
+              <Select value={lengthUnit} onChange={setLengthUnit} options={LENGTH_UNITS.map((u) => ({ value: u, label: u }))} aria-label={t('csv.lengthsIn')} />
             </Field>
-            <Field label="Weights in" className="w-28">
-              <Select value={weightUnit} onChange={setWeightUnit} options={WEIGHT_UNITS.map((u) => ({ value: u, label: u }))} aria-label="Weight unit" />
+            <Field label={t('csv.weightsIn')} className="w-28">
+              <Select value={weightUnit} onChange={setWeightUnit} options={WEIGHT_UNITS.map((u) => ({ value: u, label: u }))} aria-label={t('csv.weightsIn')} />
             </Field>
             {materialMapped && (
               <>
-                <Field label="Volumes in" className="w-40" hint={volumeUnit === 'auto' ? (sys === 'metric' ? 'Liquids L, dry bulk m³' : 'Liquids gal, dry bulk yd³') : undefined}>
-                  <Select value={volumeUnit} onChange={setVolumeUnit} options={VOLUME_UNITS.map((u) => ({ value: u, label: VOLUME_LABELS[u] }))} aria-label="Volume unit" />
+                <Field label={t('csv.volumesIn')} className="w-40" hint={volumeUnit === 'auto' ? t(sys === 'metric' ? 'csv.volAutoMetric' : 'csv.volAutoImp') : undefined}>
+                  <Select value={volumeUnit} onChange={setVolumeUnit} options={VOLUME_UNITS.map((u) => ({ value: u, label: volumeLabels[u] }))} aria-label={t('csv.volumesIn')} />
                 </Field>
-                <Field label="Density in" className="w-40" hint={densityUnit === 'auto' ? (sys === 'metric' ? 'Liquids kg/L, dry bulk t/m³' : 'Liquids lb/gal, dry bulk lb/ft³') : undefined}>
-                  <Select value={densityUnit} onChange={setDensityUnit} options={DENSITY_UNITS.map((u) => ({ value: u, label: DENSITY_LABELS[u] }))} aria-label="Density unit" />
+                <Field label={t('csv.densityIn')} className="w-40" hint={densityUnit === 'auto' ? t(sys === 'metric' ? 'csv.densAutoMetric' : 'csv.densAutoImp') : undefined}>
+                  <Select value={densityUnit} onChange={setDensityUnit} options={DENSITY_UNITS.map((u) => ({ value: u, label: densityLabels[u] }))} aria-label={t('csv.densityIn')} />
                 </Field>
               </>
             )}
           </div>
           {missingRequired.length > 0 && (
-            <p className="rounded-lg bg-bad-soft px-3 py-2 text-xs text-bad">Map a column to: {missingRequired.map((f) => f.label.toLowerCase()).join(', ')}.</p>
+            <p className="rounded-lg bg-bad-soft px-3 py-2 text-xs text-bad">
+              {t('csv.mapRequiredHint', {
+                fields: missingRequired.map((f) => importFieldLabel(f.field, f.label, locale).toLowerCase()).join(', '),
+              })}
+            </p>
           )}
           <div className="grid gap-4 md:grid-cols-2">
             {GROUPS.map((group) => (
               <fieldset key={group} className="rounded-card border border-line p-3">
-                <legend className="px-1 text-xs font-semibold text-ink">{group}</legend>
+                <legend className="px-1 text-xs font-semibold text-ink">{importGroupLabel(group, locale)}</legend>
                 <div className="flex flex-col gap-1.5">
-                  {IMPORT_FIELDS.filter((f) => f.group === group).map((f) => (
-                    <label key={f.field} className="grid grid-cols-[9.5rem_minmax(0,1fr)] items-center gap-2 text-xs">
-                      <span className={mapping[f.field] === undefined ? 'text-muted' : 'font-medium text-ink'}>
-                        {f.label}
-                        {f.required && !materialMapped && <span className="text-bad"> *</span>}
-                      </span>
-                      <Select
-                        value={mapping[f.field] === undefined ? NOT_MAPPED : String(mapping[f.field])}
-                        onChange={(value) => {
-                          const next = { ...mapping };
-                          if (value === NOT_MAPPED) delete next[f.field];
-                          else next[f.field] = Number(value);
-                          setMapping(next);
-                        }}
-                        options={columnOptions}
-                        className="h-8 text-xs"
-                        aria-label={`Column for ${f.label}`}
-                      />
-                    </label>
-                  ))}
+                  {IMPORT_FIELDS.filter((f) => f.group === group).map((f) => {
+                    const label = importFieldLabel(f.field, f.label, locale);
+                    return (
+                      <label key={f.field} className="grid grid-cols-[9.5rem_minmax(0,1fr)] items-center gap-2 text-xs">
+                        <span className={mapping[f.field] === undefined ? 'text-muted' : 'font-medium text-ink'}>
+                          {label}
+                          {f.required && !materialMapped && <span className="text-bad"> *</span>}
+                        </span>
+                        <Select
+                          value={mapping[f.field] === undefined ? NOT_MAPPED : String(mapping[f.field])}
+                          onChange={(value) => {
+                            const next = { ...mapping };
+                            if (value === NOT_MAPPED) delete next[f.field];
+                            else next[f.field] = Number(value);
+                            setMapping(next);
+                          }}
+                          options={columnOptions}
+                          className="h-8 text-xs"
+                          aria-label={label}
+                        />
+                      </label>
+                    );
+                  })}
                 </div>
               </fieldset>
             ))}
           </div>
           <div>
-            <h3 className="mb-1.5 text-[13px] font-semibold">Preview (first {Math.min(PREVIEW_ROWS, parsed.rows.length)} rows as they will be imported)</h3>
+            <h3 className="mb-1.5 text-[13px] font-semibold">{t('csv.previewTitle', { n: Math.min(PREVIEW_ROWS, parsed.rows.length) })}</h3>
             <div className="overflow-x-auto rounded-lg border border-line">
               <table className="w-full text-xs">
                 <thead className="bg-canvas text-left text-muted">
                   <tr>
-                    <th className="px-2 py-1.5 font-medium">Row</th>
-                    <th className="px-2 py-1.5 font-medium">Item</th>
-                    <th className="px-2 py-1.5 font-medium">Qty</th>
-                    <th className="px-2 py-1.5 font-medium">Size / contents</th>
-                    <th className="px-2 py-1.5 font-medium">Weight</th>
-                    <th className="px-2 py-1.5 font-medium">Stop</th>
-                    <th className="px-2 py-1.5 font-medium">Temp / hazmat</th>
+                    <th className="px-2 py-1.5 font-medium">{t('csv.colRow')}</th>
+                    <th className="px-2 py-1.5 font-medium">{t('table.col.item')}</th>
+                    <th className="px-2 py-1.5 font-medium">{t('table.col.qty')}</th>
+                    <th className="px-2 py-1.5 font-medium">{t('csv.colSizeContents')}</th>
+                    <th className="px-2 py-1.5 font-medium">{t('table.col.weight')}</th>
+                    <th className="px-2 py-1.5 font-medium">{t('table.col.stop')}</th>
+                    <th className="px-2 py-1.5 font-medium">{t('csv.colTempHaz')}</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-line">
@@ -323,11 +347,11 @@ export function CsvImportDialog() {
                             <td className="px-2 py-1.5 font-mono num">{line.quantity}</td>
                             <td className="whitespace-nowrap px-2 py-1.5 font-mono num">
                               {line.spec.material ? (
-                                <span title={`${line.spec.material.name}, ${formatMaterialDensity(line.spec.material.densityKgPerL, line.spec.material.state, sys)}`}>
-                                  {formatMaterialVolume(line.spec.material.volumeL, line.spec.material.state, sys, line.spec.material.state === 'liquid' ? 0 : 2)} {line.spec.material.name}
+                                <span title={`${materialName(line.spec.material.materialId, line.spec.material.name, locale)}, ${formatMaterialDensity(line.spec.material.densityKgPerL, line.spec.material.state, sys)}`}>
+                                  {formatMaterialVolume(line.spec.material.volumeL, line.spec.material.state, sys, line.spec.material.state === 'liquid' ? 0 : 2)} {materialName(line.spec.material.materialId, line.spec.material.name, locale)}
                                   <span className="text-muted">
                                     {' · '}
-                                    {line.spec.packaging === 'bulk' ? (line.spec.material.state === 'liquid' ? 'tanker' : 'dump truck') : formatDims(line.spec.dims, sys)}
+                                    {line.spec.packaging === 'bulk' ? vehicleKindLabel(line.spec.material.state === 'liquid' ? 'tanker' : 'tipper', locale).toLowerCase() : formatDims(line.spec.dims, sys)}
                                   </span>
                                 </span>
                               ) : (
@@ -339,18 +363,18 @@ export function CsvImportDialog() {
                               {stopName(line.stopId)}
                               {result.newStops.some((s) => s.key === line.stopId) && (
                                 <Chip tone="info" className="ml-1">
-                                  New
+                                  {t('common.new')}
                                 </Chip>
                               )}
                             </td>
                             <td className="px-2 py-1.5">
-                              {TEMP_LABELS[line.spec.temp]}
+                              {tempLabel(line.spec.temp, locale)}
                               {line.spec.hazmat ? ` · ${line.spec.hazmat.unNumber} (${line.spec.hazmat.hazClass})` : ''}
                             </td>
                           </>
                         ) : (
                           <td colSpan={6} className="px-2 py-1.5 text-bad">
-                            {rowErrors.map((r) => r.message).join('; ') || 'Skipped'}
+                            {rowErrors.map((r) => r.message).join('; ') || t('csv.skipped')}
                           </td>
                         )}
                       </tr>
@@ -367,10 +391,10 @@ export function CsvImportDialog() {
         <div className="flex flex-col gap-4">
           <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
             {[
-              { label: 'Lines to import', value: result.lines.length, tone: 'text-ink' },
-              { label: 'Units', value: counts.units, tone: 'text-ink' },
-              { label: 'Rows skipped', value: result.skipped, tone: result.skipped ? 'text-bad' : 'text-ink' },
-              { label: 'Warnings', value: counts.warnings, tone: counts.warnings ? 'text-warn' : 'text-ink' },
+              { label: t('csv.linesToImport'), value: result.lines.length, tone: 'text-ink' },
+              { label: locale === 'zh' ? '总件数' : 'Units', value: counts.units, tone: 'text-ink' },
+              { label: t('csv.rowsSkipped'), value: result.skipped, tone: result.skipped ? 'text-bad' : 'text-ink' },
+              { label: t('common.warnings'), value: counts.warnings, tone: counts.warnings ? 'text-warn' : 'text-ink' },
             ].map((c) => (
               <div key={c.label} className="rounded-card border border-line px-3 py-2">
                 <div className="text-[11px] text-muted">{c.label}</div>
@@ -381,7 +405,11 @@ export function CsvImportDialog() {
           {result.newStops.length > 0 && (
             <div className="rounded-lg bg-info-soft px-3 py-2 text-xs text-info">
               <p className="mb-1 flex items-center gap-1.5 font-medium">
-                <MapPin className="h-3.5 w-3.5" /> {result.newStops.length} new stop{result.newStops.length === 1 ? '' : 's'} will be added at the end of the route:
+                <MapPin className="h-3.5 w-3.5" />{' '}
+                {t('csv.newStopsAdded', {
+                  n: result.newStops.length,
+                  plural: result.newStops.length === 1 ? '' : 's',
+                })}
               </p>
               <ul className="list-inside list-disc text-ink-soft">
                 {result.newStops.map((s) => (
@@ -395,11 +423,12 @@ export function CsvImportDialog() {
           )}
           <div>
             <h3 className="mb-1.5 text-[13px] font-semibold">
-              Report{counts.errors ? ` · ${counts.errors} error${counts.errors === 1 ? '' : 's'}` : ''}
+              {t('csv.reportTitle')}
+              {counts.errors ? (locale === 'zh' ? ` · ${counts.errors} 个错误` : ` · ${counts.errors} error${counts.errors === 1 ? '' : 's'}`) : ''}
             </h3>
             <ReportList entries={result.report} />
           </div>
-          {!result.lines.length && <p className="text-xs text-bad">Nothing to import: fix the rows above in your spreadsheet or change the column mapping.</p>}
+          {!result.lines.length && <p className="text-xs text-bad">{t('csv.nothingToImport')}</p>}
         </div>
       )}
     </Modal>

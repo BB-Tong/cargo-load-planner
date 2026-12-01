@@ -1,0 +1,765 @@
+import {
+  Award,
+  Ban,
+  CheckCircle2,
+  Columns3,
+  Download,
+  FileSpreadsheet,
+  ListChecks,
+  Plus,
+  Printer,
+  RefreshCw,
+  RotateCw,
+  Save,
+  Trash2,
+  X,
+} from 'lucide-react';
+import { useState } from 'react';
+import { Button } from '../../ui/common/Button';
+import { Card } from '../../ui/common/Card';
+import { SegmentedControl } from '../../ui/common/fields';
+import { SmartPackViewport } from '../components/SmartPackViewport';
+import { exportContainerStepsCsv, validateUnitMove } from '../engine';
+import { useSmartPackStore } from '../store';
+import type { SolvedContainer } from '../types';
+
+export function Workbench3DPage() {
+  const {
+    plans,
+    activeTaskNo,
+    activePlanId,
+    units,
+    containers,
+    loadingRule,
+    repackConfig,
+    editorDraft,
+    setActivePlan,
+    selectPlan,
+    voidOrderPlans,
+    voidContainers,
+    setEditorActiveContainer,
+    setEditorSelectedUnit,
+    updatePlacementInDraft,
+    removeUnitFromDraft,
+    addUnitToDraft,
+    changeDraftContainerType,
+    repackDraftSingleContainer,
+    repackDraftOrder,
+    saveEditorDraft,
+    setPage,
+    showToast,
+  } = useSmartPackStore();
+
+  const [bottomTab, setBottomTab] = useState<'inside' | 'removed' | 'unplanned'>('inside');
+  const [compareModalOpen, setCompareModalOpen] = useState(false);
+  const [rulesModalOpen, setRulesModalOpen] = useState(false);
+  const [summaryModalOpen, setSummaryModalOpen] = useState(false);
+  const [printCtn, setPrintCtn] = useState<SolvedContainer | null>(null);
+  const [voidSelectionIds, setVoidSelectionIds] = useState<string[]>([]);
+
+  // Group plans by task batches for quick order/batch switching
+  const taskGroups = Array.from(new Set(plans.map((p) => p.taskNo))).map((tNo) => {
+    const groupPlans = plans.filter((p) => p.taskNo === tNo);
+    const rep = groupPlans.find((p) => p.isRecommended) ?? groupPlans[0];
+    return { taskNo: tNo, label: `${rep.orderNos.join('+')} (${rep.planStatus})`, plans: groupPlans };
+  });
+
+  const taskPlans = plans.filter((p) => p.taskNo === activeTaskNo);
+  const displayPlans = taskPlans.length > 0 ? taskPlans : plans.slice(0, 3);
+  const currentPlan = displayPlans.find((p) => p.id === activePlanId) ?? displayPlans[0];
+
+  if (!currentPlan || !editorDraft) {
+    return (
+      <Card className="p-8 text-center">
+        <div className="text-sm font-semibold text-ink">暂无装柜方案</div>
+        <p className="mt-1 text-xs text-muted">请先前往「① 订单与打托」选择 KD 订单并生成装柜方案。</p>
+        <Button className="mt-4" variant="primary" onClick={() => setPage('orders')}>
+          前往订单与打托
+        </Button>
+      </Card>
+    );
+  }
+
+  const activeCtn =
+    editorDraft.containers.find((c) => c.id === editorDraft.activeContainerId) ?? editorDraft.containers[0];
+  const containerSpec = containers.find((c) => c.code === activeCtn?.containerCode) ?? containers[0];
+  const selectedPlacement = activeCtn?.placements.find((p) => p.unitId === editorDraft.selectedUnitId) ?? null;
+
+  const placedInDraftIds = new Set(editorDraft.containers.flatMap((c) => c.placements.map((p) => p.unitId)));
+  const unplannedUnits = units.filter((u) => currentPlan.orderIds.includes(u.orderId) && !placedInDraftIds.has(u.id));
+
+  const handleRotateSelected = () => {
+    if (!activeCtn || !selectedPlacement) return;
+    const cand = {
+      ...selectedPlacement,
+      sizeXMm: selectedPlacement.sizeYMm,
+      sizeYMm: selectedPlacement.sizeXMm,
+      rotated90: !selectedPlacement.rotated90,
+    };
+    const chk = validateUnitMove(
+      cand,
+      activeCtn.placements,
+      containerSpec,
+      loadingRule,
+      repackConfig,
+      currentPlan.strategySnapshot.crossPalletSupport,
+    );
+    if (chk.ok) {
+      updatePlacementInDraft(activeCtn.id, selectedPlacement.unitId, {
+        x: selectedPlacement.posXMm,
+        y: selectedPlacement.posYMm,
+        z: selectedPlacement.posZMm,
+        rotated90: !selectedPlacement.rotated90,
+      });
+    } else {
+      showToast(`旋转受阻：${chk.reasons[0]}`, 'err');
+    }
+  };
+
+  return (
+    <div className="space-y-3">
+      {/* Top Plan Context & 3-Candidate Switcher Bar */}
+      <Card className="flex flex-wrap items-center justify-between gap-2.5 px-4 py-2.5">
+        <div className="flex flex-wrap items-center gap-2">
+          <select
+            aria-label="切换订单批次方案"
+            value={currentPlan.taskNo}
+            onChange={(e) => {
+              const grp = taskGroups.find((g) => g.taskNo === e.target.value);
+              const first = grp?.plans.find((p) => p.isRecommended) ?? grp?.plans[0];
+              if (first) setActivePlan(first.id);
+            }}
+            className="h-8 rounded-lg border border-line bg-canvas px-2.5 font-mono text-xs font-semibold text-ink"
+          >
+            {taskGroups.map((g) => (
+              <option key={g.taskNo} value={g.taskNo}>
+                {g.label}
+              </option>
+            ))}
+          </select>
+
+          {/* 3 Candidate Capsules */}
+          <div className="flex flex-wrap items-center gap-1 rounded-lg border border-line bg-canvas p-0.5">
+            {displayPlans.map((p) => {
+              const active = p.id === currentPlan.id;
+              const shortTitle =
+                p.strategyCode === 'MAX_UTIL' ? '方案A · 极致' : p.strategyCode === 'MIN_TEU' ? '方案B · 少当量' : '方案C · 均衡';
+              return (
+                <button
+                  key={p.id}
+                  type="button"
+                  onClick={() => setActivePlan(p.id)}
+                  className={`inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 text-xs font-medium transition-colors ${
+                    active ? 'bg-card text-ink shadow-xs ring-1 ring-accent/50' : 'text-ink-soft hover:bg-black/5'
+                  }`}
+                >
+                  {p.isRecommended && <Award className="h-3.5 w-3.5 text-accent-strong" />}
+                  <span>{shortTitle}</span>
+                  <span className="num font-mono font-semibold text-ok">{p.weightedLoadPct}%</span>
+                  <span className="num text-[10px] text-muted">({p.totalTeu}T)</span>
+                </button>
+              );
+            })}
+          </div>
+
+          <Button size="sm" variant="ghost" icon={<Columns3 className="h-3.5 w-3.5" />} onClick={() => setCompareModalOpen(true)}>
+            并排对比
+          </Button>
+          <Button size="sm" variant="ghost" icon={<ListChecks className="h-3.5 w-3.5" />} onClick={() => setRulesModalOpen(true)}>
+            规则轨迹 ({currentPlan.ruleHits.length})
+          </Button>
+          <Button size="sm" variant="ghost" icon={<FileSpreadsheet className="h-3.5 w-3.5" />} onClick={() => setSummaryModalOpen(true)}>
+            柜级总览 ({editorDraft.containers.length})
+          </Button>
+        </div>
+
+        {/* Status-driven Action Cluster */}
+        <div className="flex flex-wrap items-center gap-2">
+          <span className="rounded bg-canvas px-2 py-1 text-[11px] font-semibold text-ink-soft">
+            状态: {currentPlan.planStatus}
+          </span>
+          {currentPlan.planStatus !== 'SELECTED' && currentPlan.planStatus !== 'VOIDED' && (
+            <Button size="sm" variant="primary" icon={<CheckCircle2 className="h-3.5 w-3.5" />} onClick={() => selectPlan(currentPlan.id)}>
+              选定此方案
+            </Button>
+          )}
+          {activeCtn && (
+            <>
+              <Button size="sm" variant="secondary" icon={<Download className="h-3.5 w-3.5" />} onClick={() => exportContainerStepsCsv(activeCtn, currentPlan.orderNos)}>
+                导出步骤卡
+              </Button>
+              <Button size="sm" variant="secondary" icon={<Printer className="h-3.5 w-3.5" />} onClick={() => setPrintCtn(activeCtn)}>
+                打印施工图
+              </Button>
+            </>
+          )}
+          {currentPlan.planStatus === 'SELECTED' && currentPlan.orderIds[0] && (
+            <Button size="sm" variant="danger" icon={<Ban className="h-3.5 w-3.5" />} onClick={() => voidOrderPlans(currentPlan.orderIds[0])}>
+              废止重算
+            </Button>
+          )}
+        </div>
+      </Card>
+
+      {/* Main 3-Column LoadPlanner Layout: Left Containers (w-60) + Center 3D Viewport (flex-1) + Right Maritime Physics (w-72) */}
+      <div className="flex flex-col gap-3 lg:flex-row">
+        {/* Left Sidebar: Container Fleet & Bearing Legend */}
+        <Card className="flex w-full shrink-0 flex-col gap-3 p-3.5 lg:w-60">
+          <div className="flex items-center justify-between border-b border-line pb-2">
+            <div>
+              <div className="text-xs font-semibold text-ink">本方案柜清单</div>
+              <div className="num font-mono text-[10.5px] text-muted">{currentPlan.planNo}</div>
+            </div>
+            {editorDraft.dirty && <span className="rounded bg-warn-soft px-1.5 py-0.5 text-[10px] font-semibold text-warn">未保存</span>}
+          </div>
+
+          <Button size="sm" variant="secondary" icon={<RefreshCw className="h-3.5 w-3.5" />} onClick={repackDraftOrder} className="w-full">
+            订单全量重算
+          </Button>
+
+          <div className="space-y-1.5 overflow-y-auto">
+            {editorDraft.containers.map((c) => {
+              const active = c.id === activeCtn?.id;
+              return (
+                <div
+                  key={c.id}
+                  onClick={() => setEditorActiveContainer(c.id)}
+                  className={`cursor-pointer rounded-lg border p-2.5 text-xs transition-colors ${
+                    active ? 'border-accent bg-accent-soft/60 ring-1 ring-accent/40' : 'border-line bg-card hover:bg-canvas'
+                  }`}
+                >
+                  <div className="flex items-center justify-between font-semibold text-ink">
+                    <span className="flex items-center gap-1.5">
+                      <span
+                        className={`h-2 w-2 rounded-full ${
+                          c.checks.triState === 'PASS' ? 'bg-ok' : c.checks.triState === 'TOLERATE' ? 'bg-accent' : 'bg-bad'
+                        }`}
+                      />
+                      #{c.containerSeq} · {c.containerCode}
+                    </span>
+                    <span className="num font-mono font-semibold text-ok">{c.volumeLoadPct}%</span>
+                  </div>
+                  <div className="num mt-1 flex items-center justify-between font-mono text-[10.5px] text-muted">
+                    <span>{c.unitCount}托 · {c.cargoWeightKg}kg</span>
+                    <span>{c.virtualCtnNo ? c.virtualCtnNo.slice(-5) : '草稿'}</span>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+
+          <div className="mt-auto border-t border-line pt-2.5 text-[11px] text-muted">
+            <div className="mb-1.5 font-semibold uppercase tracking-wider text-[10px]">承重等级与危规图例</div>
+            <div className="grid grid-cols-2 gap-1">
+              <span className="flex items-center gap-1"><i className="h-2.5 w-2.5 rounded-sm bg-[#1e40af]" /> A 只能放底</span>
+              <span className="flex items-center gap-1"><i className="h-2.5 w-2.5 rounded-sm bg-[#0284c7]" /> B 可放底</span>
+              <span className="flex items-center gap-1"><i className="h-2.5 w-2.5 rounded-sm bg-[#15803d]" /> C 可叠放</span>
+              <span className="flex items-center gap-1"><i className="h-2.5 w-2.5 rounded-sm bg-[#f59e0b]" /> D 必须顶层</span>
+            </div>
+          </div>
+        </Card>
+
+        {/* Center C-Position: Native Realistic 3D Viewport */}
+        <Card className="min-w-0 flex-1 p-3.5">
+          {activeCtn && (
+            <>
+              <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2 border-b border-line pb-2">
+                <div className="text-xs text-muted">
+                  拖拽调位（红框阻断）· 月台拖入 · <kbd className="rounded border border-line px-1 font-mono">R</kbd> 旋转 ·{' '}
+                  <kbd className="rounded border border-line px-1 font-mono">Del</kbd> 移至月台
+                </div>
+                <div className="flex flex-wrap items-center gap-2 text-xs">
+                  <div className="flex items-center gap-1">
+                    <span className="text-muted">柜型</span>
+                    <select
+                      value={activeCtn.containerCode}
+                      onChange={(e) => changeDraftContainerType(activeCtn.id, e.target.value)}
+                      className="h-8 rounded-lg border border-line bg-card px-2 font-mono font-semibold text-ink"
+                    >
+                      {containers.map((c) => (
+                        <option key={c.code} value={c.code}>
+                          {c.code}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <Button size="sm" variant="secondary" icon={<RefreshCw className="h-3.5 w-3.5" />} onClick={() => repackDraftSingleContainer(activeCtn.id)}>
+                    单柜重算
+                  </Button>
+                  <Button size="sm" variant="primary" icon={<Save className="h-3.5 w-3.5" />} onClick={saveEditorDraft}>
+                    保存修改
+                  </Button>
+                </div>
+              </div>
+
+              <SmartPackViewport
+                mode="edit"
+                kdMode={true}
+                plan={currentPlan}
+                containers={editorDraft.containers}
+                activeContainerId={activeCtn.id}
+                selectedUnitId={editorDraft.selectedUnitId}
+                heightClass="h-[490px]"
+              />
+            </>
+          )}
+        </Card>
+
+        {/* Right Sidebar: Selected Unit + Maritime Physics & CTU Segment Balance (single source of truth) */}
+        {activeCtn && (
+          <Card className="flex w-full shrink-0 flex-col gap-3 p-3.5 lg:w-72">
+            {selectedPlacement ? (
+              <div className="rounded-lg border border-accent/40 bg-accent-soft/45 p-3 text-xs">
+                <div className="flex items-center justify-between font-semibold text-ink">
+                  <span className="truncate">{selectedPlacement.unitName}</span>
+                  <span className="num rounded bg-ink px-1.5 py-0.5 font-mono text-[10px] text-white">
+                    第{selectedPlacement.loadStepNo}步
+                  </span>
+                </div>
+                <div className="num mt-1 font-mono text-[11px] text-ink-soft">
+                  {selectedPlacement.unitCode} · 承重 {selectedPlacement.bearingLevel} · {selectedPlacement.grossWeightKg}kg
+                </div>
+                <div className="num mt-0.5 font-mono text-[11px] text-muted">
+                  尺寸 {selectedPlacement.sizeXMm}×{selectedPlacement.sizeYMm}×{selectedPlacement.sizeZMm}mm
+                </div>
+                <div className="num mt-0.5 font-mono text-[11px] text-accent-strong">
+                  坐标 ({selectedPlacement.posXMm}, {selectedPlacement.posYMm}, {selectedPlacement.posZMm}) mm
+                </div>
+                <div className="mt-2 flex gap-1.5">
+                  <Button size="sm" variant="secondary" icon={<RotateCw className="h-3 w-3" />} onClick={handleRotateSelected} className="flex-1">
+                    旋转90°
+                  </Button>
+                  <Button
+                    size="sm"
+                    variant="danger"
+                    icon={<Trash2 className="h-3 w-3" />}
+                    onClick={() => removeUnitFromDraft(activeCtn.id, selectedPlacement.unitId)}
+                    className="flex-1"
+                  >
+                    移出
+                  </Button>
+                </div>
+              </div>
+            ) : (
+              <div className="rounded-lg border border-line bg-canvas p-3 text-xs text-muted">
+                点击 3D 场景中的任意托盘或底部表格行，可查看精准坐标与进行旋转/移出操作。
+              </div>
+            )}
+
+            {/* CTU 3-Segment Axial Balance Bar */}
+            <div className="rounded-lg border border-line bg-canvas/50 p-3 text-xs">
+              <div className="flex items-center justify-between font-semibold text-ink">
+                <span>CTU 轴向 3 段配重</span>
+                <span className="num font-mono text-[10.5px] text-muted">上限 ≤45%</span>
+              </div>
+              <div className="mt-2 grid grid-cols-3 gap-1.5 text-center font-mono text-[11px]">
+                {activeCtn.checks.segmentSharesPct.map((pct, i) => {
+                  const isEnd = i === 0 || i === activeCtn.checks.segmentSharesPct.length - 1;
+                  const over = isEnd && pct > 45;
+                  return (
+                    <div key={i} className="rounded border border-line bg-card p-1.5">
+                      <div className="text-[10px] text-muted">{i === 0 ? '前段' : i === 1 ? '中段' : '门段'}</div>
+                      <div className={`num font-semibold ${over ? 'text-bad' : 'text-ink'}`}>{pct}%</div>
+                      <div className="mt-1 h-1.5 w-full overflow-hidden rounded-full bg-canvas">
+                        <div className={`h-full ${over ? 'bg-bad' : 'bg-accent'}`} style={{ width: `${Math.min(100, pct * 1.6)}%` }} />
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+
+            {/* Maritime Tri-State Checks */}
+            <div className="space-y-1.5 text-xs">
+              <div className="flex items-center justify-between font-semibold text-ink">
+                <span>海运物理三态体检</span>
+                <span
+                  className={`rounded px-1.5 py-0.5 text-[10px] font-semibold ${
+                    activeCtn.checks.triState === 'PASS'
+                      ? 'bg-ok-soft text-ok'
+                      : activeCtn.checks.triState === 'TOLERATE'
+                        ? 'bg-warn-soft text-warn'
+                        : 'bg-bad-soft text-bad'
+                  }`}
+                >
+                  {activeCtn.checks.triState}
+                </span>
+              </div>
+              <div className="space-y-1 rounded-lg border border-line bg-card p-2.5 text-[11px]">
+                {activeCtn.checks.items.map((item) => (
+                  <div key={item.code} className="flex items-center justify-between gap-2 border-b border-line/40 py-1 last:border-0">
+                    <span className="text-muted">{item.label}</span>
+                    <span
+                      className={`num font-mono font-semibold ${
+                        item.status === 'PASS' ? 'text-ok' : item.status === 'TOLERATE' ? 'text-warn' : 'text-bad'
+                      }`}
+                    >
+                      {item.actualText}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            </div>
+
+            {/* Maritime Sway Bracing Suggestions */}
+            {activeCtn.checks.braceSuggestions.length > 0 && (
+              <div className="mt-auto rounded-lg border border-warn/30 bg-warn-soft p-2.5 text-[11px] text-warn">
+                <div className="font-semibold">海运加固与安全提示</div>
+                <ul className="mt-1 list-disc space-y-0.5 pl-4">
+                  {activeCtn.checks.braceSuggestions.map((s, i) => (
+                    <li key={i}>{s}</li>
+                  ))}
+                </ul>
+              </div>
+            )}
+          </Card>
+        )}
+      </div>
+
+      {/* Bottom 3-Tab Table (matching LoadPlanner ItemTable) */}
+      {activeCtn && (
+        <Card className="p-4">
+          <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+            <SegmentedControl<'inside' | 'removed' | 'unplanned'>
+              size="sm"
+              label="明细切换"
+              value={bottomTab}
+              onChange={setBottomTab}
+              options={[
+                { value: 'inside', label: `柜内步骤明细 (${activeCtn.placements.length})` },
+                { value: 'removed', label: `货台暂存 / 已移除 (${editorDraft.removedUnits.length})` },
+                { value: 'unplanned', label: `订单未装柜明细 (${unplannedUnits.length})` },
+              ]}
+            />
+            <span className="num font-mono text-xs text-muted">
+              当前柜 VGM: <b className="text-ink">{activeCtn.checks.vgmWeightKg.toLocaleString()} kg</b> · 满载率{' '}
+              <b className="text-ok">{activeCtn.volumeLoadPct}%</b>
+            </span>
+          </div>
+
+          <div className="max-h-56 overflow-y-auto">
+            {bottomTab === 'inside' && (
+              <table className="w-full text-left text-xs">
+                <thead className="border-b border-line bg-canvas/70 text-muted">
+                  <tr>
+                    <th className="px-2 py-2 font-medium">进门步序</th>
+                    <th className="px-2 py-2 font-medium">托盘号</th>
+                    <th className="px-2 py-2 font-medium">零件名称</th>
+                    <th className="px-2 py-2 font-medium">长×宽×高 (mm)</th>
+                    <th className="px-2 py-2 font-medium">定位坐标 (X,Y,Z)</th>
+                    <th className="px-2 py-2 font-medium">承重 / 危规</th>
+                    <th className="px-2 py-2 text-right font-medium">操作</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {activeCtn.placements.map((p) => (
+                    <tr
+                      key={p.unitId}
+                      onClick={() => setEditorSelectedUnit(p.unitId)}
+                      className={`cursor-pointer border-b border-line/60 ${
+                        p.unitId === editorDraft.selectedUnitId ? 'bg-accent-soft/60' : 'hover:bg-black/[0.02]'
+                      }`}
+                    >
+                      <td className="num px-2 py-1.5 font-mono font-semibold text-accent-strong">第 {p.loadStepNo} 步</td>
+                      <td className="num px-2 py-1.5 font-mono">{p.unitCode}</td>
+                      <td className="px-2 py-1.5 text-ink">{p.unitName}</td>
+                      <td className="num px-2 py-1.5 font-mono text-ink-soft">
+                        {p.sizeXMm}×{p.sizeYMm}×{p.sizeZMm}
+                      </td>
+                      <td className="num px-2 py-1.5 font-mono text-muted">
+                        ({p.posXMm}, {p.posYMm}, {p.posZMm})
+                      </td>
+                      <td className="px-2 py-1.5 font-mono">
+                        {p.bearingLevel} · {p.isHazmat ? <span className="text-bad">危品</span> : '普货'}
+                      </td>
+                      <td className="px-2 py-1.5 text-right">
+                        <Button
+                          size="sm"
+                          variant="danger"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            removeUnitFromDraft(activeCtn.id, p.unitId);
+                          }}
+                        >
+                          移出
+                        </Button>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            )}
+
+            {(bottomTab === 'removed' || bottomTab === 'unplanned') && (
+              <table className="w-full text-left text-xs">
+                <thead className="border-b border-line bg-canvas/70 text-muted">
+                  <tr>
+                    <th className="px-2 py-2 font-medium">托盘号</th>
+                    <th className="px-2 py-2 font-medium">零件名称</th>
+                    <th className="px-2 py-2 font-medium">长×宽×高 (mm)</th>
+                    <th className="px-2 py-2 font-medium">毛重 (kg)</th>
+                    <th className="px-2 py-2 font-medium">承重等级</th>
+                    <th className="px-2 py-2 text-right font-medium">操作</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {(bottomTab === 'removed' ? editorDraft.removedUnits : unplannedUnits).map((u) => (
+                    <tr key={u.id} className="border-b border-line/60 hover:bg-black/[0.02]">
+                      <td className="num px-2 py-2 font-mono font-semibold text-ink">{u.unitCode}</td>
+                      <td className="px-2 py-2">{u.unitName}</td>
+                      <td className="num px-2 py-2 font-mono text-ink-soft">
+                        {u.lengthMm}×{u.widthMm}×{u.heightMm}
+                      </td>
+                      <td className="num px-2 py-2 font-mono">{u.grossWeightKg}</td>
+                      <td className="px-2 py-2 font-mono">{u.bearingLevel}</td>
+                      <td className="px-2 py-2 text-right">
+                        <Button
+                          size="sm"
+                          variant="primary"
+                          icon={<Plus className="h-3 w-3" />}
+                          onClick={() => addUnitToDraft(activeCtn.id, u.id)}
+                        >
+                          装入当前柜
+                        </Button>
+                      </td>
+                    </tr>
+                  ))}
+                  {(bottomTab === 'removed' ? editorDraft.removedUnits : unplannedUnits).length === 0 && (
+                    <tr>
+                      <td colSpan={6} className="py-6 text-center text-muted">
+                        当前列表为空
+                      </td>
+                    </tr>
+                  )}
+                </tbody>
+              </table>
+            )}
+          </div>
+        </Card>
+      )}
+
+      {/* Modal 1: Side-by-side 3 Candidate Comparison */}
+      {compareModalOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4">
+          <Card className="w-full max-w-5xl p-6">
+            <div className="flex items-center justify-between border-b border-line pb-3">
+              <h3 className="text-base font-semibold text-ink">3 套候选装柜方案并排指标对比</h3>
+              <button onClick={() => setCompareModalOpen(false)} className="rounded p-1 text-muted hover:bg-black/5">
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <div className="mt-4 grid grid-cols-1 gap-3 md:grid-cols-3">
+              {displayPlans.map((p) => (
+                <Card key={p.id} className={`p-4 text-xs ${p.id === currentPlan.id ? '!border-accent ring-2 ring-accent/25' : ''}`}>
+                  <div className="flex items-center justify-between">
+                    <span className="font-mono font-semibold text-ink">{p.planNo}</span>
+                    {p.isRecommended && <span className="rounded bg-ok-soft px-2 py-0.5 text-[10px] font-semibold text-ok">系统推荐</span>}
+                    {p.vetoFlag && <span className="rounded bg-bad-soft px-2 py-0.5 text-[10px] font-semibold text-bad">触发否决</span>}
+                  </div>
+                  <div className="mt-1 font-medium text-ink-soft">{p.strategyLabel}</div>
+                  <div className="mt-3 space-y-1.5 rounded-lg bg-canvas p-3 font-mono">
+                    <div className="flex justify-between"><span>加权平均装载率</span><b className="text-ok">{p.weightedLoadPct}%</b></div>
+                    <div className="flex justify-between"><span>最低单柜装载率</span><b>{p.minCtnLoadPct}%</b></div>
+                    <div className="flex justify-between"><span>总柜数 / 当量</span><b>{p.totalContainers} 柜 / {p.totalTeu} TEU</b></div>
+                    <div className="flex justify-between"><span>总货重</span><b>{p.totalCargoKg.toLocaleString()} kg</b></div>
+                    <div className="flex justify-between"><span>柜型组合</span><b>{p.containers.map((c) => c.containerCode).join('+')}</b></div>
+                  </div>
+                  {p.vetoReason && <div className="mt-2 rounded bg-bad-soft p-2 text-[11px] text-bad">{p.vetoReason}</div>}
+                  <div className="mt-3 flex justify-end gap-2">
+                    <Button
+                      size="sm"
+                      variant="secondary"
+                      onClick={() => {
+                        setActivePlan(p.id);
+                        setCompareModalOpen(false);
+                      }}
+                    >
+                      在 3D 中查看
+                    </Button>
+                    <Button
+                      size="sm"
+                      variant="primary"
+                      onClick={() => {
+                        selectPlan(p.id);
+                        setCompareModalOpen(false);
+                      }}
+                    >
+                      选定此方案
+                    </Button>
+                  </div>
+                </Card>
+              ))}
+            </div>
+          </Card>
+        </div>
+      )}
+
+      {/* Modal 2: Rule Hit Trace Log */}
+      {rulesModalOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4">
+          <Card className="w-full max-w-2xl p-6">
+            <div className="flex items-center justify-between border-b border-line pb-3">
+              <h3 className="text-sm font-semibold text-ink">规则命中轨迹（第 1–10 步）· {currentPlan.planNo}</h3>
+              <button onClick={() => setRulesModalOpen(false)} className="rounded p-1 text-muted hover:bg-black/5">
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <div className="mt-3 max-h-[60vh] space-y-2 overflow-y-auto text-xs">
+              {currentPlan.ruleHits.map((r) => (
+                <div key={r.seq} className="rounded-lg border border-line bg-canvas/50 p-2.5">
+                  <div className="flex items-center justify-between">
+                    <span className="font-semibold text-ink">
+                      步骤 {r.stepNo} · {r.ruleName}
+                    </span>
+                    <span
+                      className={`rounded px-1.5 py-0.5 text-[10px] font-semibold ${
+                        r.result === 'OK' ? 'bg-ok-soft text-ok' : r.result === 'WARN' ? 'bg-warn-soft text-warn' : 'bg-info-soft text-info'
+                      }`}
+                    >
+                      {r.result}
+                    </span>
+                  </div>
+                  <div className="mt-1 text-ink-soft">{r.action}</div>
+                </div>
+              ))}
+            </div>
+          </Card>
+        </div>
+      )}
+
+      {/* Modal 3: Container-level Summary Table & Batch Partial Void */}
+      {summaryModalOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4">
+          <Card className="w-full max-w-4xl p-6">
+            <div className="flex items-center justify-between border-b border-line pb-3">
+              <h3 className="text-sm font-semibold text-ink">柜级方案总览与部分废止 · {currentPlan.planNo}</h3>
+              <button onClick={() => setSummaryModalOpen(false)} className="rounded p-1 text-muted hover:bg-black/5">
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <div className="mt-3 max-h-[60vh] overflow-y-auto">
+              <table className="w-full text-left text-xs">
+                <thead className="border-b border-line bg-canvas/70 text-muted">
+                  <tr>
+                    <th className="px-2 py-2">选框</th>
+                    <th className="px-2 py-2">虚拟柜号</th>
+                    <th className="px-2 py-2">柜型</th>
+                    <th className="px-2 py-2">货重 / VGM</th>
+                    <th className="px-2 py-2">满载率</th>
+                    <th className="px-2 py-2">3段配重</th>
+                    <th className="px-2 py-2">状态</th>
+                    <th className="px-2 py-2 text-right">操作</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {editorDraft.containers.map((c) => (
+                    <tr key={c.id} className="border-b border-line/60">
+                      <td className="px-2 py-2">
+                        <input
+                          type="checkbox"
+                          disabled={c.status !== 'WAIT_OP'}
+                          checked={voidSelectionIds.includes(c.id)}
+                          onChange={() =>
+                            setVoidSelectionIds((prev) => (prev.includes(c.id) ? prev.filter((x) => x !== c.id) : [...prev, c.id]))
+                          }
+                          className="accent-accent"
+                        />
+                      </td>
+                      <td className="num px-2 py-2 font-mono font-semibold">{c.virtualCtnNo ?? `草稿#${c.containerSeq}`}</td>
+                      <td className="px-2 py-2 font-semibold">{c.containerCode}</td>
+                      <td className="num px-2 py-2 font-mono">{c.cargoWeightKg} / {c.checks.vgmWeightKg}kg</td>
+                      <td className="num px-2 py-2 font-mono font-semibold text-ok">{c.volumeLoadPct}%</td>
+                      <td className="num px-2 py-2 font-mono">{c.checks.segmentSharesPct.join(' / ')}%</td>
+                      <td className="px-2 py-2">{c.status === 'WAIT_OP' ? '待作业' : c.status === 'OPERATED' ? '已作业' : '废止'}</td>
+                      <td className="px-2 py-2 text-right">
+                        <Button
+                          size="sm"
+                          variant="secondary"
+                          onClick={() => {
+                            setEditorActiveContainer(c.id);
+                            setSummaryModalOpen(false);
+                          }}
+                        >
+                          切到此柜
+                        </Button>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+            <div className="mt-4 flex justify-end gap-2 border-t border-line pt-3">
+              <Button
+                size="sm"
+                variant="danger"
+                disabled={voidSelectionIds.length === 0}
+                onClick={() => {
+                  voidContainers(currentPlan.id, voidSelectionIds);
+                  setVoidSelectionIds([]);
+                  setSummaryModalOpen(false);
+                }}
+              >
+                取消选中柜 (部分废止释放托盘)
+              </Button>
+            </div>
+          </Card>
+        </div>
+      )}
+
+      {/* Modal 4: Printable Instructions */}
+      {printCtn && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4">
+          <Card className="w-full max-w-4xl p-6">
+            <div className="flex items-center justify-between border-b border-line pb-3">
+              <h3 className="text-base font-semibold text-ink">SmartPack 现场装箱作业指导书（打印预览）</h3>
+              <div className="flex items-center gap-2">
+                <Button size="sm" variant="primary" icon={<Printer className="h-3.5 w-3.5" />} onClick={() => window.print()}>
+                  打印 / 导出 PDF
+                </Button>
+                <button onClick={() => setPrintCtn(null)} className="rounded p-1 text-muted hover:bg-black/5">
+                  <X className="h-4 w-4" />
+                </button>
+              </div>
+            </div>
+            <div className="mt-4 max-h-[70vh] space-y-4 overflow-y-auto text-xs">
+              <div className="grid grid-cols-4 gap-3 rounded-lg border border-line bg-canvas p-3">
+                <div>虚拟柜号：<b>{printCtn.virtualCtnNo ?? `草稿#${printCtn.containerSeq}`}</b></div>
+                <div>柜型：<b>{printCtn.containerCode}</b></div>
+                <div>满载率：<b>{printCtn.volumeLoadPct}%</b></div>
+                <div>VGM总重：<b>{printCtn.checks.vgmWeightKg} kg</b></div>
+              </div>
+              <table className="w-full border-collapse border border-line-strong text-left">
+                <thead>
+                  <tr className="bg-canvas">
+                    <th className="border border-line-strong px-2 py-1.5">步序</th>
+                    <th className="border border-line-strong px-2 py-1.5">托盘号</th>
+                    <th className="border border-line-strong px-2 py-1.5">零件名称</th>
+                    <th className="border border-line-strong px-2 py-1.5">定位坐标 (mm)</th>
+                    <th className="border border-line-strong px-2 py-1.5">朝向与层数</th>
+                    <th className="border border-line-strong px-2 py-1.5">现场核对</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {printCtn.placements.map((p) => (
+                    <tr key={p.unitId}>
+                      <td className="num border border-line-strong px-2 py-1.5 font-mono font-bold">{p.loadStepNo}</td>
+                      <td className="num border border-line-strong px-2 py-1.5 font-mono">{p.unitCode}</td>
+                      <td className="border border-line-strong px-2 py-1.5">{p.unitName}</td>
+                      <td className="num border border-line-strong px-2 py-1.5 font-mono">
+                        X:{p.posXMm} Y:{p.posYMm} Z:{p.posZMm}
+                      </td>
+                      <td className="border border-line-strong px-2 py-1.5">
+                        {p.rotated90 ? '旋转90°' : '顺装'} · 第{p.layerNo}层
+                      </td>
+                      <td className="border border-line-strong px-2 py-1.5">☐ 已装</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </Card>
+        </div>
+      )}
+    </div>
+  );
+}

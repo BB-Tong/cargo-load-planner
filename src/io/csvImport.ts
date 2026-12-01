@@ -4,6 +4,8 @@ import { CUSTOM_MATERIAL_ID, MATERIAL_LIBRARY, maxFillPct, type MaterialDef } fr
 import { HAZMAT_CLASSES } from '../domain/settings';
 import type { CargoLine, Dims, Hazmat, ItemSpec, MaterialContents, MaterialState, PackagingKind, PackingGroup, Plan, Priority, RotationRule, Shape, Stop, TempClass, UnitSystem } from '../domain/types';
 import { formatDensity, formatMaterialDensity, formatMaterialVolume, formatWeight, L_PER_CU_YD, L_PER_US_GAL, lbToKg, M_PER_FT, toKg, toMetres, type LengthUnit, type WeightUnit } from '../domain/units';
+import { getLocale, t } from '../i18n';
+import { importFieldLabel, materialStateLabel, packagingLabel } from '../i18n/domain';
 
 /**
  * Bulk item import from CSV / TSV text (files or spreadsheet paste). Pure: parse -> auto-map columns ->
@@ -23,14 +25,14 @@ export interface ParsedCsv {
 export function parseCsvText(text: string): ParsedCsv {
   const clean = text.replace(/^\uFEFF/, '');
   const firstLine = clean.split(/\r?\n/).find((l) => l.trim() !== '') ?? '';
-  if (!firstLine) throw new Error('There is no data to import.');
+  if (!firstLine) throw new Error(t('csvErr.noData'));
   const count = (ch: string) => firstLine.split(ch).length - 1;
   const delimiter: ParsedCsv['delimiter'] = count('\t') > 0 ? '\t' : count(';') > count(',') ? ';' : ',';
   const result = Papa.parse<string[]>(clean, { delimiter, skipEmptyLines: 'greedy' });
   const data = result.data.filter((r) => r.some((c) => c.trim() !== ''));
   const headers = (data[0] ?? []).map((h) => h.trim());
-  if (headers.every((h) => h === '')) throw new Error('The first row must contain column headers.');
-  if (data.length < 2) throw new Error('Only a header row was found; add at least one item row.');
+  if (headers.every((h) => h === '')) throw new Error(t('csvErr.noHeaders'));
+  if (data.length < 2) throw new Error(t('csvErr.onlyHeader'));
   const rows = data.slice(1).map((r) => headers.map((_, i) => r[i] ?? ''));
   return { headers, rows, delimiter };
 }
@@ -351,12 +353,15 @@ function parseMeasure(text: string, kind: 'length' | 'weight', unit: LengthUnit 
   let u = unit;
   if (written) {
     const token = unitToken(written);
-    if (!token) return `unknown unit "${written}"`;
-    if (token.kind !== kind) return `"${written}" is not a ${kind} unit`;
+    if (!token) return t('csvErr.unknownUnit', { written });
+    if (token.kind !== kind) {
+      const kindWord = getLocale() === 'en' ? kind : t(kind === 'length' ? 'itemEd.length' : 'table.col.weight');
+      return t('csvErr.notKindUnit', { written, kind: kindWord });
+    }
     u = token.unit;
   }
   const n = parseNumberCell(value);
-  if (!Number.isFinite(n)) return 'is not a number';
+  if (!Number.isFinite(n)) return t('csvErr.notNumber');
   return kind === 'length' ? toMetres(n, u as LengthUnit) : toKg(n, u as WeightUnit);
 }
 
@@ -373,12 +378,12 @@ function parseVolume(text: string, unit: FixedVolumeUnit): number | string {
   let u = unit;
   if (written) {
     const token = unitToken(written);
-    if (!token) return `unknown unit "${written}"`;
-    if (token.kind !== 'volume') return `"${written}" is not a volume unit`;
+    if (!token) return t('csvErr.unknownUnit', { written });
+    if (token.kind !== 'volume') return t('csvErr.notVolumeUnit', { written });
     u = token.unit;
   }
   const n = parseNumberCell(value);
-  return Number.isFinite(n) ? n * LITRES_PER[u] : 'is not a number';
+  return Number.isFinite(n) ? n * LITRES_PER[u] : t('csvErr.notNumber');
 }
 
 /** Density unit written after the number in a cell ("7.0 lb/gal", "1.6 t/m³"), if any. */
@@ -390,12 +395,12 @@ function writtenDensityUnit(text: string): FixedDensityUnit | undefined {
 /** Density cell in kg/L (= t/m³); a unit written in the cell ("7.0 lb/gal", "1600 kg/m3", "1.6 t/m³") overrides `unit`. */
 function parseDensity(text: string, unit: FixedDensityUnit): number | string {
   const m = /^([-+]?[\d.,\s]*\d)\s*(.*)$/.exec(text.trim());
-  if (!m) return 'is not a number';
+  if (!m) return t('csvErr.notNumber');
   const n = parseNumberCell(m[1]);
-  if (!Number.isFinite(n)) return 'is not a number';
+  if (!Number.isFinite(n)) return t('csvErr.notNumber');
   const written = m[2].trim();
   const u = written ? densityUnitIn(written) : unit;
-  return u ? n * KG_PER_L_PER[u] : `unknown density unit "${written}"`;
+  return u ? n * KG_PER_L_PER[u] : t('csvErr.unknownDensityUnit', { written });
 }
 
 /** Units that only make sense for one state of matter. kg/m³ is used for both, so it implies nothing. */
@@ -565,9 +570,13 @@ export function rowsToLines(rows: string[][], mapping: FieldMapping, units: Impo
   const customerName = (s: Stop) => plan.customers.find((c) => c.id === s.customerId)?.name ?? '';
   let skipped = 0;
 
-  for (const f of missingRequiredFields(mapping)) report.push({ row: 0, level: 'error', message: `No column is mapped to ${f.label.toLowerCase()}.` });
+  const locale = getLocale();
+  for (const f of missingRequiredFields(mapping)) {
+    const fieldName = locale === 'en' ? f.label.toLowerCase() : importFieldLabel(f.field, f.label, locale);
+    report.push({ row: 0, level: 'error', message: t('csvErr.noColumnMapped', { field: fieldName }) });
+  }
   if (mapping.stop === undefined && mapping.customer === undefined && stops[0]) {
-    report.push({ row: 0, level: 'info', message: `No stop column: items go to stop ${stops[0].sequence} (${stops[0].name}).` });
+    report.push({ row: 0, level: 'info', message: t('csvErr.noStopCol', { seq: stops[0].sequence, name: stops[0].name }) });
   }
 
   const newStopKey = (name: string, customer: string): string => {
@@ -587,12 +596,12 @@ export function rowsToLines(rows: string[][], mapping: FieldMapping, units: Impo
       const i = mapping[f];
       return i === undefined ? '' : (row[i] ?? '').trim();
     };
-    const label = (f: ImportField) => IMPORT_FIELDS.find((d) => d.field === f)!.label;
+    const label = (f: ImportField) => importFieldLabel(f, IMPORT_FIELDS.find((d) => d.field === f)!.label, locale);
 
     const measure = (f: ImportField, kind: 'length' | 'weight', opts: { required?: boolean; positive?: boolean; signed?: boolean }): number | undefined => {
       const text = cell(f);
       if (text === '') {
-        if (opts.required) errors.push(`${label(f)} is missing`);
+        if (opts.required) errors.push(t('csvErr.missing', { field: label(f) }));
         return undefined;
       }
       const v = parseMeasure(text, kind, kind === 'length' ? units.lengthUnit : units.weightUnit);
@@ -600,8 +609,8 @@ export function rowsToLines(rows: string[][], mapping: FieldMapping, units: Impo
         errors.push(`${label(f)} "${text}" ${v}`);
         return undefined;
       }
-      if (opts.positive && v <= 0) errors.push(`${label(f)} must be greater than 0`);
-      else if (!opts.signed && v < 0) errors.push(`${label(f)} must not be negative`);
+      if (opts.positive && v <= 0) errors.push(t('csvErr.gt0', { field: label(f) }));
+      else if (!opts.signed && v < 0) errors.push(t('csvErr.notNeg', { field: label(f) }));
       return v;
     };
     const volume = (f: ImportField, unit: FixedVolumeUnit): number | undefined => {
@@ -609,7 +618,7 @@ export function rowsToLines(rows: string[][], mapping: FieldMapping, units: Impo
       if (text === '') return undefined;
       const v = parseVolume(text, unit);
       if (typeof v === 'string') errors.push(`${label(f)} "${text}" ${v}`);
-      else if (v <= 0) errors.push(`${label(f)} must be greater than 0`);
+      else if (v <= 0) errors.push(t('csvErr.gt0', { field: label(f) }));
       else return v;
       return undefined;
     };
@@ -618,7 +627,7 @@ export function rowsToLines(rows: string[][], mapping: FieldMapping, units: Impo
       if (text === '') return fallback;
       const n = parseNumberCell(text);
       if (!Number.isInteger(n) || n < min) {
-        errors.push(`${label(f)} "${text}" must be a whole number of at least ${min}`);
+        errors.push(t('csvErr.wholeMin', { field: label(f), text, min }));
         return fallback;
       }
       return n;
@@ -626,7 +635,8 @@ export function rowsToLines(rows: string[][], mapping: FieldMapping, units: Impo
     const bool = (f: ImportField, fallback: boolean): boolean => {
       const b = parseBoolCell(cell(f));
       if (b === null) {
-        warnings.push(`${label(f)} "${cell(f)}" not recognised (use yes/no); using ${fallback ? 'yes' : 'no'}`);
+        const fb = locale === 'en' ? (fallback ? 'yes' : 'no') : t(fallback ? 'common.yes' : 'common.no');
+        warnings.push(t('csvErr.boolBad', { field: label(f), text: cell(f), fallback: fb }));
         return fallback;
       }
       return b ?? fallback;
@@ -635,7 +645,7 @@ export function rowsToLines(rows: string[][], mapping: FieldMapping, units: Impo
       const text = cell(f);
       if (text === '') return fallback;
       const v = parse(text);
-      if (v === null) warnings.push(`${label(f)} "${text}" not recognised; using ${fallback}`);
+      if (v === null) warnings.push(t('csvErr.choiceBad', { field: label(f), text, fallback }));
       return v ?? fallback;
     };
 
@@ -645,7 +655,7 @@ export function rowsToLines(rows: string[][], mapping: FieldMapping, units: Impo
     const volumeText = cell('volume');
     const densityText = cell('density');
     const dimsGiven = cell('length') !== '' || cell('width') !== '' || cell('height') !== '';
-    const packaging = choice('packaging', (t) => parseChoice(t, PACKAGING), materialText && !dimsGiven ? 'bulk' : 'custom');
+    const packaging = choice('packaging', (text) => parseChoice(text, PACKAGING), materialText && !dimsGiven ? 'bulk' : 'custom');
     const preset = PACKAGING_PRESETS[packaging];
     const bulk = packaging === 'bulk';
     // An unknown material name with nothing measured describes ordinary goods (e.g. a "Product" column).
@@ -653,11 +663,13 @@ export function rowsToLines(rows: string[][], mapping: FieldMapping, units: Impo
 
     let material: MaterialContents | undefined;
     if (isMaterial) {
-      if (!materialText) errors.push('A bulk row needs a material, e.g. diesel, water, sand or coal');
+      if (!materialText) errors.push(t('csvErr.bulkNeedsMat'));
       const stateText = cell('materialState');
       const stated = stateText ? parseChoice(stateText, STATES) : undefined;
-      if (stated === null) warnings.push(`${label('materialState')} "${stateText}" not recognised (use liquid or solid)`);
-      if (def && stated && stated !== def.state) warnings.push(`${def.name} is a ${def.state}; ignoring "${stateText}"`);
+      if (stated === null) warnings.push(t('csvErr.stateBad', { field: label('materialState'), text: stateText }));
+      if (def && stated && stated !== def.state) {
+        warnings.push(t('csvErr.stateMismatch', { name: def.name, state: locale === 'en' ? def.state : materialStateLabel(def.state, locale), text: stateText }));
+      }
       const unitHint = writtenDensityUnit(densityText) ?? (units.densityUnit === 'auto' ? undefined : units.densityUnit);
       const volumeHint = writtenVolumeUnit(volumeText) ?? (units.volumeUnit === 'auto' ? undefined : units.volumeUnit);
       const state: MaterialState =
@@ -666,21 +678,23 @@ export function rowsToLines(rows: string[][], mapping: FieldMapping, units: Impo
       let volumeL = volume('volume', resolveVolumeUnit(units.volumeUnit, state, sys));
       if (volumeText === '') {
         if (!bulk && preset.nominalL) volumeL = preset.nominalL;
-        else errors.push('Volume is missing');
+        else errors.push(t('csvErr.volMissing'));
       }
       let densityKgPerL = def?.densityKgPerL;
       if (densityText) {
         const d = parseDensity(densityText, resolveDensityUnit(units.densityUnit, state, sys));
         const [lo, hi] = DENSITY_RANGE[state];
-        if (typeof d === 'string') errors.push(`Density "${densityText}" ${d}`);
-        else if (d < lo || d > hi) errors.push(`Density ${formatMaterialDensity(d, state, sys)} is implausible for a ${state}: check the density unit`);
-        else densityKgPerL = d;
-      } else if (materialText && !def) errors.push(`"${materialText}" is not in the material library: add a density column`);
+        if (typeof d === 'string') errors.push(`${label('density')} "${densityText}" ${d}`);
+        else if (d < lo || d > hi) {
+          errors.push(t('csvErr.densityRange', { val: formatMaterialDensity(d, state, sys), state: locale === 'en' ? state : materialStateLabel(state, locale) }));
+        } else densityKgPerL = d;
+      } else if (materialText && !def) errors.push(t('csvErr.unknownMatDensity', { text: materialText }));
       let containerCapacityL: number | undefined;
       if (cell('containerCapacity') !== '') {
-        if (bulk) warnings.push('Container capacity is ignored for bulk loads');
-        else if (preset.capacityL) warnings.push(`Container capacity is ignored: a ${preset.label} holds ${formatMaterialVolume(preset.capacityL, state, sys, 0)}`);
-        else containerCapacityL = volume('containerCapacity', resolveVolumeUnit(units.volumeUnit, state, sys));
+        if (bulk) warnings.push(t('csvErr.capIgnoredBulk'));
+        else if (preset.capacityL) {
+          warnings.push(t('csvErr.capIgnoredPreset', { label: packagingLabel(packaging, locale), cap: formatMaterialVolume(preset.capacityL, state, sys, 0) }));
+        } else containerCapacityL = volume('containerCapacity', resolveVolumeUnit(units.volumeUnit, state, sys));
       }
       if (materialText && volumeL !== undefined && densityKgPerL !== undefined) {
         material = {
@@ -695,7 +709,7 @@ export function rowsToLines(rows: string[][], mapping: FieldMapping, units: Impo
         const pct = maxFillPct(material.materialId, state);
         if (brim && volumeL > (brim * pct) / 100 + 1e-6) {
           const v = (litres: number) => formatMaterialVolume(litres, state, sys, 0);
-          warnings.push(`Overfilled: ${v(volumeL)} in a ${v(brim)} container (max ${v((brim * pct) / 100)} at ${pct} %)`);
+          warnings.push(t('csvErr.overfilled', { vol: v(volumeL), cap: v(brim), max: v((brim * pct) / 100), pct }));
         }
       }
     }
@@ -703,8 +717,8 @@ export function rowsToLines(rows: string[][], mapping: FieldMapping, units: Impo
     // identity
     let name = cell('name') || def?.name || materialText;
     if (!name) {
-      name = cell('sku') || `Item (row ${rowNo})`;
-      warnings.push(`No name; using "${name}"`);
+      name = cell('sku') || t('csvErr.itemRowFallback', { row: rowNo });
+      warnings.push(t('csvErr.noNameFallback', { name }));
     }
 
     // physical: material rows fall back to the container's size and derive the weight from volume × density
@@ -717,28 +731,29 @@ export function rowsToLines(rows: string[][], mapping: FieldMapping, units: Impo
         l ??= fallback.l;
         w ??= fallback.w;
         h ??= fallback.h;
-      } else errors.push('Length, width and height are missing, and this container has no standard size');
+      } else errors.push(t('csvErr.dimsMissing'));
     }
     let weightKg = measure('weight', 'weight', { required: !isMaterial, positive: true });
     if (material) {
       const computed = material.volumeL * material.densityKgPerL + (bulk ? 0 : preset.tareKg);
       if (cell('weight') === '') weightKg = computed;
       else if (weightKg !== undefined && Math.abs(weightKg - computed) > 0.1 * computed) {
-        warnings.push(`Weight ${formatWeight(weightKg, sys)} differs from volume × density${bulk ? '' : ' + container'} (${formatWeight(computed, sys)})`);
+        const suffix = bulk ? '' : locale === 'en' ? ' + container' : ' + 容器';
+        warnings.push(t('csvErr.weightDiffers', { given: formatWeight(weightKg, sys), suffix, computed: formatWeight(computed, sys) }));
       }
     }
     const quantity = integer('quantity', 1, 1);
-    if (quantity > MAX_QUANTITY) errors.push(`Quantity ${quantity} is above the import limit of ${MAX_QUANTITY} units per row`);
-    else if (quantity > LARGE_QUANTITY) warnings.push(`Large quantity (${quantity} units)`);
+    if (quantity > MAX_QUANTITY) errors.push(t('csvErr.qtyOverLimit', { qty: quantity, max: MAX_QUANTITY }));
+    else if (quantity > LARGE_QUANTITY) warnings.push(t('csvErr.qtyLarge', { qty: quantity }));
     const palletHeight = measure('palletHeight', 'length', {}) ?? 0;
-    if (h !== undefined && palletHeight >= h) errors.push('Pallet height must be less than the total height');
+    if (h !== undefined && palletHeight >= h) errors.push(t('csvErr.palletLtHeight'));
     const cog = {
       x: measure('cogX', 'length', { signed: true }) ?? 0,
       y: measure('cogY', 'length', { signed: true }) ?? 0,
       z: measure('cogZ', 'length', { signed: true }) ?? 0,
     };
     if ((l !== undefined && Math.abs(cog.x) > l / 2) || (w !== undefined && Math.abs(cog.y) > w / 2) || (h !== undefined && Math.abs(cog.z) > h / 2)) {
-      errors.push('COG offset lies outside the item');
+      errors.push(t('csvErr.cogOutside'));
     }
 
     // handling
@@ -747,11 +762,11 @@ export function rowsToLines(rows: string[][], mapping: FieldMapping, units: Impo
     const maxStackLayers = integer('layers', stackable ? 2 : 1, 1);
     const fragile = bool('fragile', false);
     const keepUpright = bool('keepUpright', true);
-    const rotation = choice('rotation', (t) => parseChoice(t, ROTATIONS), bulk ? 'none' : 'yaw');
-    const shape = choice('shape', (t) => parseChoice(t, SHAPES), preset.shape);
+    const rotation = choice('rotation', (text) => parseChoice(text, ROTATIONS), bulk ? 'none' : 'yaw');
+    const shape = choice('shape', (text) => parseChoice(text, SHAPES), preset.shape);
     const temp = choice('temp', parseTempCell, def?.temp ?? 'ambient');
     const isFood = bool('food', def?.isFood ?? false);
-    const priority = choice('priority', (t) => parseChoice(t, PRIORITIES), 'normal');
+    const priority = choice('priority', (text) => parseChoice(text, PRIORITIES), 'normal');
 
     // hazmat
     let hazmat: Hazmat | undefined;
@@ -760,17 +775,17 @@ export function rowsToLines(rows: string[][], mapping: FieldMapping, units: Impo
     if (unText || classText) {
       const unNumber = unText ? normaliseUnNumber(unText) : null;
       const hazClass = classText ? normaliseHazClass(classText) : null;
-      if (unText && !unNumber) errors.push(`UN number "${unText}" must be 4 digits, e.g. UN3480`);
-      if (classText && !hazClass) errors.push(`Hazmat class "${classText}" is not a known class or division`);
-      if (!unText) errors.push(`Hazmat class ${classText} needs a UN number`);
-      if (!classText) errors.push(`UN number ${unText} needs a hazmat class`);
+      if (unText && !unNumber) errors.push(t('csvErr.unBad', { text: unText }));
+      if (classText && !hazClass) errors.push(t('csvErr.hazClassBad', { text: classText }));
+      if (!unText) errors.push(t('csvErr.hazClassNeedsUn', { cls: classText }));
+      if (!classText) errors.push(t('csvErr.unNeedsHazClass', { un: unText }));
       if (unNumber && hazClass) {
         hazmat = { unNumber, hazClass };
         const pgText = cell('packingGroup');
         if (pgText) {
           const pg = parsePackingGroup(pgText);
           if (pg) hazmat.packingGroup = pg;
-          else warnings.push(`Packing group "${pgText}" not recognised (I, II or III); left empty`);
+          else warnings.push(t('csvErr.pgBad', { text: pgText }));
         }
       }
     } else if (def?.hazmat) hazmat = { ...def.hazmat };
@@ -797,7 +812,7 @@ export function rowsToLines(rows: string[][], mapping: FieldMapping, units: Impo
       else {
         const isNew = !newStops.some((s) => s.name.toLowerCase() === lower);
         stopId = newStopKey(stopText, customerText);
-        if (isNew) warnings.push(`Unknown stop "${stopText}": a new stop will be created`);
+        if (isNew) warnings.push(t('csvErr.unknownStop', { text: stopText }));
       }
     } else if (customerText) {
       const found = stops.find((s) => customerName(s).trim().toLowerCase() === customerText.toLowerCase());
@@ -805,20 +820,20 @@ export function rowsToLines(rows: string[][], mapping: FieldMapping, units: Impo
       else {
         const isNew = !newStops.some((s) => s.name.toLowerCase() === customerText.toLowerCase());
         stopId = newStopKey(customerText, customerText);
-        if (isNew) warnings.push(`Unknown customer "${customerText}": a new stop will be created`);
+        if (isNew) warnings.push(t('csvErr.unknownCustomer', { text: customerText }));
       }
     } else if (stops[0]) {
       stopId = stops[0].id;
-      if (mapping.stop !== undefined) warnings.push(`No stop given; assigned to stop ${stops[0].sequence}`);
+      if (mapping.stop !== undefined) warnings.push(t('csvErr.noStopAssigned', { seq: stops[0].sequence }));
     } else {
       stopId = newStopKey('Stop 1', 'Customer 1');
     }
 
     if (!bulk) {
       const density = weightKg / (l * w * h);
-      if (density < 10 || density > 8000) warnings.push(`Implausible density ${formatDensity(density, sys)}: check units`);
+      if (density < 10 || density > 8000) warnings.push(t('csvErr.implausibleDensity', { val: formatDensity(density, sys) }));
     }
-    if (fragile && stackable) warnings.push('Fragile and stackable: nothing will be stacked on it');
+    if (fragile && stackable) warnings.push(t('csvErr.fragileStackable'));
     for (const message of warnings) report.push({ row: rowNo, level: 'warning', message });
 
     const notes = cell('notes');

@@ -6,6 +6,7 @@
  */
 import { boxesOverlap, footprintOverlap, placementBox, placementCog, type Box } from '../domain/geometry';
 import { formatPercent } from '../domain/units';
+import { getLocale, t, type Locale } from '../i18n';
 import type { CargoUnit, Id, ItemSpec, Orientation, Placement, PlanSettings, Vec3, Vehicle } from '../domain/types';
 import {
   aboveCeiling,
@@ -230,7 +231,7 @@ export class Arrangement {
    * fragile, load on every unit below, layers) and hazmat segregation. With `fail` null the check
    * stops at the first problem. Returns true when legal.
    */
-  check(unit: CargoUnit, orient: Orientation, box: Box, cog: Vec3, fail: Fail | null): boolean {
+  check(unit: CargoUnit, orient: Orientation, box: Box, cog: Vec3, fail: Fail | null, locale: Locale = getLocale()): boolean {
     const spec = unit.spec;
     const s = this.settings;
     const tol = this.tol;
@@ -240,13 +241,13 @@ export class Arrangement {
       ok = false;
       return fail ? fail(kind, message, others) : true;
     };
-    if (localCheck(spec, orient, box, this.vehicle, s, f)) return false;
+    if (localCheck(spec, orient, box, this.vehicle, s, f, locale)) return false;
 
     let stop = false;
     this.near(box.min.x - EPS, box.max.x + EPS, (j) => {
       const o = this.solids[j];
-      if (boxesOverlap(box, o.box, tol)) stop = f('overlap', () => `Overlaps ${o.label}`, [j]);
-      else if (restsOn(o.box, box)) stop = f('stacking', () => `Would end up under ${o.label}`, [j]);
+      if (boxesOverlap(box, o.box, tol)) stop = f('overlap', () => t('rule.overlap', { other: o.label }, locale), [j]);
+      else if (restsOn(o.box, box)) stop = f('stacking', () => t('rule.under', { other: o.label }, locale), [j]);
       return stop;
     });
     if (stop) return false;
@@ -260,15 +261,15 @@ export class Arrangement {
       );
       const idxs = sup.map((x) => x.idx);
       if (ev.fraction < s.supportRatio - 1e-9) {
-        if (f('support', () => `Only ${formatPercent(ev.fraction)} of the base is supported (needs ${formatPercent(s.supportRatio)})`, idxs)) return false;
-      } else if (!ev.cogInside && f('support', () => 'Centre of gravity is not over the supporting units', idxs)) {
+        if (f('support', () => t('rule.supportFrac', { frac: formatPercent(ev.fraction), req: formatPercent(s.supportRatio) }, locale), idxs)) return false;
+      } else if (!ev.cogInside && f('support', () => t('rule.supportCog', undefined, locale), idxs)) {
         return false;
       }
       for (const x of sup) {
         const o = this.solids[x.idx];
         if (o.unit.spec.fragile) {
-          if (f('fragile', () => `Cannot stack on fragile ${o.label}`, [x.idx])) return false;
-        } else if (!o.unit.spec.stackable && f('stacking', () => `Cannot stack on ${o.label} (not stackable)`, [x.idx])) {
+          if (f('fragile', () => t('rule.fragileOn', { other: o.label }, locale), [x.idx])) return false;
+        } else if (!o.unit.spec.stackable && f('stacking', () => t('rule.notStackableOn', { other: o.label }, locale), [x.idx])) {
           return false;
         }
       }
@@ -278,13 +279,15 @@ export class Arrangement {
         const o = this.solids[j];
         const total = this.load[j] + kg;
         if (o.unit.spec.stackable && !o.unit.spec.fragile && overloaded(o.unit.spec, total)) {
-          if (f('stacking', () => `Too much weight on ${o.label}: ${formatWeightRatio(total, o.unit.spec.maxLoadOnTopKg, sys)}`, [j])) return false;
+          if (f('stacking', () => t('rule.tooMuchWeight', { other: o.label, ratio: formatWeightRatio(total, o.unit.spec.maxLoadOnTopKg, sys) }, locale), [j])) return false;
         }
       }
       const st = this.stackLayer(spec, sup, -1);
       if (st.layer > st.cap) {
         const by = st.capBy >= 0 ? this.solids[st.capBy] : null;
-        const msg = by ? `Would be layer ${st.layer}; ${by.label} allows at most ${st.cap}` : `Would be layer ${st.layer}; this item allows at most ${st.cap}`;
+        const msg = by
+          ? t('rule.layerOther', { layer: st.layer, other: by.label, cap: st.cap }, locale)
+          : t('rule.layerSelf', { layer: st.layer, cap: st.cap }, locale);
         if (f('stacking', () => msg, by ? [st.capBy] : [])) return false;
       }
     }
@@ -293,7 +296,7 @@ export class Arrangement {
       for (const j of this.hazmat) {
         const o = this.solids[j];
         const issue = hazmatIssue(s, spec, o.unit.spec, boxDistance(box, o.box));
-        if (issue && f('hazmat', () => hazmatMessage(issue, spec, o.unit.spec, o.label, s), [j])) return false;
+        if (issue && f('hazmat', () => hazmatMessage(issue, spec, o.unit.spec, o.label, s, locale), [j])) return false;
       }
     }
     return ok;

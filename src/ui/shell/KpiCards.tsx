@@ -1,6 +1,8 @@
 import { Boxes, ClipboardCheck, Droplets, Fuel, Gauge, LayoutGrid, Mountain, Ruler, Weight } from 'lucide-react';
 import type { ReactNode } from 'react';
 import { bigLengthUnit, formatConsumption, formatLength, formatMass, formatMoney, formatNumber, formatPercent, fromMetres, litreParts, massParts } from '../../domain/units';
+import { useI18n } from '../../i18n';
+import { translateLimitLabel } from '../../i18n/domain';
 import { useActiveVehicleEval, useEvaluation, useUnitSystem } from '../../state/hooks';
 import { Card } from '../common/Card';
 import { lowerFirst } from './shellFormat';
@@ -26,6 +28,7 @@ function Kpi({ icon, label, value, unit, sub, tone = 'neutral' }: { icon: ReactN
 
 /** Seven live KPIs for the active vehicle (orders across the plan). */
 export function KpiCards() {
+  const { locale, t } = useI18n();
   const sys = useUnitSystem();
   const evaluation = useEvaluation();
   const ve = useActiveVehicleEval();
@@ -53,114 +56,140 @@ export function KpiCards() {
   const state = bulkState(v);
   const overPayloadKg = cargoKg - v.payloadKg;
   const tipper = v.bulk?.kind === 'tipper';
+  const formatLim = (raw: string) => {
+    const tr = translateLimitLabel(raw, locale);
+    return locale === 'en' ? lowerFirst(tr) : tr;
+  };
+  const kindWord = t(v.bulk ? 'common.fill' : 'common.unit');
+  const cargoSub =
+    t('kpi.cargoWeightSub', { pct: formatPercent(ve.fill.weight), payload: formatMass(v.payloadKg, sys) }) +
+    (overPayloadKg > 0.5 ? t('kpi.cargoWeightOver', { over: formatMass(overPayloadKg, sys) }) : '');
 
   return (
-    <section aria-label={`Key figures${multi ? ` for ${v.name}` : ''}`} className={`grid shrink-0 grid-cols-2 gap-3 ${v.bulk ? 'md:grid-cols-3 2xl:grid-cols-6' : 'md:grid-cols-4 2xl:grid-cols-7'}`}>
+    <section
+      aria-label={multi ? t('kpi.sectionAriaFor', { name: v.name }) : t('kpi.sectionAria')}
+      className={`grid shrink-0 grid-cols-2 gap-3 ${v.bulk ? 'md:grid-cols-3 2xl:grid-cols-6' : 'md:grid-cols-4 2xl:grid-cols-7'}`}
+    >
       <Kpi
         icon={<Weight />}
-        label="Total cargo weight"
+        label={t('kpi.cargoWeight')}
         value={cargoValue}
         unit={cargoUnit}
         tone={overPayloadKg > 0.5 ? 'bad' : 'neutral'}
-        sub={`${formatPercent(ve.fill.weight)} of the ${formatMass(v.payloadKg, sys)} payload${overPayloadKg > 0.5 ? ` · ${formatMass(overPayloadKg, sys)} over` : ''}`}
+        sub={cargoSub}
       />
       <Kpi
         icon={<Gauge />}
-        label="Remaining capacity"
+        label={t('kpi.remaining')}
         value={remValue}
         unit={remUnit}
         tone={broken > 0 || bulkOver.litres > 0 ? 'bad' : 'neutral'}
         sub={
           bulkOver.litres > 0
-            ? `overloaded by ${formatBulkVolume(bulkOver.litres, state, sys)} (${formatMass(bulkOver.kg, sys)})`
+            ? t('kpi.overloadedBy', { vol: formatBulkVolume(bulkOver.litres, state, sys), mass: formatMass(bulkOver.kg, sys) })
             : broken > 0
-              ? `${broken} rule${broken === 1 ? '' : 's'} broken`
-              : `the ${lowerFirst(ve.remaining.limitedBy)} limits it here`
+              ? t(broken === 1 ? 'kpi.rulesBroken' : 'kpi.rulesBrokenPlural', { n: broken })
+              : t('kpi.limitedBy', { limit: formatLim(ve.remaining.limitedBy) })
         }
       />
       {v.bulk ? (
         <Kpi
           icon={tipper ? <Mountain /> : <Droplets />}
-          label={tipper ? 'Body volume & weight' : 'Tank volume & weight'}
+          label={t(tipper ? 'kpi.bodyVolWeight' : 'kpi.tankVolWeight')}
           value={bulkVolumeValue(ve.fill.placedVolume * 1000, state, sys)}
           unit={`/ ${formatBulkVolume(ve.fill.usableVolume * 1000, state, sys)}`}
-          sub={`${formatPercent(ve.fill.volume)} of capacity · ${formatPercent(ve.fill.weight)} of payload`}
+          sub={t('kpi.bulkVolSub', { volPct: formatPercent(ve.fill.volume), wtPct: formatPercent(ve.fill.weight) })}
         />
       ) : (
         <Kpi
           icon={<Boxes />}
-          label="Fill volume & weight"
+          label={t('kpi.fillVolWeight')}
           value={`${formatPercent(ve.fill.volume)} · ${formatPercent(ve.fill.weight)}`}
-          sub={`${ve.fill.units} unit${ve.fill.units === 1 ? '' : 's'} in ${formatLength(ve.fill.usedLength, sys, { big: true, digits: 1 })}`}
+          sub={t(ve.fill.units === 1 ? 'kpi.unitsInLength' : 'kpi.unitsInLengthPlural', {
+            n: ve.fill.units,
+            len: formatLength(ve.fill.usedLength, sys, { big: true, digits: 1 }),
+          })}
         />
       )}
       {v.bulk && tipper ? (
         <Kpi
           icon={<LayoutGrid />}
-          label="Dump body"
+          label={t('kpi.dumpBody')}
           value={formatPercent(ve.fill.volume)}
-          unit="full"
+          unit={t('kpi.full')}
           tone={bulkOver.litres > 0 ? 'bad' : 'neutral'}
           sub={
             bulkRows[0]?.legal
-              ? `legal max ${formatBulkVolume(bulkRows[0].legal.litres, state, sys)} (${formatPercent(bulkRows[0].legal.litres / bulkRows[0].compartment.capacityL)}) · ${lowerFirst(bulkRows[0].legal.limitedBy)}`
-              : 'body empty'
+              ? t('kpi.dumpSub', {
+                  vol: formatBulkVolume(bulkRows[0].legal.litres, state, sys),
+                  pct: formatPercent(bulkRows[0].legal.litres / bulkRows[0].compartment.capacityL),
+                  limit: formatLim(bulkRows[0].legal.limitedBy),
+                })
+              : t('kpi.bodyEmpty')
           }
         />
       ) : v.bulk ? (
         <Kpi
           icon={<LayoutGrid />}
-          label="Compartments"
+          label={t('kpi.compartments')}
           value={`${occupied.length} / ${ve.bays.length}`}
-          unit="used"
+          unit={t('kpi.used')}
           tone={bulkOver.litres > 0 ? 'bad' : 'neutral'}
           sub={
             bulkOver.litres > 0
-              ? `${bulkRows
-                  .filter((r) => overload(r).litres > 0)
-                  .map((r) => r.compartment.label)
-                  .join(', ')} over the legal max`
+              ? t('kpi.compOver', {
+                  list: bulkRows
+                    .filter((r) => overload(r).litres > 0)
+                    .map((r) => r.compartment.label)
+                    .join(', '),
+                })
               : occupied.length
-                ? `fullest ${fullest.label} at ${formatPercent(fullest.fill)}`
-                : 'all compartments empty'
+                ? t('kpi.fullestAt', { label: fullest.label, pct: formatPercent(fullest.fill) })
+                : t('kpi.allCompsEmpty')
           }
         />
       ) : (
         <>
           <Kpi
             icon={<Ruler />}
-            label="Loading metres"
+            label={t('kpi.loadingMetres')}
             value={formatNumber(fromMetres(ve.fill.ldm, lenUnit), 1)}
             unit={sys === 'metric' ? 'ldm' : 'ft'}
-            sub={`of ${formatLength(v.cargo.l, sys, { big: true, digits: 1 })} floor · ${formatPercent(ve.fill.ldm / v.cargo.l)}`}
+            sub={t('kpi.ldmSub', { len: formatLength(v.cargo.l, sys, { big: true, digits: 1 }), pct: formatPercent(ve.fill.ldm / v.cargo.l) })}
           />
           <Kpi
             icon={<LayoutGrid />}
-            label="Active load bays"
+            label={t('kpi.activeBays')}
             value={`${occupied.length} / ${ve.bays.length}`}
-            unit="bays"
-            sub={occupied.length ? `fullest ${fullest.label} at ${formatPercent(fullest.fill)}` : 'no bays in use'}
+            unit={t('kpi.baysUnit')}
+            sub={occupied.length ? t('kpi.fullestAt', { label: fullest.label, pct: formatPercent(fullest.fill) }) : t('kpi.noBays')}
           />
         </>
       )}
       <Kpi
         icon={<ClipboardCheck />}
-        label="Orders loaded"
-        value={`${evaluation.orders.loaded} of ${evaluation.orders.total}`}
+        label={t('kpi.ordersLoaded')}
+        value={t('kpi.ordersValue', { loaded: evaluation.orders.loaded, total: evaluation.orders.total })}
         tone={unplaced > 0 ? 'bad' : evaluation.orders.total > 0 ? 'ok' : 'neutral'}
-        sub={unplaced > 0 ? `${unplaced} ${v.bulk ? 'fill' : 'unit'}${unplaced === 1 ? '' : 's'} not loaded` : evaluation.orders.total > 0 ? `every ${v.bulk ? 'fill' : 'unit'} is on a vehicle` : 'no orders yet'}
+        sub={
+          unplaced > 0
+            ? t(unplaced === 1 ? 'kpi.notLoadedCount' : 'kpi.notLoadedCountPlural', { n: unplaced, kind: kindWord })
+            : evaluation.orders.total > 0
+              ? t('kpi.allOnVehicle', { kind: kindWord })
+              : t('kpi.noOrdersYet')
+        }
       />
       <Kpi
         icon={<Fuel />}
-        label="Fuel (estimate)"
+        label={t('kpi.fuelEstimate')}
         value={fuel.km > 0 ? fuelValue : '-'}
         unit={fuel.km > 0 ? fuelUnit : undefined}
         sub={
           fuel.km > 0
-            ? `${formatConsumption(fuel.avgLPer100km, sys)} · ${formatMoney(fuel.cost, currency)}${multi ? ` · plan ${formatMoney(evaluation.fuel.cost, currency)}` : ''}`
+            ? `${formatConsumption(fuel.avgLPer100km, sys)} · ${formatMoney(fuel.cost, currency)}${multi ? t('kpi.fuelPlan', { cost: formatMoney(evaluation.fuel.cost, currency) }) : ''}`
             : fuel.legs.length
-              ? 'add stop distances'
-              : 'no cargo on this vehicle'
+              ? t('kpi.addStopDistances')
+              : t('kpi.noCargoOnVehicle')
         }
       />
     </section>

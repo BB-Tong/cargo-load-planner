@@ -1,10 +1,12 @@
 import { Scale } from 'lucide-react';
 import { useCallback, useMemo, useState } from 'react';
-import { TEMP_COLORS, TEMP_LABELS, hazmatColor } from '../../domain/colors';
-import { MATERIAL_CATEGORY_LABELS, MATERIAL_LIBRARY, materialDef, maxFillPct, type MaterialDef } from '../../domain/materials';
+import { TEMP_COLORS, hazmatColor } from '../../domain/colors';
+import { MATERIAL_LIBRARY, materialDef, maxFillPct, type MaterialDef } from '../../domain/materials';
 import { createVehicle } from '../../domain/presets';
 import type { MaterialState, UnitSystem, Vehicle } from '../../domain/types';
 import { formatMass, formatMaterialDensity, formatMaterialVolume, L_PER_CU_YD, L_PER_US_GAL, massParts } from '../../domain/units';
+import { useI18n } from '../../i18n';
+import { materialCategoryLabel, materialName, materialNote, materialStateLabel, tempLabel, translateLimitLabel } from '../../i18n/domain';
 import { maxLegalFill } from '../../physics';
 import { useUnitSystem } from '../../state/hooks';
 import { useStore } from '../../state/store';
@@ -40,6 +42,7 @@ function HazmatCell({ def }: { def: MaterialDef }) {
 
 /** Reference of liquid and dry-bulk densities with a volume → weight calculator (dialogs.materials). */
 export function MaterialWeightsDialog() {
+  const { t, locale } = useI18n();
   const sys = useUnitSystem();
   const closeDialog = useStore((s) => s.closeDialog);
   const close = useCallback(() => closeDialog('materials'), [closeDialog]);
@@ -72,44 +75,67 @@ export function MaterialWeightsDialog() {
   const refLabel = solidTab ? (sys === 'metric' ? '1 m³' : '1 yd³') : sys === 'metric' ? '1,000 L' : '1,000 gal';
   const volumeLabel = formatMaterialVolume(volumeL, tab, sys);
   const headers = solidTab
-    ? ['Material', 'Category', 'Bulk density', `Weight of ${refLabel}`, `Weight of ${volumeLabel}`, 'Legal on a tronton dump', 'Food', 'Note']
-    : ['Liquid', 'Category', 'Density', `Weight of ${refLabel}`, `Weight of ${volumeLabel}`, 'Max fill', 'Hazmat', 'Food', 'Temp', 'Note'];
+    ? [
+        locale === 'zh' ? '物料名称' : 'Material',
+        t('table.col.category'),
+        t('itemEd.bulkDensity'),
+        t('matWt.colWeightOf', { vol: refLabel }),
+        t('matWt.colWeightOf', { vol: volumeLabel }),
+        t('matWt.colLegalTronton'),
+        t('matPick.food'),
+        t('matWt.colNote'),
+      ]
+    : [
+        t('matWt.colLiquid'),
+        t('table.col.category'),
+        t('itemEd.density'),
+        t('matWt.colWeightOf', { vol: refLabel }),
+        t('matWt.colWeightOf', { vol: volumeLabel }),
+        t('itemEd.maxFill'),
+        t('table.col.hazmat'),
+        t('matPick.food'),
+        t('table.col.temp'),
+        t('matWt.colNote'),
+      ];
   /** Right-aligned numeric columns (density, reference weight, calculator weight, legal load / max fill). */
   const numeric = [2, 3, 4, 5];
 
   return (
-    <Modal open title="Material weights" icon={<Scale />} onClose={close} width="max-w-6xl">
+    <Modal open title={t('matWt.title')} icon={<Scale />} onClose={close} width="max-w-6xl">
       <div className="flex flex-col gap-4">
-        <section className="grid items-end gap-3 rounded-xl border border-line bg-canvas p-3 sm:grid-cols-[minmax(0,1.4fr)_minmax(0,1fr)_minmax(0,1fr)_auto]" aria-label="Weight calculator">
-          <Field label="Material">
+        <section className="grid items-end gap-3 rounded-xl border border-line bg-canvas p-3 sm:grid-cols-[minmax(0,1.4fr)_minmax(0,1fr)_minmax(0,1fr)_auto]" aria-label={t('matWt.calcAria')}>
+          <Field label={locale === 'zh' ? '物料' : 'Material'}>
             <MaterialSelect value={materialId} onChange={pick} />
           </Field>
-          <Field label={state === 'solid' ? 'Bulk density' : 'Density'} hint={def ? (state === 'solid' ? 'Typical loose density in the body' : 'Typical value at 15 °C') : 'Your product’s density'}>
+          <Field
+            label={t(state === 'solid' ? 'itemEd.bulkDensity' : 'itemEd.density')}
+            hint={def ? t(state === 'solid' ? 'matWt.typicalSolid' : 'matWt.typicalLiquid') : t('matWt.customDensityHint')}
+          >
             {def ? (
               <div className="flex h-9 items-center font-mono num text-sm text-ink">{formatMaterialDensity(density, state, sys)}</div>
             ) : (
               <div className="flex gap-1.5">
                 <SegmentedControl<MaterialState>
-                  label="Custom material state"
+                  label={t('itemEd.state')}
                   size="sm"
                   value={customState}
                   onChange={setCustom}
                   options={[
-                    { value: 'liquid', label: 'Liquid' },
-                    { value: 'solid', label: 'Dry bulk' },
+                    { value: 'liquid', label: materialStateLabel('liquid', locale) },
+                    { value: 'solid', label: materialStateLabel('solid', locale) },
                   ]}
                 />
                 <div className="min-w-0 flex-1">
-                  <MaterialDensityInput kgPerL={customDensity} onChange={setCustomDensity} state={customState} sys={sys} min={0} aria-label="Custom density" />
+                  <MaterialDensityInput kgPerL={customDensity} onChange={setCustomDensity} state={customState} sys={sys} min={0} aria-label={t('itemEd.density')} />
                 </div>
               </div>
             )}
           </Field>
-          <Field label="Volume">
-            <MaterialVolumeInput litres={volumeL} onChange={setVolumeL} state={state} sys={sys} aria-label="Volume" />
+          <Field label={t('itemEd.volume')}>
+            <MaterialVolumeInput litres={volumeL} onChange={setVolumeL} state={state} sys={sys} aria-label={t('itemEd.volume')} />
           </Field>
           <div className="pb-0.5 text-right" aria-live="polite">
-            <div className="text-[11px] text-muted">Weight</div>
+            <div className="text-[11px] text-muted">{t('table.col.weight')}</div>
             <div className="font-mono num text-2xl font-semibold text-ink">
               {wValue} <span className="text-base font-medium text-muted">{wUnit}</span>
             </div>
@@ -117,12 +143,12 @@ export function MaterialWeightsDialog() {
         </section>
 
         <SegmentedControl<MaterialState>
-          label="Material type"
+          label={t('itemEd.state')}
           value={tab}
           onChange={setTab}
           options={[
-            { value: 'liquid', label: `Liquids (${MATERIAL_LIBRARY.filter((m) => m.state === 'liquid').length})` },
-            { value: 'solid', label: `Dry bulk (${MATERIAL_LIBRARY.filter((m) => m.state === 'solid').length})` },
+            { value: 'liquid', label: t('matWt.liquidsCount', { n: MATERIAL_LIBRARY.filter((m) => m.state === 'liquid').length }) },
+            { value: 'solid', label: t('matWt.solidsCount', { n: MATERIAL_LIBRARY.filter((m) => m.state === 'solid').length }) },
           ]}
         />
 
@@ -142,22 +168,24 @@ export function MaterialWeightsDialog() {
                 const active = m.id === materialId;
                 const cell = 'border-b border-line px-2 py-1.5 whitespace-nowrap';
                 const legal = solidTab ? trontonLegal(m) : null;
+                const limitedLabel = legal ? translateLimitLabel(legal.limitedBy, locale) : '';
+                const note = materialNote(m.id, m.note, locale);
                 return (
                   <tr key={m.id} onClick={() => pick(m.id)} aria-selected={active} className={`cursor-pointer hover:bg-canvas ${active ? 'bg-accent-soft' : ''}`}>
                     <td className={`${cell} pl-3`}>
                       <span className="flex items-center gap-2 font-medium text-ink">
                         <ColorDot color={m.color} className="ring-1 ring-black/10" />
-                        {m.name}
+                        {materialName(m.id, m.name, locale)}
                       </span>
                     </td>
-                    <td className={`${cell} text-ink-soft`}>{MATERIAL_CATEGORY_LABELS[m.category]}</td>
+                    <td className={`${cell} text-ink-soft`}>{materialCategoryLabel(m.category, locale)}</td>
                     <td className={`${cell} text-right font-mono num`}>{formatMaterialDensity(m.densityKgPerL, m.state, sys)}</td>
                     <td className={`${cell} text-right font-mono num`}>{formatMass(refL * m.densityKgPerL, sys)}</td>
                     <td className={`${cell} text-right font-mono num font-semibold text-ink`}>{formatMass(volumeL * m.densityKgPerL, sys)}</td>
                     {legal ? (
-                      <td className={`${cell} text-right font-mono num`} title={`Limited by: ${legal.limitedBy}`}>
+                      <td className={`${cell} text-right font-mono num`} title={t('matWt.limitedByTitle', { limit: limitedLabel })}>
                         {formatMaterialVolume(legal.litres, 'solid', sys, 1)} · {formatMass(legal.litres * m.densityKgPerL, sys)}
-                        <span className="ml-1 font-sans text-muted">({legal.limitedBy.toLowerCase()})</span>
+                        <span className="ml-1 font-sans text-muted">({locale === 'zh' ? limitedLabel : limitedLabel.toLowerCase()})</span>
                       </td>
                     ) : (
                       <>
@@ -167,17 +195,17 @@ export function MaterialWeightsDialog() {
                         </td>
                       </>
                     )}
-                    <td className={cell}>{m.isFood ? <span className="font-medium text-ok">Yes</span> : <span className="text-muted">No</span>}</td>
+                    <td className={cell}>{m.isFood ? <span className="font-medium text-ok">{t('common.yes')}</span> : <span className="text-muted">{t('common.no')}</span>}</td>
                     {!solidTab && (
                       <td className={cell}>
                         <span className="inline-flex items-center gap-1" style={{ color: m.temp === 'ambient' ? undefined : TEMP_COLORS[m.temp] }}>
                           {m.temp !== 'ambient' && <ColorDot color={TEMP_COLORS[m.temp]} size={7} />}
-                          {TEMP_LABELS[m.temp]}
+                          {tempLabel(m.temp, locale)}
                         </span>
                       </td>
                     )}
-                    <td className={`${cell} max-w-72 truncate text-muted`} title={m.note}>
-                      {m.note ?? (m.pressurised ? 'Pressure tank only' : '-')}
+                    <td className={`${cell} max-w-72 truncate text-muted`} title={note}>
+                      {note ?? (m.pressurised ? t('matWt.pressureOnly') : '-')}
                     </td>
                   </tr>
                 );
@@ -186,10 +214,7 @@ export function MaterialWeightsDialog() {
           </table>
         </div>
         <p className="text-[11px] text-muted">
-          {solidTab
-            ? 'Loose bulk densities vary with moisture and grading; wet sand is about 20 % heavier than dry. “Legal on a tronton dump” is the largest load an empty tronton dump truck (6×4, 15 t payload, 16 m³ body) may carry under its payload, gross and axle limits: a body that looks half full of wet sand can already be overloaded.'
-            : 'Typical densities at 15 °C; real products vary, so check the delivery note. Max fill is the share of a tank or container’s brim capacity that may be filled, leaving room for thermal expansion.'}{' '}
-          Weight = volume × density.
+          {t(solidTab ? 'matWt.solidFoot' : 'matWt.liquidFoot')} {t('matWt.formulaFoot')}
         </p>
       </div>
     </Modal>

@@ -1,8 +1,10 @@
 import { useId, useMemo } from 'react';
-import { TEMP_COLORS, TEMP_LABELS } from '../../domain/colors';
+import { TEMP_COLORS } from '../../domain/colors';
 import { footprintOverlap } from '../../domain/geometry';
 import type { Id, Plan, Vehicle } from '../../domain/types';
 import { formatLength, formatPercent, formatWeight } from '../../domain/units';
+import { t, useI18n, type Locale } from '../../i18n';
+import { materialName as localizedMaterialName, tempLabel, translateAxleLabel } from '../../i18n/domain';
 import { axleGroups, axlePositions } from '../../physics';
 import { loadingSequence, type LoadStep } from '../../sim/sequence';
 import { evaluatePlan } from '../../state/evaluate';
@@ -107,10 +109,11 @@ function rowVolume(row: CompartmentRow, v: Vehicle, sys: Plan['settings']['units
 }
 
 /** Label of a compartment in the diagrams: ["C1 · Diesel", "7,700 L · Stop 1"] (or "C1 · empty"). */
-function compartmentText(row: CompartmentRow, v: Vehicle, sys: Plan['settings']['units']): [string, string] {
+function compartmentText(row: CompartmentRow, v: Vehicle, sys: Plan['settings']['units'], locale: Locale): [string, string] {
   const u = row.fills[0];
-  if (!u) return [`${row.compartment.label} · empty`, rowVolume(row, v, sys)];
-  return [`${row.compartment.label} · ${u.spec.material?.name ?? u.spec.name}`, `${rowVolume(row, v, sys)} · Stop ${u.stopSeq}`];
+  if (!u) return [`${row.compartment.label} · ${t('common.empty', undefined, locale)}`, rowVolume(row, v, sys)];
+  const mat = u.spec.material ? localizedMaterialName(u.spec.material.materialId, u.spec.material.name, locale) : u.spec.name;
+  return [`${row.compartment.label} · ${mat}`, `${rowVolume(row, v, sys)} · ${t('common.stopLabel', { seq: u.stopSeq }, locale)}`];
 }
 
 const LABEL_FS = 9;
@@ -118,19 +121,24 @@ const LABEL_FS = 9;
 const fitsWidth = (text: string, px: number): boolean => text.length * LABEL_FS * 0.62 <= px;
 
 /**
- * Side-view label lines for a compartment, longest form that fits: "C1 · Diesel (solar) · 7,700 L · Stop 1",
- * then "C1 Diesel (solar) 7,700 L", "C1 Diesel 7,700 L", then two lines ("C1 Diesel" / "7,700 L"). The stop is on the lid.
+ * Side-view label lines for a compartment, longest form that fits.
  */
-function bulkLabelLines(row: CompartmentRow, v: Vehicle, sys: Plan['settings']['units'], px: number): string[] {
+function bulkLabelLines(row: CompartmentRow, v: Vehicle, sys: Plan['settings']['units'], px: number, locale: Locale): string[] {
   const c = row.compartment.label;
   const u = row.fills[0];
-  const name = u ? (u.spec.material?.name ?? u.spec.name) : 'empty';
+  const name = u
+    ? u.spec.material
+      ? localizedMaterialName(u.spec.material.materialId, u.spec.material.name, locale)
+      : u.spec.name
+    : t('common.empty', undefined, locale);
   const short = name.replace(/\s*\(.*\)\s*/, '');
   const volume = rowVolume(row, v, sys);
-  const candidates = u ? [`${c} · ${name} · ${volume} · Stop ${u.stopSeq}`, `${c} ${name} ${volume}`, `${c} ${short} ${volume}`] : [`${c} empty · ${volume}`];
-  const one = candidates.find((t) => fitsWidth(t, px));
+  const candidates = u
+    ? [`${c} · ${name} · ${volume} · ${t('common.stopLabel', { seq: u.stopSeq }, locale)}`, `${c} ${name} ${volume}`, `${c} ${short} ${volume}`]
+    : [`${c} ${t('common.empty', undefined, locale)} · ${volume}`];
+  const one = candidates.find((text) => fitsWidth(text, px));
   if (one) return [one];
-  return [`${c} ${short}`, volume].map((t) => (fitsWidth(t, px) ? t : fit(t, px, LABEL_FS * 1.1)));
+  return [`${c} ${short}`, volume].map((text) => (fitsWidth(text, px) ? text : fit(text, px, LABEL_FS * 1.1)));
 }
 
 /**
@@ -157,8 +165,9 @@ function BulkSide({
   selected: Set<Id>;
   onSelect?: (unitIds: Id[]) => void;
 }) {
+  const { locale, t } = useI18n();
   const sys = plan.settings.units;
-  const evaluation = evaluatePlan(plan);
+  const evaluation = evaluatePlan(plan, locale);
   const rows = compartmentRows(plan, evaluation.units, v, evaluation.byVehicle[v.id]?.points);
   const colors = stopColorsBySeq(plan);
   const tipper = v.bulk?.kind === 'tipper';
@@ -202,7 +211,12 @@ function BulkSide({
           const isSel = row.fills.some((u) => selected.has(u.id));
           return (
             <g key={c.id} onClick={onSelect && first ? () => onSelect(row.fills.map((u) => u.id)) : undefined} style={onSelect && first ? { cursor: 'pointer' } : undefined}>
-              <title>{`${compartmentText(row, v, sys).join(' · ')} · ${formatPercent(row.fill)} full (max ${formatPercent(row.maxFill)})`}</title>
+              <title>
+                {(() => {
+                  const [l1, l2] = compartmentText(row, v, sys, locale);
+                  return t('planView.compTitleSide', { l1, l2, pct: formatPercent(row.fill), max: formatPercent(row.maxFill) });
+                })()}
+              </title>
               <rect x={X(c.fromX)} y={Z(h)} width={w} height={h * s} fill="transparent" />
               {first && <rect x={X(c.fromX)} y={Z(level * h)} width={w} height={level * h * s} fill={row.color} fillOpacity={0.85} />}
               {first && legalLevel !== null && legalLevel < level && (
@@ -226,7 +240,7 @@ function BulkSide({
         const c = row.compartment;
         if (!row.fills.length || !row.legal || row.legal.limitedBy === 'Capacity') return null;
         const y = Z(Math.min(1.3, row.legal.litres / c.capacityL) * h);
-        const label = `legal max ${formatBulkVolume(row.legal.litres, unitState(row.fills[0]), sys)}`;
+        const label = t('planView.legalMaxPrefix', { vol: formatBulkVolume(row.legal.litres, unitState(row.fills[0]), sys) });
         return (
           <g key={`legal${c.id}`} pointerEvents="none">
             <line x1={X(c.fromX) + 2} x2={X(c.toX) - 2} y1={y} y2={y} stroke="var(--color-bad)" strokeWidth={1.5} strokeDasharray="5 3" />
@@ -242,7 +256,7 @@ function BulkSide({
         const c = row.compartment;
         const w = (c.toX - c.fromX) * s;
         const cx = X((c.fromX + c.toX) / 2);
-        const lines = bulkLabelLines(row, v, sys, w - 8);
+        const lines = bulkLabelLines(row, v, sys, w - 8, locale);
         const top = Z(h * (tipper ? 0.3 : 0.55)) - ((lines.length - 1) * 11) / 2;
         return (
           <g key={`t${c.id}`} pointerEvents="none" fontFamily={FONT}>
@@ -269,11 +283,12 @@ function BulkSide({
  * Bulk vehicles show the tank barrel or dump body with fill levels and the legal maximum instead.
  */
 export function PlanDiagram({ plan, vehicleId, mode, width, selection, onSelect }: PlanDiagramProps) {
+  const { locale, t } = useI18n();
   const clipId = `tank${useId().replace(/[^\w-]/g, '')}`;
-  const evaluation = evaluatePlan(plan);
+  const evaluation = evaluatePlan(plan, locale);
   const v = plan.vehicles.find((x) => x.id === vehicleId) ?? plan.vehicles[0];
   const sys = plan.settings.units;
-  const steps = useMemo(() => loadingSequence(plan, v.id), [plan, v.id]);
+  const steps = useMemo(() => loadingSequence(plan, v.id, locale), [plan, v.id, locale]);
   const colors = stopColorsBySeq(plan);
   const selected = new Set(selection ?? []);
   const weightOf = (id: Id) => evaluation.unitById.get(id)?.spec.weightKg ?? 0;
@@ -298,7 +313,7 @@ export function PlanDiagram({ plan, vehicleId, mode, width, selection, onSelect 
     const Y = (y: number) => mt + y * s;
     const r = v.bulk.kind === 'tipper' ? 3 : Math.min((v.cargo.w * s) / 2, 18);
     return (
-      <svg width={width} height={height} viewBox={`0 0 ${width} ${height}`} role="img" aria-label={`Top view of ${v.name}: ${rows.length} compartments`} className="h-auto max-w-full" style={{ fontFamily: FONT }}>
+      <svg width={width} height={height} viewBox={`0 0 ${width} ${height}`} role="img" aria-label={t('planView.topBulkAria', { name: v.name, n: rows.length })} className="h-auto max-w-full" style={{ fontFamily: FONT }}>
         <defs>
           <clipPath id={`${clipId}t`}>
             <rect x={X(0)} y={Y(0)} width={v.cargo.l * s} height={v.cargo.w * s} rx={r} />
@@ -309,11 +324,11 @@ export function PlanDiagram({ plan, vehicleId, mode, width, selection, onSelect 
             const c = row.compartment;
             const first = row.fills[0];
             const isSel = row.fills.some((u) => selected.has(u.id));
-            const [l1, l2] = compartmentText(row, v, sys);
+            const [l1, l2] = compartmentText(row, v, sys, locale);
             const w = (c.toX - c.fromX) * s;
             return (
               <g key={c.id} onClick={onSelect && first ? () => onSelect(row.fills.map((u) => u.id)) : undefined} style={onSelect && first ? { cursor: 'pointer' } : undefined}>
-                <title>{`${l1} · ${l2} · ${formatPercent(row.fill)} full`}</title>
+                <title>{t('planView.compTooltip', { l1, l2, pct: formatPercent(row.fill) })}</title>
                 <rect x={X(c.fromX)} y={Y(0)} width={w} height={v.cargo.w * s} fill={first ? row.color : '#F1EFEA'} fillOpacity={first ? 0.25 + 0.6 * Math.min(1, row.fill) : 1} stroke={isSel ? INK : 'none'} strokeWidth={2} />
                 <text x={X(c.fromX) + w / 2} y={Y(v.cargo.w / 2) - 2} textAnchor="middle" fontSize={9.5} fontWeight={700} fill={INK}>
                   {fit(l1, w - 6, 9.5)}
@@ -331,7 +346,7 @@ export function PlanDiagram({ plan, vehicleId, mode, width, selection, onSelect 
         </g>
         <rect x={X(0)} y={Y(0)} width={v.cargo.l * s} height={v.cargo.w * s} rx={r} fill="none" stroke={INK} strokeWidth={1.75} />
         <text transform={`translate(${ml - 10} ${Y(v.cargo.w / 2)}) rotate(-90)`} textAnchor="middle" fontSize={8.5} fontWeight={600} fill={MUTED} letterSpacing={1}>
-          FRONT
+          {t('planView.front')}
         </text>
         <DimLine x1={X(0)} y1={Y(v.cargo.w) + 20} x2={X(v.cargo.l)} y2={Y(v.cargo.w) + 20} label={formatLength(v.cargo.l, sys, { big: true })} />
         <DimLine x1={X(v.cargo.l) + 22} y1={Y(0)} x2={X(v.cargo.l) + 22} y2={Y(v.cargo.w)} label={formatLength(v.cargo.w, sys, { big: true })} vertical />
@@ -345,14 +360,14 @@ export function PlanDiagram({ plan, vehicleId, mode, width, selection, onSelect 
     const Y = (y: number) => mt + y * s;
     const stacks = buildStacks(steps, weightOf);
     return (
-      <svg width={width} height={height} viewBox={`0 0 ${width} ${height}`} role="img" aria-label={`Top view of ${v.name}: ${steps.length} units`} className="h-auto max-w-full" style={{ fontFamily: FONT }}>
+      <svg width={width} height={height} viewBox={`0 0 ${width} ${height}`} role="img" aria-label={t('planView.topFloorAria', { name: v.name, n: steps.length })} className="h-auto max-w-full" style={{ fontFamily: FONT }}>
         {showZones &&
           v.zones.map((z) => (
             <g key={z.id}>
               <rect x={X(z.fromX)} y={Y(0)} width={(z.toX - z.fromX) * s} height={v.cargo.w * s} fill={TEMP_COLORS[z.temp]} fillOpacity={0.14} />
               <rect x={X(z.fromX) + 1} y={Y(v.cargo.w) + 4} width={Math.max(1, (z.toX - z.fromX) * s - 2)} height={3} rx={1.5} fill={TEMP_COLORS[z.temp]} />
               <text x={X(z.fromX) + 2} y={Y(v.cargo.w) + 17} fontSize={9} fill={TEMP_COLORS[z.temp]} fontWeight={600} letterSpacing={0.5}>
-                {fit(`${TEMP_LABELS[z.temp].toUpperCase()} ${formatLength(z.toX - z.fromX, sys, { big: true })}`, (z.toX - z.fromX) * s - 4, 9)}
+                {fit(`${tempLabel(z.temp, locale).toUpperCase()} ${formatLength(z.toX - z.fromX, sys, { big: true })}`, (z.toX - z.fromX) * s - 4, 9)}
               </text>
             </g>
           ))}
@@ -382,7 +397,7 @@ export function PlanDiagram({ plan, vehicleId, mode, width, selection, onSelect 
               onClick={onSelect ? () => onSelect(st.steps.map((x2) => x2.unitId)) : undefined}
               style={onSelect ? { cursor: 'pointer' } : undefined}
             >
-              <title>{`Step ${seqText}: ${names.join(', ')} · ${formatWeight(st.kg, sys)} · stop ${st.floor.stopSeq}`}</title>
+              <title>{t('planView.stepTipTop', { seq: seqText, names: names.join(', '), weight: formatWeight(st.kg, sys), stop: st.floor.stopSeq })}</title>
               <rect x={x + 0.75} y={y + 0.75} width={Math.max(1, w - 1.5)} height={Math.max(1, h - 1.5)} rx={2} fill={color} fillOpacity={0.82} stroke={isSel ? INK : 'white'} strokeWidth={isSel ? 2.25 : 1} />
               {w > 18 && h > 14 && (
                 <>
@@ -415,10 +430,10 @@ export function PlanDiagram({ plan, vehicleId, mode, width, selection, onSelect 
         })}
         <rect x={X(0)} y={Y(0)} width={v.cargo.l * s} height={v.cargo.w * s} fill="none" stroke={INK} strokeWidth={1.75} />
         <text transform={`translate(${ml - 10} ${Y(v.cargo.w / 2)}) rotate(-90)`} textAnchor="middle" fontSize={8.5} fontWeight={600} fill={MUTED} letterSpacing={1}>
-          FRONT
+          {t('planView.front')}
         </text>
         <text transform={`translate(${X(v.cargo.l) + 12} ${Y(v.cargo.w / 2)}) rotate(90)`} textAnchor="middle" fontSize={8.5} fontWeight={600} fill={MUTED} letterSpacing={1}>
-          {v.access.includes('rear') ? 'REAR DOORS' : 'REAR'}
+          {t(v.access.includes('rear') ? 'planView.rearDoors' : 'planView.rear')}
         </text>
         <DimLine x1={X(0)} y1={Y(v.cargo.w) + mb - 18} x2={X(v.cargo.l)} y2={Y(v.cargo.w) + mb - 18} label={formatLength(v.cargo.l, sys, { big: true })} />
         <DimLine x1={X(v.cargo.l) + 28} y1={Y(0)} x2={X(v.cargo.l) + 28} y2={Y(v.cargo.w)} label={formatLength(v.cargo.w, sys, { big: true })} vertical />
@@ -439,10 +454,10 @@ export function PlanDiagram({ plan, vehicleId, mode, width, selection, onSelect 
   const cabTop = Z(Math.min(v.cargo.h, v.cargo.h * 0.92 - (v.statics.type === 'rigid' ? 0.1 : 0)));
   const groupCentres = groups.map((g, gi) => {
     const xs = axles.filter((a) => a.groupIndex === gi).map((a) => a.x);
-    return { label: g.label, x: xs.reduce((a, b) => a + b, 0) / Math.max(1, xs.length) };
+    return { label: translateAxleLabel(g.label, locale), x: xs.reduce((a, b) => a + b, 0) / Math.max(1, xs.length) };
   });
   return (
-    <svg width={width} height={height} viewBox={`0 0 ${width} ${height}`} role="img" aria-label={`Side view of ${v.name}`} className="h-auto max-w-full" style={{ fontFamily: FONT }}>
+    <svg width={width} height={height} viewBox={`0 0 ${width} ${height}`} role="img" aria-label={t('planView.sideAria', { name: v.name })} className="h-auto max-w-full" style={{ fontFamily: FONT }}>
       <line x1={0} x2={width} y1={groundY} y2={groundY} stroke={LINE} strokeWidth={1} />
       {front < -0.2 && (
         <g>
@@ -487,7 +502,7 @@ export function PlanDiagram({ plan, vehicleId, mode, width, selection, onSelect 
             const isSel = selected.has(st.unitId);
             return (
               <g key={st.unitId} onClick={onSelect ? () => onSelect([st.unitId]) : undefined} style={onSelect ? { cursor: 'pointer' } : undefined}>
-                <title>{`Step ${seq}: ${st.name} · ${formatWeight(weightOf(st.unitId), sys)} · ${st.position}`}</title>
+                <title>{t('planView.stepTipSide', { seq, name: st.name, weight: formatWeight(weightOf(st.unitId), sys), pos: st.position })}</title>
                 <rect x={x + 0.5} y={y + 0.5} width={Math.max(1, w - 1)} height={Math.max(1, h - 1)} rx={1.5} fill={colors.get(st.stopSeq) ?? '#999'} fillOpacity={0.85} stroke={isSel ? INK : 'white'} strokeWidth={isSel ? 2 : 0.9} />
                 {w > 14 && h > 14 && (
                   <text x={x + w / 2} y={y + h / 2 + 3.5} textAnchor="middle" fontSize={9} fontWeight={700} fill={INK} className="num">
@@ -508,15 +523,16 @@ export function PlanDiagram({ plan, vehicleId, mode, width, selection, onSelect 
 
 /** Legend for PlanDiagram: stops present on the vehicle, temperature zones and symbol meanings. */
 export function PlanLegend({ plan, vehicleId }: { plan: Plan; vehicleId: Id }) {
+  const { locale, t } = useI18n();
   const v = plan.vehicles.find((x) => x.id === vehicleId) ?? plan.vehicles[0];
-  const evaluation = evaluatePlan(plan);
+  const evaluation = evaluatePlan(plan, locale);
   const seqs = new Set(evaluation.byVehicle[v.id]?.points.map((p) => p.stopSeq) ?? []);
   const colors = stopColorsBySeq(plan);
   const customers = new Map(plan.customers.map((c) => [c.id, c.name]));
   const stops = [...plan.stops].sort((a, b) => a.sequence - b.sequence).filter((s) => seqs.has(s.sequence));
   const temps = !v.bulk && (v.tempControlled || v.zones.length > 1) ? [...new Set(v.zones.map((z) => z.temp))] : [];
   const materials = v.bulk
-    ? [...new Map(compartmentRows(plan, evaluation.units, v).flatMap((r) => r.fills.map((u) => [u.spec.material?.name ?? u.spec.name, r.color] as const))).entries()]
+    ? [...new Map(compartmentRows(plan, evaluation.units, v).flatMap((r) => r.fills.map((u) => [u.spec.material ? localizedMaterialName(u.spec.material.materialId, u.spec.material.name, locale) : u.spec.name, r.color] as const))).entries()]
     : [];
   const tipper = v.bulk?.kind === 'tipper';
   return (
@@ -527,10 +543,10 @@ export function PlanLegend({ plan, vehicleId }: { plan: Plan; vehicleId: Id }) {
           <span className="num font-semibold">{s.sequence}</span> {customers.get(s.customerId) ?? s.name}
         </span>
       ))}
-      {temps.map((t) => (
-        <span key={t} className="flex items-center gap-1.5">
-          <span className="inline-block h-2.5 w-4 rounded-sm" style={{ background: TEMP_COLORS[t], opacity: 0.35 }} aria-hidden />
-          {TEMP_LABELS[t]} zone
+      {temps.map((tc) => (
+        <span key={tc} className="flex items-center gap-1.5">
+          <span className="inline-block h-2.5 w-4 rounded-sm" style={{ background: TEMP_COLORS[tc], opacity: 0.35 }} aria-hidden />
+          {t('planView.tempZone', { temp: tempLabel(tc, locale) })}
         </span>
       ))}
       {v.bulk ? (
@@ -544,33 +560,33 @@ export function PlanLegend({ plan, vehicleId }: { plan: Plan; vehicleId: Id }) {
           {!tipper && (
             <span className="flex items-center gap-1.5">
               <span className="inline-block w-4 border-t border-dashed border-ink" aria-hidden />
-              max safe fill
+              {t('bulk.legendMaxSafe')}
             </span>
           )}
           <span className="flex items-center gap-1.5">
             <span className="inline-block w-4 border-t-2 border-dashed border-bad" aria-hidden />
-            legal max (weight)
+            {t('bulk.legendLegalMax')}
           </span>
           <span className="flex items-center gap-1.5">
             <span className="inline-block h-2.5 w-4 rounded-sm" style={{ background: 'repeating-linear-gradient(135deg, var(--color-bad) 0 3px, transparent 3px 6px)' }} aria-hidden />
-            overloaded
+            {locale === 'en' ? 'overloaded' : t('bulk.overloaded')}
           </span>
           <span className="flex items-center gap-1.5">
             <span className="num inline-flex h-3 w-4 items-center justify-center rounded-sm bg-ink-soft text-[8px] font-bold text-white" aria-hidden>
               1
             </span>
-            {tipper ? 'badge = delivery stop' : 'lid = delivery stop'}
+            {t(tipper ? 'planView.badgeStop' : 'planView.lidStop')}
           </span>
         </>
       ) : (
         <>
           <span className="flex items-center gap-1.5">
             <span className="num inline-flex h-4 w-4 items-center justify-center rounded-full border border-line-strong bg-white text-[9px] font-bold">7</span>
-            loading step
+            {t('planView.loadingStep')}
           </span>
           <span className="flex items-center gap-1.5">
             <span className="num inline-flex h-3.5 items-center rounded-full bg-ink px-1.5 text-[9px] font-bold text-white">×2</span>
-            stacked units
+            {t('planView.stackedUnits')}
           </span>
         </>
       )}

@@ -1,4 +1,5 @@
 import type { Plan } from '../domain/types';
+import { t } from '../i18n';
 import { useStore } from '../state/store';
 import { loadAutosave, loadLibrary, loadSavedPlan, overwriteSavedPlan, saveAutosave, saveLibrary, savePlanAs } from './persistence';
 import { readShareHash, SHARE_HASH_PREFIX } from './share';
@@ -27,7 +28,7 @@ export function bootstrap(): void {
       write();
       failing = false;
     } catch (err) {
-      if (!failing) toast(`Autosave failed: ${err instanceof Error ? err.message : String(err)}`, 'error');
+      if (!failing) toast(t('io.autosaveFailed', { msg: err instanceof Error ? err.message : String(err) }), 'error');
       failing = true;
     }
   };
@@ -43,14 +44,14 @@ export function bootstrap(): void {
       const saved = loadSavedPlan(previous.id);
       if (!saved || JSON.stringify(saved) !== JSON.stringify(previous)) {
         persist(() => (saved ? savePlanAs(previous, `${previous.name} (unsaved changes)`) : overwriteSavedPlan(previous.id, previous)));
-        toast(`Your previous plan “${previous.name}” was kept under Plans.`, 'info');
+        toast(t('io.prevPlanKept', { name: previous.name }), 'info');
       }
     }
     replacePlan(shared);
     persist(() => saveAutosave(shared));
-    toast('Opened shared plan', 'success');
+    toast(t('io.openedShared'), 'success');
   } else {
-    if (isShareLink) toast('The shared link is damaged or incomplete; opened your last plan instead.', 'error');
+    if (isShareLink) toast(t('io.badShareLink'), 'error');
     if (previous) replacePlan(previous);
   }
   setLibrary(loadLibrary());

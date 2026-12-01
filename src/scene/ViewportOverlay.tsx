@@ -5,6 +5,7 @@ import { heatColor } from '../domain/colors';
 import type { ColorMode } from '../domain/types';
 import { formatWeight } from '../domain/units';
 import { downloadBlob, fileSlug } from '../io/planFile';
+import { useI18n } from '../i18n';
 import { loadingSequence } from '../sim/sequence';
 import { useActiveVehicle, useDisplayPlan, useEvaluation, useUnitSystem } from '../state/hooks';
 import { useStore } from '../state/store';
@@ -13,21 +14,9 @@ import { SegmentedControl } from '../ui/common/fields';
 import { colorContext, legendEntries } from './palette';
 import { useSceneUi, type CargoLook } from './sceneUi';
 
-const COLOR_MODES: { value: ColorMode; label: string; title: string }[] = [
-  { value: 'stop', label: 'Stop', title: 'Colour by delivery stop' },
-  { value: 'customer', label: 'Customer', title: 'Colour by customer (item colours override)' },
-  { value: 'temperature', label: 'Temp', title: 'Colour by temperature class' },
-  { value: 'hazmat', label: 'Hazmat', title: 'Colour by dangerous-goods class' },
-  { value: 'weight', label: 'Weight', title: 'Weight heat map' },
-];
-
-const LOOKS: { value: CargoLook; label: string; title: string }[] = [
-  { value: 'realistic', label: 'Realistic', title: 'Cargo as realistic goods with colour tags' },
-  { value: 'blocks', label: 'Blocks', title: 'Cargo as flat coloured blocks (analysis)' },
-];
-
 /** DOM overlay on the 3D viewport: colour mode, legend, snapshot, drag hints and the current load step. */
-export function ViewportOverlay({ glRef }: { glRef: RefObject<WebGLRenderer | null> }) {
+export function ViewportOverlay({ glRef, kdMode = false }: { glRef: RefObject<WebGLRenderer | null>; kdMode?: boolean }) {
+  const { t, locale } = useI18n();
   const plan = useDisplayPlan();
   const evaluation = useEvaluation();
   const vehicle = useActiveVehicle();
@@ -40,22 +29,40 @@ export function ViewportOverlay({ glRef }: { glRef: RefObject<WebGLRenderer | nu
   const look = useSceneUi((s) => s.look);
   const setLook = useSceneUi((s) => s.setLook);
 
+  const colorModes: { value: ColorMode; label: string; title: string }[] = kdMode
+    ? [
+        { value: 'stop', label: '承重 A-D', title: '按货物承重等级 (A/B/C/D) 着色' },
+        { value: 'hazmat', label: '危规', title: '按 IMDG 危险品类别着色' },
+        { value: 'weight', label: '重量热力', title: '按单托毛重热力图着色' },
+      ]
+    : [
+        { value: 'stop', label: t('color.stop'), title: t('color.stopTitle') },
+        { value: 'customer', label: t('color.customer'), title: t('color.customerTitle') },
+        { value: 'temperature', label: t('color.temperature'), title: t('color.temperatureTitle') },
+        { value: 'hazmat', label: t('color.hazmat'), title: t('color.hazmatTitle') },
+        { value: 'weight', label: t('color.weight'), title: t('color.weightTitle') },
+      ];
+  const looks: { value: CargoLook; label: string; title: string }[] = [
+    { value: 'realistic', label: t('look.realistic'), title: t('look.realisticTitle') },
+    { value: 'blocks', label: t('look.blocks'), title: t('look.blocksTitle') },
+  ];
+
   const ctx = useMemo(() => colorContext(plan, evaluation.units, colorMode), [plan, evaluation.units, colorMode]);
-  const entries = useMemo(() => legendEntries(plan, evaluation.units, ctx), [plan, evaluation.units, ctx]);
+  const entries = useMemo(() => legendEntries(plan, evaluation.units, ctx, locale), [plan, evaluation.units, ctx, locale]);
   const loadStep = useMemo(() => {
     if (animation.mode !== 'load') return null;
-    const seq = loadingSequence(plan, animation.vehicleId ?? vehicle.id);
+    const seq = loadingSequence(plan, animation.vehicleId ?? vehicle.id, locale);
     if (!seq.length) return null;
     const i = Math.min(animation.step, seq.length);
-    return i >= seq.length ? { label: `All ${seq.length} units loaded`, index: null, total: seq.length } : { label: `${seq[i].name} → ${seq[i].position}`, index: i + 1, total: seq.length };
-  }, [animation.mode, animation.vehicleId, animation.step, plan, vehicle.id]);
+    return i >= seq.length ? { label: t('scene.allLoaded', { n: seq.length }), index: null, total: seq.length } : { label: `${seq[i].name} → ${seq[i].position}`, index: i + 1, total: seq.length };
+  }, [animation.mode, animation.vehicleId, animation.step, plan, vehicle.id, locale, t]);
 
   const snapshot = () => {
     const canvas = glRef.current?.domElement;
     if (!canvas) return;
     canvas.toBlob((blob) => {
       if (blob) downloadBlob(blob, `${fileSlug(plan.name)}-${fileSlug(vehicle.name)}-3d.png`);
-      else toast('Snapshot failed: the canvas could not be exported', 'error');
+      else toast(t('scene.snapshotFailed'), 'error');
     }, 'image/png');
   };
 
@@ -64,21 +71,21 @@ export function ViewportOverlay({ glRef }: { glRef: RefObject<WebGLRenderer | nu
       <div className="flex items-start justify-between gap-2">
         <div className="flex flex-wrap items-start gap-2">
           <div className="pointer-events-auto rounded-lg bg-card/90 shadow-sm backdrop-blur-sm">
-            <SegmentedControl<ColorMode> size="sm" label="Colour cargo by" value={colorMode} onChange={setColorMode} options={COLOR_MODES} />
+            <SegmentedControl<ColorMode> size="sm" label={t('color.label')} value={colorMode} onChange={setColorMode} options={colorModes} />
           </div>
           <div className="pointer-events-auto rounded-lg bg-card/90 shadow-sm backdrop-blur-sm">
-            <SegmentedControl<CargoLook> size="sm" label="Cargo look" value={look} onChange={setLook} options={LOOKS} />
+            <SegmentedControl<CargoLook> size="sm" label={t('look.label')} value={look} onChange={setLook} options={looks} />
           </div>
         </div>
-        <Button size="sm" className="pointer-events-auto bg-card/90 backdrop-blur-sm" icon={<Camera size={14} aria-hidden />} onClick={snapshot} aria-label="Download a PNG snapshot of the 3D view">
-          Snapshot
+        <Button size="sm" className="pointer-events-auto bg-card/90 backdrop-blur-sm" icon={<Camera size={14} aria-hidden />} onClick={snapshot} aria-label={t('scene.snapshotAria')}>
+          {t('scene.snapshot')}
         </Button>
       </div>
       <div className="flex items-end justify-between gap-2">
-        <div className="pointer-events-auto max-h-44 max-w-64 overflow-y-auto rounded-lg border border-line bg-card/90 px-2.5 py-2 text-[11px] shadow-sm backdrop-blur-sm" aria-label="Colour legend">
+        <div className="pointer-events-auto max-h-44 max-w-64 overflow-y-auto rounded-lg border border-line bg-card/90 px-2.5 py-2 text-[11px] shadow-sm backdrop-blur-sm" aria-label={t('scene.legendAria')}>
           {colorMode === 'weight' ? (
             <div className="flex flex-col gap-1">
-              <span className="font-medium text-ink-soft">Unit weight</span>
+              <span className="font-medium text-ink-soft">{t('scene.unitWeight')}</span>
               <div className="h-2 w-40 rounded-full" style={{ background: `linear-gradient(90deg, ${heatColor(0)}, ${heatColor(0.5)}, ${heatColor(1)})` }} />
               <div className="num flex justify-between font-mono text-muted">
                 <span>{formatWeight(0, units)}</span>
@@ -102,13 +109,13 @@ export function ViewportOverlay({ glRef }: { glRef: RefObject<WebGLRenderer | nu
               <>
                 <Keyboard size={13} aria-hidden />
                 <span>
-                  <kbd className="font-mono">R</kbd> rotate · <kbd className="font-mono">Esc</kbd> cancel · release to drop
+                  <kbd className="font-mono">R</kbd> {t('scene.dragRotate')} · <kbd className="font-mono">Esc</kbd> {t('scene.dragCancel')} · {t('scene.dragDrop')}
                 </span>
               </>
             ) : (
               loadStep && (
                 <span className="num">
-                  {loadStep.index === null ? loadStep.label : `Step ${loadStep.index}/${loadStep.total}: ${loadStep.label}`}
+                  {loadStep.index === null ? loadStep.label : `${t('common.stepOf', { n: loadStep.index, total: loadStep.total })}: ${loadStep.label}`}
                 </span>
               )
             )}

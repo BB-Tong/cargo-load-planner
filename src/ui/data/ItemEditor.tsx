@@ -2,10 +2,10 @@ import { BookmarkPlus, Check, ChevronDown, ChevronUp, CircleAlert, Package, Pack
 import { useCallback, useEffect, useMemo, useState, type ReactNode } from 'react';
 import { PACKAGING_KINDS, PACKAGING_PRESETS } from '../../data/packaging';
 import { makeSpec } from '../../data/seed';
-import { TEMP_COLORS, TEMP_LABELS } from '../../domain/colors';
+import { TEMP_COLORS } from '../../domain/colors';
 import { isBulk, unitIdOf } from '../../domain/geometry';
 import { CUSTOM_MATERIAL_ID, materialColor, materialDef, materialWeightKg, maxFillPct, type MaterialDef } from '../../domain/materials';
-import { HAZMAT_CLASSES, HAZMAT_CLASS_NAMES } from '../../domain/settings';
+import { HAZMAT_CLASSES } from '../../domain/settings';
 import type { ItemSpec, ItemTemplate, MaterialContents, MaterialState, PackagingKind, PackingGroup, Plan, Shape, TempClass, UnitSystem } from '../../domain/types';
 import {
   formatArea,
@@ -23,6 +23,8 @@ import {
   type LengthUnit,
   type WeightUnit,
 } from '../../domain/units';
+import { useI18n } from '../../i18n';
+import { hazmatClassName, materialName, materialNote, materialStateLabel, packagingLabel, packagingNote, presetDisplayName, tempLabel, translateLimitLabel } from '../../i18n/domain';
 import { ItemPreview } from '../../scene/ItemPreview';
 import { useStore, type ItemEditorRequest } from '../../state/store';
 import { Button } from '../common/Button';
@@ -126,6 +128,7 @@ function Section({ title, children, right }: { title: string; children: ReactNod
 }
 
 function FitList({ title, fits, empty }: { title: string; fits: VehicleFit[]; empty: string }) {
+  const { locale } = useI18n();
   return (
     <div>
       <div className="mb-1 text-xs font-semibold text-ink-soft">{title}</div>
@@ -135,7 +138,7 @@ function FitList({ title, fits, empty }: { title: string; fits: VehicleFit[]; em
           <li key={f.id} className="flex items-start gap-1.5 text-xs">
             {f.fits ? <Check className="mt-0.5 h-3.5 w-3.5 shrink-0 text-ok" /> : <X className="mt-0.5 h-3.5 w-3.5 shrink-0 text-bad" />}
             <span className={f.fits ? 'text-ink' : 'text-muted'}>
-              {f.name}
+              {f.id.startsWith('preset:') ? presetDisplayName(f.id.slice(7), f.name, locale) : f.name}
               {f.detail && <span className="font-mono text-ink-soft"> · {f.detail}</span>}
               {f.reason && <span className={f.fits ? 'text-warn' : 'text-bad'}> · {f.reason}</span>}
             </span>
@@ -147,11 +150,12 @@ function FitList({ title, fits, empty }: { title: string; fits: VehicleFit[]; em
 }
 
 function IssueList({ issues }: { issues: DraftIssues }) {
+  const { t } = useI18n();
   const fieldErrors = Object.values(issues.errors);
   if (!fieldErrors.length && !issues.blocking.length && !issues.warnings.length) {
     return (
       <p className="flex items-center gap-1.5 text-xs text-ok">
-        <Check className="h-3.5 w-3.5" /> Ready to save
+        <Check className="h-3.5 w-3.5" /> {t('itemEd.readyToSave')}
       </p>
     );
   }
@@ -194,6 +198,7 @@ export function ItemEditor({ request }: { request: ItemEditorRequest }) {
 }
 
 function ItemEditorForm({ request, initial }: { request: ItemEditorRequest; initial: LineDraft }) {
+  const { t, locale } = useI18n();
   const plan = useStore((s) => s.plan);
   const sys = plan.settings.units;
   const closeDialog = useStore((s) => s.closeDialog);
@@ -216,8 +221,8 @@ function ItemEditorForm({ request, initial }: { request: ItemEditorRequest; init
   const material = spec.material;
   const bulk = isBulk(spec);
   const solid = material?.state === 'solid';
-  const derived = useMemo(() => deriveItem(spec, plan), [spec, plan]);
-  const issues = useMemo(() => checkDraft(draft, plan, derived), [draft, plan, derived]);
+  const derived = useMemo(() => deriveItem(spec, plan, locale), [spec, plan, locale]);
+  const issues = useMemo(() => checkDraft(draft, plan, derived, locale), [draft, plan, derived, locale]);
   const invalid = hasErrors(issues);
   const err = (k: keyof DraftIssues['errors']) => (touched ? issues.errors[k] : undefined);
   /** Dry bulk: the largest legal load among the plan's dump trucks (or the dump-truck presets when the plan has none). */
@@ -227,10 +232,13 @@ function ItemEditorForm({ request, initial }: { request: ItemEditorRequest; init
     let best: { litres: number; limitedBy: string; vehicle: string } | null = null;
     for (const v of planTrucks.length ? planTrucks : presetVehicleList().filter((x) => vehicleSuits(spec, x))) {
       const fill = bestLegalFill(v, material);
-      if (fill && (!best || fill.litres > best.litres)) best = { litres: fill.litres, limitedBy: fill.limitedBy, vehicle: v.name };
+      if (fill && (!best || fill.litres > best.litres)) {
+        const displayName = v.id.startsWith('preset:') ? presetDisplayName(v.id.slice(7), v.name, locale) : v.name;
+        best = { litres: fill.litres, limitedBy: fill.limitedBy, vehicle: displayName };
+      }
     }
     return best;
-  }, [bulk, material, plan, spec]);
+  }, [bulk, material, plan, spec, locale]);
 
   const close = useCallback(() => closeDialog('itemEditor'), [closeDialog]);
   const setSpec = (patch: Partial<ItemSpec>) => setDraft((d) => ({ ...d, spec: syncWeight({ ...d.spec, ...patch }, otherTareKg) }));
@@ -241,11 +249,11 @@ function ItemEditorForm({ request, initial }: { request: ItemEditorRequest; init
   const goodsH = spec.dims.h - spec.palletHeight;
   const setDims = (l: number, w: number, goods: number) => setSpec({ dims: { l, w, h: goods + spec.palletHeight } });
 
-  const applyTemplate = (t: ItemTemplate) => {
-    setDraft((d) => ({ ...d, spec: structuredClone(t.spec), contents: t.contents }));
-    setOtherTareKg(materialTareKg(t.spec));
+  const applyTemplate = (tpl: ItemTemplate) => {
+    setDraft((d) => ({ ...d, spec: structuredClone(tpl.spec), contents: tpl.contents }));
+    setOtherTareKg(materialTareKg(tpl.spec));
     setShowTemplates(false);
-    toast(`Prefilled from “${t.spec.name}”`, 'info');
+    toast(t('itemEd.toastPrefilled', { name: tpl.spec.name }), 'info');
   };
 
   const applyPackaging = (kind: PackagingKind) => {
@@ -310,13 +318,13 @@ function ItemEditorForm({ request, initial }: { request: ItemEditorRequest; init
     setShowMaterials(false);
     const keepName = spec.name.trim() !== '' && spec.name !== material.name;
     if (materialId === CUSTOM_MATERIAL_ID) {
-      const name = material.materialId === CUSTOM_MATERIAL_ID ? material.name : 'Custom material';
+      const name = material.materialId === CUSTOM_MATERIAL_ID ? material.name : t('itemEd.customMaterial');
       setSpec({ name: keepName ? spec.name : name, material: { ...material, materialId, name } });
       return;
     }
     const def = materialDef(materialId)!;
     const next: MaterialContents = { ...material, materialId, name: def.name, state: def.state, densityKgPerL: def.densityKgPerL };
-    setSpec({ name: keepName ? spec.name : def.name, ...materialPrefill(def), ...forState(next) });
+    setSpec({ name: keepName ? spec.name : materialName(def.id, def.name, locale), ...materialPrefill(def), ...forState(next) });
   };
 
   const setCustomState = (state: MaterialState) => {
@@ -370,23 +378,29 @@ function ItemEditorForm({ request, initial }: { request: ItemEditorRequest; init
     if (request.mode === 'edit' && request.lineId) {
       const { spec: nextSpec, quantity, contents, stopId, priority, timeWindow } = line;
       updateLine(request.lineId, { spec: nextSpec, quantity, contents, stopId, priority, timeWindow });
-      toast(`Updated ${nextSpec.name} (${quantity} unit${quantity === 1 ? '' : 's'})`, 'success');
+      toast(
+        t('itemEd.toastUpdated', {
+          name: nextSpec.name,
+          qty: locale === 'zh' ? `${quantity} 件` : `${quantity} unit${quantity === 1 ? '' : 's'}`,
+        }),
+        'success',
+      );
     } else {
       const id = addLine(line);
       const vehicleId = place ? targetVehicleId(line.spec) : undefined;
       if (place && !vehicleId) {
-        const needed = !isBulk(line.spec) ? 'box or flatbed vehicle' : line.spec.material?.state === 'solid' ? 'dump truck' : 'tanker';
-        toast(`Added ${line.spec.name} as unplaced: no ${needed} in this plan`, 'error');
+        const needed = t(!isBulk(line.spec) ? 'table.neededBox' : line.spec.material?.state === 'solid' ? 'table.neededTipper' : 'table.neededTanker');
+        toast(t('itemEd.toastNoVehicle', { name: line.spec.name, needed }), 'error');
       } else if (vehicleId) {
         const placed = placeOnVehicle(
           Array.from({ length: line.quantity }, (_, i) => unitIdOf(id, i)),
           vehicleId,
         );
-        const vehicleName = useStore.getState().plan.vehicles.find((v) => v.id === vehicleId)?.name ?? 'the vehicle';
-        if (placed === line.quantity) toast(`Placed ${placed} of ${line.quantity} on ${vehicleName}`, 'success');
-        else toast(`Placed ${placed} of ${line.quantity} on ${vehicleName}; the rest stay unplaced (no legal space)`, placed ? 'info' : 'error');
+        const vehicleName = useStore.getState().plan.vehicles.find((v) => v.id === vehicleId)?.name ?? t('common.vehicle');
+        if (placed === line.quantity) toast(t('itemEd.toastPlacedAll', { placed, total: line.quantity, vehicle: vehicleName }), 'success');
+        else toast(t('itemEd.toastPlacedPartial', { placed, total: line.quantity, vehicle: vehicleName }), placed ? 'info' : 'error');
       } else {
-        toast(`Added ${line.spec.name} as unplaced`, 'success');
+        toast(t('itemEd.toastAddedUnplaced', { name: line.spec.name }), 'success');
       }
     }
     close();
@@ -397,7 +411,7 @@ function ItemEditorForm({ request, initial }: { request: ItemEditorRequest; init
     if (issues.errors.name || issues.errors.dims || issues.errors.weight || issues.errors.volume || issues.errors.density) return;
     const line = finalLine();
     saveTemplate(line.spec, line.contents);
-    toast(`Saved “${line.spec.name}” to the template library`, 'success');
+    toast(t('itemEd.toastSavedTpl', { name: line.spec.name }), 'success');
   };
 
   const lengthField = (label: string, metres: number, onChange: (m: number) => void, error?: string) => (
@@ -413,7 +427,7 @@ function ItemEditorForm({ request, initial }: { request: ItemEditorRequest; init
         onChange={(m) => setSpec({ cogOffset: { ...spec.cogOffset, [axis]: m } })}
         unit={lenUnit}
         min={Number.NEGATIVE_INFINITY}
-        aria-label={`COG offset ${axis}`}
+        aria-label={`${t('itemEd.cogOffset')} ${label}`}
       />
     </Field>
   );
@@ -429,77 +443,85 @@ function ItemEditorForm({ request, initial }: { request: ItemEditorRequest; init
   const cap = material && !bulk ? containerCapacityL(spec) : undefined;
   const fillPct = material ? maxFillPct(material.materialId, material.state) : 0;
   const state: MaterialState = material?.state ?? 'liquid';
-  const unitWord = bulk ? (solid ? 'load' : 'fill') : 'unit';
+  const unitWord = t(bulk ? (solid ? 'itemEd.wordLoad' : 'itemEd.wordFill') : 'itemEd.wordUnit');
+  const shortContainerNames: Record<ContainerKind, string> =
+    locale === 'zh' ? { drum: '圆桶', ibc: 'IBC 吨桶', jerrycan: '塑料桶' } : CONTAINER_NAMES;
 
   const footer = (
     <>
       <div className="mr-auto text-xs text-muted">
-        {invalid && touched ? <span className="text-bad">Fix the highlighted issues to save</span> : request.mode === 'edit' ? 'Changes apply to every unit of this line' : 'New units start unplaced unless you use Save & place'}
+        {invalid && touched ? (
+          <span className="text-bad">{t('itemEd.fixToSave')}</span>
+        ) : request.mode === 'edit' ? (
+          t('itemEd.editAllHint')
+        ) : (
+          t('itemEd.createUnplacedHint')
+        )}
       </div>
       <Button variant="ghost" onClick={close}>
-        Cancel
+        {t('common.cancel')}
       </Button>
       <Button icon={<BookmarkPlus className="h-4 w-4" />} onClick={saveAsTemplate}>
-        Save as template
+        {t('itemEd.saveAsTpl')}
       </Button>
       {request.mode === 'create' && (
         <Button icon={<PackagePlus className="h-4 w-4" />} onClick={() => save(true)} disabled={touched && invalid}>
-          Save &amp; place
+          {t('itemEd.saveAndPlace')}
         </Button>
       )}
       <Button variant="primary" onClick={() => save(false)} disabled={touched && invalid}>
-        Save
+        {t('common.save')}
       </Button>
     </>
   );
 
   const unitSelects = (
     <div className="flex items-center gap-1.5 text-xs text-muted">
-      Units
+      {t('topbar.units')}
       {!bulk && (
         <div className="w-[4.5rem]">
-          <Select value={lenUnit} onChange={setLenUnit} options={LENGTH_UNITS.map((u) => ({ value: u, label: u }))} className="h-7 text-xs" aria-label="Length unit" />
+          <Select value={lenUnit} onChange={setLenUnit} options={LENGTH_UNITS.map((u) => ({ value: u, label: u }))} className="h-7 text-xs" aria-label={t('itemEd.length')} />
         </div>
       )}
       <div className="w-[4.5rem]">
-        <Select value={wUnit} onChange={setWUnit} options={WEIGHT_UNITS.map((u) => ({ value: u, label: u }))} className="h-7 text-xs" aria-label="Weight unit" />
+        <Select value={wUnit} onChange={setWUnit} options={WEIGHT_UNITS.map((u) => ({ value: u, label: u }))} className="h-7 text-xs" aria-label={t('table.col.weight')} />
       </div>
     </div>
   );
 
   return (
-    <Modal open title={request.mode === 'edit' ? `Edit item · ${initial.spec.name}` : 'New item'} icon={<Package />} onClose={close} width="max-w-5xl" footer={footer}>
+    <Modal open title={request.mode === 'edit' ? t('itemEd.editTitle', { name: initial.spec.name }) : t('itemEd.createTitle')} icon={<Package />} onClose={close} width="max-w-5xl" footer={footer}>
       <div className="grid gap-5 md:grid-cols-[minmax(0,1fr)_300px]">
         <div className="flex min-w-0 flex-col gap-4" onBlur={() => setTouched(true)}>
           <Section
-            title="Start from"
+            title={t('itemEd.startFrom')}
             right={
               <Button size="sm" variant="ghost" icon={showTemplates ? <ChevronUp className="h-3.5 w-3.5" /> : <ChevronDown className="h-3.5 w-3.5" />} onClick={() => setShowTemplates((v) => !v)} aria-expanded={showTemplates}>
-                {showTemplates ? 'Hide templates' : 'Choose template'}
+                {t(showTemplates ? 'itemEd.hideTpl' : 'itemEd.chooseTpl')}
               </Button>
             }
           >
             {showTemplates && <TemplatePicker onPick={applyTemplate} />}
             {!bulk && (
               <div className="grid grid-cols-2 gap-3">
-                <Field label="Packaging preset" hint={PACKAGING_PRESETS[spec.packaging].note}>
+                <Field label={t('itemEd.packaging')} hint={packagingNote(spec.packaging, locale)}>
                   <Select
                     value={spec.packaging}
                     onChange={applyPackaging}
-                    options={PACKAGING_KINDS.filter((k) => k !== 'bulk').map((k) => ({ value: k, label: PACKAGING_PRESETS[k].label }))}
-                    aria-label="Packaging preset"
+                    options={PACKAGING_KINDS.filter((k) => k !== 'bulk').map((k) => ({ value: k, label: packagingLabel(k, locale) }))}
+                    aria-label={t('itemEd.packaging')}
                   />
                 </Field>
-                <Field label="Shape">
+                <Field label={t('itemEd.shape')}>
                   <SegmentedControl<Shape>
-                    label="Shape"
+                    label={t('itemEd.shape')}
                     size="sm"
                     value={spec.shape}
                     onChange={setShape}
                     options={[
-                      { value: 'box', label: 'Box' },
-                      { value: 'cylinder-upright', label: 'Drum', title: 'Upright cylinder' },
-                      { value: 'cylinder-lying', label: 'Roll', title: 'Lying cylinder (roll, coil, reel)' },
+                      { value: 'box', label: t('itemEd.shapeBox') },
+                      { value: 'cylinder-upright', label: t('itemEd.shapeDrum'), title: t('itemEd.shapeDrumTitle') },
+                      { value: 'cylinder-lying', label: t('itemEd.shapeRoll'), title: t('itemEd.shapeRollTitle') },
                     ]}
                   />
                 </Field>
@@ -508,70 +530,68 @@ function ItemEditorForm({ request, initial }: { request: ItemEditorRequest; init
           </Section>
 
           <Section
-            title="Material"
+            title={t('itemEd.material')}
             right={
               <Button size="sm" variant="ghost" icon={<Scale className="h-3.5 w-3.5" />} onClick={() => openDialog('materials', true)}>
-                Material weights
+                {t('itemEd.materialWeights')}
               </Button>
             }
           >
-            <Toggle checked={!!material} onChange={setMaterialOn} label="Liquid / bulk material" hint="Weight is calculated from volume × density (+ container)" />
+            <Toggle checked={!!material} onChange={setMaterialOn} label={t('itemEd.matToggle')} hint={t('itemEd.matToggleHint')} />
             {material && mode && (
               <>
                 <div className="flex flex-col gap-2 rounded-lg border border-line p-2.5">
                   <div className="flex flex-wrap items-center gap-2">
                     <ColorDot color={materialColor(material.materialId, material.state)} size={12} className="ring-1 ring-black/10" />
-                    <span className="text-sm font-medium text-ink">{libraryDef ? libraryDef.name : 'Custom material'}</span>
-                    <Chip>{solid ? 'Dry bulk' : 'Liquid'}</Chip>
+                    <span className="text-sm font-medium text-ink">{libraryDef ? materialName(libraryDef.id, libraryDef.name, locale) : t('itemEd.customMaterial')}</span>
+                    <Chip>{materialStateLabel(material.state, locale)}</Chip>
                     {libraryDef && <span className="font-mono num text-xs text-muted">{formatMaterialDensity(libraryDef.densityKgPerL, libraryDef.state, sys)}</span>}
                     {libraryDef && <MaterialBadges def={libraryDef} />}
                     <Button size="sm" variant="ghost" className="ml-auto" onClick={() => setShowMaterials((v) => !v)} aria-expanded={showMaterials}>
-                      {showMaterials ? 'Close list' : 'Change material'}
+                      {t(showMaterials ? 'itemEd.closeList' : 'itemEd.changeMaterial')}
                     </Button>
                   </div>
                   {showMaterials && <MaterialPicker value={material.materialId} onPick={pickMaterial} sys={sys} />}
-                  {libraryDef?.note && !showMaterials && <p className="text-[11px] text-muted">{libraryDef.note}</p>}
+                  {libraryDef?.note && !showMaterials && <p className="text-[11px] text-muted">{materialNote(libraryDef.id, libraryDef.note, locale)}</p>}
                 </div>
 
                 <div className="grid grid-cols-2 gap-3">
                   {!libraryDef && (
                     <>
-                      <Field label="Material name" error={err('materialName')}>
-                        <TextInput value={material.name} onChange={(e) => setMaterial({ name: e.target.value })} placeholder="e.g. Glycerine or Fly ash" aria-label="Material name" />
+                      <Field label={t('itemEd.materialName')} error={err('materialName')}>
+                        <TextInput value={material.name} onChange={(e) => setMaterial({ name: e.target.value })} placeholder={t('itemEd.materialNamePlaceholder')} aria-label={t('itemEd.materialName')} />
                       </Field>
-                      <Field label="State">
+                      <Field label={t('itemEd.state')}>
                         <SegmentedControl<MaterialState>
-                          label="Material state"
+                          label={t('itemEd.state')}
                           size="sm"
                           value={material.state}
                           onChange={setCustomState}
                           options={[
-                            { value: 'liquid', label: 'Liquid' },
-                            { value: 'solid', label: 'Dry bulk' },
+                            { value: 'liquid', label: materialStateLabel('liquid', locale) },
+                            { value: 'solid', label: materialStateLabel('solid', locale) },
                           ]}
                         />
                       </Field>
                     </>
                   )}
                   <Field
-                    label={solid ? 'Bulk density' : 'Density'}
+                    label={t(solid ? 'itemEd.bulkDensity' : 'itemEd.density')}
                     error={err('density')}
                     hint={
                       libraryDef && Math.abs(libraryDef.densityKgPerL - material.densityKgPerL) > 1e-9
-                        ? `Library value ${formatMaterialDensity(libraryDef.densityKgPerL, libraryDef.state, sys)}`
+                        ? t('itemEd.libDensity', { val: formatMaterialDensity(libraryDef.densityKgPerL, libraryDef.state, sys) })
                         : libraryDef
-                          ? solid
-                            ? 'Typical loose density; override for your load'
-                            : 'Typical at 15 °C; override for your product'
+                          ? t(solid ? 'itemEd.solidDensityHint' : 'itemEd.liquidDensityHint')
                           : undefined
                     }
                   >
                     <div className="flex gap-1">
                       <div className="min-w-0 flex-1">
-                        <MaterialDensityInput kgPerL={material.densityKgPerL} onChange={(densityKgPerL) => setMaterial({ densityKgPerL })} state={material.state} sys={sys} min={0} aria-label="Material density" />
+                        <MaterialDensityInput kgPerL={material.densityKgPerL} onChange={(densityKgPerL) => setMaterial({ densityKgPerL })} state={material.state} sys={sys} min={0} aria-label={t('itemEd.density')} />
                       </div>
                       {libraryDef && Math.abs(libraryDef.densityKgPerL - material.densityKgPerL) > 1e-9 && (
-                        <Button size="sm" variant="ghost" className="h-9" title="Reset to the library density" aria-label="Reset density" onClick={() => setMaterial({ densityKgPerL: libraryDef.densityKgPerL })}>
+                        <Button size="sm" variant="ghost" className="h-9" title={t('itemEd.resetDensityTitle')} aria-label={t('itemEd.resetDensity')} onClick={() => setMaterial({ densityKgPerL: libraryDef.densityKgPerL })}>
                           <RotateCcw className="h-3.5 w-3.5" />
                         </Button>
                       )}
@@ -579,22 +599,26 @@ function ItemEditorForm({ request, initial }: { request: ItemEditorRequest; init
                   </Field>
                 </div>
 
-                <Field label="How it travels">
+                <Field label={t('itemEd.howTravels')}>
                   <SegmentedControl<MaterialMode>
-                    label="How it travels"
+                    label={t('itemEd.howTravels')}
                     size="sm"
                     value={mode}
                     onChange={setMode}
                     options={
                       solid
                         ? [
-                            { value: 'bulk', label: 'Bulk (dump truck)', title: 'One dump-body load per unit' },
-                            { value: 'other', label: 'Other container', title: 'e.g. a big bag: set its weight and capacity' },
+                            { value: 'bulk', label: t('itemEd.bulkTipperLabel'), title: t('itemEd.bulkTipperTitle') },
+                            { value: 'other', label: t('itemEd.otherContainer'), title: t('itemEd.otherSolidTitle') },
                           ]
                         : [
-                            ...CONTAINERS.map((k) => ({ value: k, label: `${CONTAINER_NAMES[k]} ${formatMaterialVolume(PACKAGING_PRESETS[k].nominalL!, 'liquid', sys, sys === 'metric' ? 0 : 1)}`, title: PACKAGING_PRESETS[k].note })),
-                            { value: 'other' as const, label: 'Other container', title: 'Your own container: set its weight and capacity' },
-                            { value: 'bulk' as const, label: 'Bulk (tanker)', title: 'One tanker compartment fill per unit' },
+                            ...CONTAINERS.map((k) => ({
+                              value: k,
+                              label: `${shortContainerNames[k]} ${formatMaterialVolume(PACKAGING_PRESETS[k].nominalL!, 'liquid', sys, sys === 'metric' ? 0 : 1)}`,
+                              title: packagingNote(k, locale),
+                            })),
+                            { value: 'other' as const, label: t('itemEd.otherContainer'), title: t('itemEd.otherLiquidTitle') },
+                            { value: 'bulk' as const, label: t('itemEd.bulkTankerLabel'), title: t('itemEd.bulkTankerTitle') },
                           ]
                     }
                   />
@@ -602,100 +626,100 @@ function ItemEditorForm({ request, initial }: { request: ItemEditorRequest; init
 
                 <div className="grid grid-cols-2 gap-3 sm:grid-cols-3">
                   <Field
-                    label={`Volume per ${unitWord}`}
+                    label={t('itemEd.volPerUnit', { word: unitWord })}
                     error={err('volume')}
                     hint={
                       bulk
                         ? solid
-                          ? 'Level with the body sides (struck)'
-                          : `Max fill ${fillPct} % of the compartment`
+                          ? t('itemEd.struckHint')
+                          : t('itemEd.maxFillCompHint', { pct: fillPct })
                         : cap
-                          ? `Capacity ${vol(cap, state, sys)} · max fill ${fillPct} % = ${vol((cap * fillPct) / 100, state, sys)}`
-                          : 'Container capacity not set'
+                          ? t('itemEd.capFillHint', { cap: vol(cap, state, sys), pct: fillPct, max: vol((cap * fillPct) / 100, state, sys) })
+                          : t('itemEd.capNotSet')
                     }
                   >
-                    <MaterialVolumeInput litres={material.volumeL} onChange={(volumeL) => setMaterial({ volumeL })} state={material.state} sys={sys} aria-label="Material volume" />
+                    <MaterialVolumeInput litres={material.volumeL} onChange={(volumeL) => setMaterial({ volumeL })} state={material.state} sys={sys} aria-label={t('itemEd.volume')} />
                   </Field>
                   {mode === 'other' && (
                     <>
-                      <Field label="Container weight" hint={solid ? 'Empty big bag / container' : 'Empty container / pallet'}>
-                        <WeightInput kg={otherTareKg} onChange={setOtherTare} unit={wUnit} aria-label="Container weight" />
+                      <Field label={t('itemEd.containerWeight')} hint={t(solid ? 'itemEd.containerBagHint' : 'itemEd.containerPalHint')}>
+                        <WeightInput kg={otherTareKg} onChange={setOtherTare} unit={wUnit} aria-label={t('itemEd.containerWeight')} />
                       </Field>
-                      <Field label="Container capacity" hint="Brim capacity; 0 = not checked">
-                        <MaterialVolumeInput litres={material.containerCapacityL ?? 0} onChange={(l) => setMaterial({ containerCapacityL: l > 0 ? l : undefined })} state={material.state} sys={sys} aria-label="Container capacity" />
+                      <Field label={t('itemEd.containerCapacity')} hint={t('itemEd.containerCapacityHint')}>
+                        <MaterialVolumeInput litres={material.containerCapacityL ?? 0} onChange={(l) => setMaterial({ containerCapacityL: l > 0 ? l : undefined })} state={material.state} sys={sys} aria-label={t('itemEd.containerCapacity')} />
                       </Field>
                     </>
                   )}
                 </div>
-                <p className="rounded-lg bg-canvas px-2.5 py-2 font-mono num text-xs text-ink-soft" aria-label="Weight calculation">
+                <p className="rounded-lg bg-canvas px-2.5 py-2 font-mono num text-xs text-ink-soft" aria-label={t('matWt.calcAria')}>
                   {vol(material.volumeL, state, sys)} × {formatMaterialDensity(material.densityKgPerL, state, sys)} = {matWeight(materialKg, state, sys)}
-                  {bulk ? '' : ` + container ${formatWeight(containerKg, sys)} = `}
-                  {!bulk && <span className="font-semibold text-ink">{formatWeight(spec.weightKg, sys)}</span>} per {unitWord}
+                  {bulk ? '' : ` + ${locale === 'zh' ? '容器 ' : 'container '}${formatWeight(containerKg, sys)} = `}
+                  {!bulk && <span className="font-semibold text-ink">{formatWeight(spec.weightKg, sys)}</span>} {t('itemEd.perWord', { word: unitWord })}
                 </p>
               </>
             )}
           </Section>
 
-          <Section title="Identity">
+          <Section title={t('itemEd.identity')}>
             <div className="grid grid-cols-2 gap-3 sm:grid-cols-3">
-              <Field label="Name" error={err('name')} className="col-span-2">
-                <TextInput value={spec.name} onChange={(e) => setSpec({ name: e.target.value })} placeholder="e.g. Apparel cartons" autoFocus={request.mode === 'create'} aria-invalid={!!err('name')} />
+              <Field label={t('itemEd.name')} error={err('name')} className="col-span-2">
+                <TextInput value={spec.name} onChange={(e) => setSpec({ name: e.target.value })} placeholder={t('itemEd.namePlaceholder')} autoFocus={request.mode === 'create'} aria-invalid={!!err('name')} />
               </Field>
-              <Field label="SKU">
+              <Field label={t('itemEd.sku')}>
                 <TextInput value={spec.sku} onChange={(e) => setSpec({ sku: e.target.value })} />
               </Field>
-              <Field label="Category">
+              <Field label={t('itemEd.category')}>
                 <TextInput value={spec.category} onChange={(e) => setSpec({ category: e.target.value })} />
               </Field>
-              <Field label="Origin">
+              <Field label={t('itemEd.origin')}>
                 <TextInput value={spec.origin} onChange={(e) => setSpec({ origin: e.target.value })} />
               </Field>
-              <Field label="Colour override" hint="Default: customer colour">
+              <Field label={t('itemEd.colorOverride')} hint={t('itemEd.colorOverrideHint')}>
                 <div className="flex items-center gap-2">
-                  <Toggle checked={!!spec.color} onChange={(on) => setSpec({ color: on ? '#8E7CC3' : undefined })} label={spec.color ? 'Custom' : 'Off'} />
-                  {spec.color && <input type="color" value={spec.color} onChange={(e) => setSpec({ color: e.target.value })} className="h-8 w-10 cursor-pointer rounded border border-line bg-card" aria-label="Item colour" />}
+                  <Toggle checked={!!spec.color} onChange={(on) => setSpec({ color: on ? '#8E7CC3' : undefined })} label={t(spec.color ? 'common.custom' : 'itemEd.off')} />
+                  {spec.color && <input type="color" value={spec.color} onChange={(e) => setSpec({ color: e.target.value })} className="h-8 w-10 cursor-pointer rounded border border-line bg-card" aria-label={t('itemEd.colorOverride')} />}
                 </div>
               </Field>
-              <Field label="Notes" className="col-span-2 sm:col-span-3">
+              <Field label={t('common.notes')} className="col-span-2 sm:col-span-3">
                 <textarea value={spec.notes ?? ''} onChange={(e) => setSpec({ notes: e.target.value })} rows={2} className={`${inputClass} h-auto py-1.5`} />
               </Field>
             </div>
           </Section>
 
-          <Section title={bulk ? 'Quantity' : 'Size & weight'} right={unitSelects}>
+          <Section title={t(bulk ? 'table.quantity' : 'itemEd.sizeWeight')} right={unitSelects}>
             {!bulk && (
               <>
                 <div className="grid grid-cols-2 gap-3 sm:grid-cols-3">
                   {spec.shape === 'box' && (
                     <>
-                      {lengthField('Length', spec.dims.l, (m) => setDims(m, spec.dims.w, goodsH), err('dims'))}
-                      {lengthField('Width', spec.dims.w, (m) => setDims(spec.dims.l, m, goodsH))}
-                      {lengthField(palletized ? 'Goods height' : 'Height', goodsH, (m) => setDims(spec.dims.l, spec.dims.w, m))}
+                      {lengthField(t('itemEd.length'), spec.dims.l, (m) => setDims(m, spec.dims.w, goodsH), err('dims'))}
+                      {lengthField(t('itemEd.width'), spec.dims.w, (m) => setDims(spec.dims.l, m, goodsH))}
+                      {lengthField(t(palletized ? 'itemEd.goodsHeight' : 'itemEd.height'), goodsH, (m) => setDims(spec.dims.l, spec.dims.w, m))}
                     </>
                   )}
                   {spec.shape === 'cylinder-upright' && (
                     <>
-                      {lengthField('Diameter', spec.dims.l, (m) => setDims(m, m, goodsH), err('dims'))}
-                      {lengthField(palletized ? 'Goods height' : 'Height', goodsH, (m) => setDims(spec.dims.l, spec.dims.w, m))}
+                      {lengthField(t('itemEd.diameter'), spec.dims.l, (m) => setDims(m, m, goodsH), err('dims'))}
+                      {lengthField(t(palletized ? 'itemEd.goodsHeight' : 'itemEd.height'), goodsH, (m) => setDims(spec.dims.l, spec.dims.w, m))}
                     </>
                   )}
                   {spec.shape === 'cylinder-lying' && (
                     <>
-                      {lengthField('Length (axis)', spec.dims.l, (m) => setDims(m, spec.dims.w, goodsH), err('dims'))}
-                      {lengthField('Diameter', spec.dims.w, (m) => setDims(spec.dims.l, m, m))}
+                      {lengthField(t('itemEd.lengthAxis'), spec.dims.l, (m) => setDims(m, spec.dims.w, goodsH), err('dims'))}
+                      {lengthField(t('itemEd.diameter'), spec.dims.w, (m) => setDims(spec.dims.l, m, m))}
                     </>
                   )}
                 </div>
                 <div className="grid grid-cols-2 items-end gap-3 sm:grid-cols-3">
-                  <Toggle checked={palletized} onChange={setPalletized} label="Palletized" hint="Total height = goods + pallet" />
+                  <Toggle checked={palletized} onChange={setPalletized} label={t('itemEd.palletized')} hint={t('itemEd.palletizedHint')} />
                   {palletized && (
-                    <Field label="Pallet height" error={err('palletHeight')}>
-                      <LengthInput metres={spec.palletHeight} onChange={setPalletHeight} unit={lenUnit} aria-label="Pallet height" />
+                    <Field label={t('itemEd.palletHeight')} error={err('palletHeight')}>
+                      <LengthInput metres={spec.palletHeight} onChange={setPalletHeight} unit={lenUnit} aria-label={t('itemEd.palletHeight')} />
                     </Field>
                   )}
                   {palletized && (
                     <div className="text-xs text-muted">
-                      Total height
+                      {t('itemEd.totalHeight')}
                       <div className="font-mono num text-sm font-semibold text-ink">{formatLength(spec.dims.h, sys, { unit: lenUnit })}</div>
                     </div>
                   )}
@@ -704,58 +728,58 @@ function ItemEditorForm({ request, initial }: { request: ItemEditorRequest; init
             )}
             <div className="grid grid-cols-2 gap-3 sm:grid-cols-3">
               <Field
-                label={material ? `Weight per ${unitWord} (calculated)` : 'Weight per unit (gross)'}
+                label={material ? t('itemEd.weightCalc', { word: unitWord }) : t('itemEd.weightGross')}
                 error={err('weight')}
-                hint={material ? `Volume × density${bulk ? '' : ' + container'}` : tare ? `Incl. ≈ ${formatWeight(tare, sys)} packaging` : 'Including packaging'}
+                hint={material ? t(bulk ? 'itemEd.weightHintBulk' : 'itemEd.weightHintMat') : tare ? t('itemEd.weightHintTare', { tare: formatWeight(tare, sys) }) : t('itemEd.weightHintPkg')}
               >
-                <WeightInput kg={spec.weightKg} onChange={(kg) => setSpec({ weightKg: kg })} unit={wUnit} readOnly={!!material} disabled={!!material} aria-label="Weight per unit" />
+                <WeightInput kg={spec.weightKg} onChange={(kg) => setSpec({ weightKg: kg })} unit={wUnit} readOnly={!!material} disabled={!!material} aria-label={t('table.col.weight')} />
               </Field>
               <Field
-                label={bulk ? (solid ? 'Loads (one dump body each)' : 'Fills (one compartment each)') : 'Quantity'}
+                label={t(bulk ? (solid ? 'itemEd.loadsTipper' : 'itemEd.fillsTanker') : 'table.quantity')}
                 error={err('quantity')}
-                hint={`Total ${formatWeight(totalKg, sys)}${material ? ` · ${vol(material.volumeL * draft.quantity, state, sys)}` : ''}`}
+                hint={`${t('itemEd.totalHint', { mass: formatWeight(totalKg, sys) })}${material ? ` · ${vol(material.volumeL * draft.quantity, state, sys)}` : ''}`}
               >
-                <NumberInput value={draft.quantity} onChange={(n) => set({ quantity: n })} digits={0} min={1} aria-label="Quantity" />
+                <NumberInput value={draft.quantity} onChange={(n) => set({ quantity: n })} digits={0} min={1} aria-label={t('table.quantity')} />
               </Field>
-              <Field label="Contents" hint={material ? 'e.g. order or batch reference' : 'e.g. 480 pcs'}>
+              <Field label={t('itemEd.contents')} hint={t(material ? 'itemEd.contentsHintMat' : 'itemEd.contentsHintBox')}>
                 <TextInput value={draft.contents ?? ''} onChange={(e) => set({ contents: e.target.value })} />
               </Field>
             </div>
           </Section>
 
           {!bulk && (
-            <Section title="Centre of gravity offset">
+            <Section title={t('itemEd.cogOffset')}>
               <div className="grid grid-cols-3 gap-3">
-                {cogField('x', 'Along length', spec.dims.l / 2)}
-                {cogField('y', 'Across width', spec.dims.w / 2)}
-                {cogField('z', 'Vertical', spec.dims.h / 2)}
+                {cogField('x', t('itemEd.alongLength'), spec.dims.l / 2)}
+                {cogField('y', t('itemEd.acrossWidth'), spec.dims.w / 2)}
+                {cogField('z', t('itemEd.vertical'), spec.dims.h / 2)}
               </div>
               {err('cog') && <p className="text-xs text-bad">{err('cog')}</p>}
             </Section>
           )}
 
           {!bulk && (
-            <Section title="Handling">
+            <Section title={t('itemEd.handling')}>
               <div className="grid grid-cols-2 gap-3 sm:grid-cols-3">
-                <Toggle checked={spec.stackable && !spec.fragile} disabled={spec.fragile} onChange={(on) => setSpec({ stackable: on, maxStackLayers: on ? Math.max(2, spec.maxStackLayers) : 1, maxLoadOnTopKg: on ? spec.maxLoadOnTopKg || spec.weightKg : 0 })} label="Stackable" hint="Others may go on top" />
-                <Field label="Max load on top">
-                  <WeightInput kg={spec.maxLoadOnTopKg} onChange={(kg) => setSpec({ maxLoadOnTopKg: kg })} unit={wUnit} disabled={!spec.stackable || spec.fragile} aria-label="Max load on top" />
+                <Toggle checked={spec.stackable && !spec.fragile} disabled={spec.fragile} onChange={(on) => setSpec({ stackable: on, maxStackLayers: on ? Math.max(2, spec.maxStackLayers) : 1, maxLoadOnTopKg: on ? spec.maxLoadOnTopKg || spec.weightKg : 0 })} label={t('itemEd.stackable')} hint={t('itemEd.stackableHint')} />
+                <Field label={t('itemEd.maxLoadOnTop')}>
+                  <WeightInput kg={spec.maxLoadOnTopKg} onChange={(kg) => setSpec({ maxLoadOnTopKg: kg })} unit={wUnit} disabled={!spec.stackable || spec.fragile} aria-label={t('itemEd.maxLoadOnTop')} />
                 </Field>
-                <Field label="Max stack layers" error={err('maxStackLayers')}>
-                  <NumberInput value={spec.maxStackLayers} onChange={(n) => setSpec({ maxStackLayers: n })} digits={0} min={1} aria-label="Max stack layers" />
+                <Field label={t('itemEd.maxStackLayers')} error={err('maxStackLayers')}>
+                  <NumberInput value={spec.maxStackLayers} onChange={(n) => setSpec({ maxStackLayers: n })} digits={0} min={1} aria-label={t('itemEd.maxStackLayers')} />
                 </Field>
-                <Toggle checked={spec.fragile} onChange={(on) => setSpec({ fragile: on, ...(on ? { stackable: false, maxLoadOnTopKg: 0 } : {}) })} label="Fragile" hint="Nothing on top" />
-                <Toggle checked={spec.keepUpright || spec.shape === 'cylinder-upright'} disabled={spec.shape === 'cylinder-upright'} onChange={(on) => setSpec({ keepUpright: on })} label="Keep upright" hint="Height axis stays vertical" />
-                <Field label="Rotation" hint={spec.rotation === 'any' && (spec.keepUpright || spec.shape === 'cylinder-upright') ? 'Upright: only turns about the vertical axis' : undefined}>
+                <Toggle checked={spec.fragile} onChange={(on) => setSpec({ fragile: on, ...(on ? { stackable: false, maxLoadOnTopKg: 0 } : {}) })} label={t('itemEd.fragile')} hint={t('itemEd.fragileHint')} />
+                <Toggle checked={spec.keepUpright || spec.shape === 'cylinder-upright'} disabled={spec.shape === 'cylinder-upright'} onChange={(on) => setSpec({ keepUpright: on })} label={t('itemEd.keepUpright')} hint={t('itemEd.keepUprightHint')} />
+                <Field label={t('itemEd.rotation')} hint={spec.rotation === 'any' && (spec.keepUpright || spec.shape === 'cylinder-upright') ? t('itemEd.rotUprightHint') : undefined}>
                   <SegmentedControl<ItemSpec['rotation']>
-                    label="Rotation"
+                    label={t('itemEd.rotation')}
                     size="sm"
                     value={spec.rotation}
                     onChange={(rotation) => setSpec({ rotation })}
                     options={[
-                      { value: 'none', label: 'None' },
-                      { value: 'yaw', label: 'Turn', title: 'Around the vertical axis' },
-                      { value: 'any', label: 'Any', title: 'All 6 orientations' },
+                      { value: 'none', label: t('itemEd.rotNone') },
+                      { value: 'yaw', label: t('itemEd.rotTurn'), title: t('itemEd.rotTurnTitle') },
+                      { value: 'any', label: t('itemEd.rotAny'), title: t('itemEd.rotAnyTitle') },
                     ]}
                   />
                 </Field>
@@ -763,85 +787,90 @@ function ItemEditorForm({ request, initial }: { request: ItemEditorRequest; init
             </Section>
           )}
 
-          <Section title="Temperature & food">
+          <Section title={t('itemEd.tempFood')}>
             <div className="grid grid-cols-2 items-end gap-3">
-              <Field label="Temperature class" hint={`${toDisplayTemp(range.min, sys)} … ${toDisplayTemp(range.max, sys)}${bulk && !solid && spec.temp !== 'ambient' ? ' · needs an insulated tank' : ''}`}>
+              <Field label={t('itemEd.tempClass')} hint={`${toDisplayTemp(range.min, sys)} … ${toDisplayTemp(range.max, sys)}${bulk && !solid && spec.temp !== 'ambient' ? t('itemEd.needsInsulated') : ''}`}>
                 <SegmentedControl<TempClass>
-                  label="Temperature class"
+                  label={t('itemEd.tempClass')}
                   size="sm"
                   value={spec.temp}
                   onChange={(temp) => setSpec({ temp })}
-                  options={temps.map((t) => ({
-                    value: t,
+                  options={temps.map((k) => ({
+                    value: k,
                     label: (
                       <span className="inline-flex items-center gap-1">
-                        <span className="h-2 w-2 rounded-full" style={{ background: TEMP_COLORS[t] }} />
-                        {TEMP_LABELS[t]}
+                        <span className="h-2 w-2 rounded-full" style={{ background: TEMP_COLORS[k] }} />
+                        {tempLabel(k, locale)}
                       </span>
                     ),
                   }))}
                 />
               </Field>
-              <Toggle checked={spec.isFood} onChange={(isFood) => setSpec({ isFood })} label="Food / feed" hint={bulk && !solid ? 'Needs a food-grade tank' : 'Kept away from toxic (6.1) and infectious (6.2) goods'} />
+              <Toggle checked={spec.isFood} onChange={(isFood) => setSpec({ isFood })} label={t('itemEd.foodFlag')} hint={t(bulk && !solid ? 'itemEd.foodTankHint' : 'itemEd.foodBoxHint')} />
             </div>
           </Section>
 
-          <Section title="Dangerous goods">
-            <Toggle checked={!!spec.hazmat} onChange={(on) => setSpec({ hazmat: on ? { unNumber: 'UN', hazClass: '9' } : undefined })} label="Hazardous material" hint="Segregated per the plan's hazmat matrix" />
+          <Section title={t('itemEd.dangerousGoods')}>
+            <Toggle checked={!!spec.hazmat} onChange={(on) => setSpec({ hazmat: on ? { unNumber: 'UN', hazClass: '9' } : undefined })} label={t('itemEd.hazFlag')} hint={t('itemEd.hazFlagHint')} />
             {spec.hazmat && (
               <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
-                <Field label="UN number" error={err('unNumber')}>
+                <Field label={t('itemEd.unNumber')} error={err('unNumber')}>
                   <TextInput value={spec.hazmat.unNumber} onChange={(e) => setSpec({ hazmat: { ...spec.hazmat!, unNumber: e.target.value.toUpperCase().replace(/\s/g, '') } })} placeholder="UN3480" maxLength={6} className="font-mono" aria-invalid={!!err('unNumber')} />
                 </Field>
-                <Field label="Class / division" error={err('hazClass')}>
-                  <Select value={spec.hazmat.hazClass} onChange={(hazClass) => setSpec({ hazmat: { ...spec.hazmat!, hazClass } })} options={HAZMAT_CLASSES.map((c) => ({ value: c, label: `${c} · ${HAZMAT_CLASS_NAMES[c]}` }))} aria-label="Hazard class" />
+                <Field label={t('itemEd.classDiv')} error={err('hazClass')}>
+                  <Select
+                    value={spec.hazmat.hazClass}
+                    onChange={(hazClass) => setSpec({ hazmat: { ...spec.hazmat!, hazClass } })}
+                    options={HAZMAT_CLASSES.map((c) => ({ value: c, label: `${c} · ${hazmatClassName(c, locale)}` }))}
+                    aria-label={t('itemEd.classDiv')}
+                  />
                 </Field>
-                <Field label="Packing group">
+                <Field label={t('itemEd.packingGroup')}>
                   <Select<PackingGroup | ''>
                     value={spec.hazmat.packingGroup ?? ''}
                     onChange={(pg) => setSpec({ hazmat: { ...spec.hazmat!, packingGroup: pg || undefined } })}
                     options={[
-                      { value: '', label: 'n/a' },
-                      { value: 'I', label: 'I (high danger)' },
-                      { value: 'II', label: 'II (medium)' },
-                      { value: 'III', label: 'III (low)' },
+                      { value: '', label: t('itemEd.pgNone') },
+                      { value: 'I', label: t('itemEd.pg1') },
+                      { value: 'II', label: t('itemEd.pg2') },
+                      { value: 'III', label: t('itemEd.pg3') },
                     ]}
-                    aria-label="Packing group"
+                    aria-label={t('itemEd.packingGroup')}
                   />
                 </Field>
-                <Field label="Net quantity">
-                  <WeightInput kg={spec.hazmat.netQtyKg ?? 0} onChange={(kg) => setSpec({ hazmat: { ...spec.hazmat!, netQtyKg: kg > 0 ? kg : undefined } })} unit={wUnit} aria-label="Net quantity" />
+                <Field label={t('itemEd.netQty')}>
+                  <WeightInput kg={spec.hazmat.netQtyKg ?? 0} onChange={(kg) => setSpec({ hazmat: { ...spec.hazmat!, netQtyKg: kg > 0 ? kg : undefined } })} unit={wUnit} aria-label={t('itemEd.netQty')} />
                 </Field>
               </div>
             )}
           </Section>
 
-          <Section title="Delivery">
+          <Section title={t('itemEd.delivery')}>
             <div className="grid grid-cols-2 gap-3">
-              <Field label="Stop" error={err('stop')}>
+              <Field label={t('table.col.stop')} error={err('stop')}>
                 <StopPicker value={draft.stopId} onChange={(stopId) => set({ stopId })} invalid={!!err('stop')} />
               </Field>
-              <Field label="Priority">
+              <Field label={t('itemEd.priority')}>
                 <SegmentedControl<LineDraft['priority']>
-                  label="Priority"
+                  label={t('itemEd.priority')}
                   size="sm"
                   value={draft.priority}
                   onChange={(priority) => set({ priority })}
                   options={[
-                    { value: 'normal', label: 'Normal' },
-                    { value: 'urgent', label: 'Urgent' },
+                    { value: 'normal', label: t('itemEd.prioNormal') },
+                    { value: 'urgent', label: t('itemEd.prioUrgent') },
                   ]}
                 />
               </Field>
             </div>
             <div className="grid grid-cols-2 items-end gap-3 sm:grid-cols-3">
-              <Toggle checked={!!draft.timeWindow} onChange={(on) => set({ timeWindow: on ? { from: '08:00', to: '12:00' } : undefined })} label="Time window" />
+              <Toggle checked={!!draft.timeWindow} onChange={(on) => set({ timeWindow: on ? { from: '08:00', to: '12:00' } : undefined })} label={t('itemEd.timeWindow')} />
               {draft.timeWindow && (
                 <>
-                  <Field label="From" error={err('timeWindow')}>
+                  <Field label={t('itemEd.from')} error={err('timeWindow')}>
                     <TextInput type="time" value={draft.timeWindow.from} onChange={(e) => set({ timeWindow: { ...draft.timeWindow!, from: e.target.value } })} />
                   </Field>
-                  <Field label="To">
+                  <Field label={t('common.to')}>
                     <TextInput type="time" value={draft.timeWindow.to} onChange={(e) => set({ timeWindow: { ...draft.timeWindow!, to: e.target.value } })} />
                   </Field>
                 </>
@@ -855,48 +884,56 @@ function ItemEditorForm({ request, initial }: { request: ItemEditorRequest; init
           <div className="grid grid-cols-2 gap-1.5">
             {bulk && material ? (
               <>
-                <Stat label={`Volume per ${unitWord}`} value={vol(material.volumeL, state, sys)} sub={draft.quantity > 1 ? `× ${draft.quantity} = ${vol(material.volumeL * draft.quantity, state, sys)}` : undefined} />
-                <Stat label={solid ? 'Bulk density' : 'Density'} value={formatMaterialDensity(material.densityKgPerL, state, sys)} />
-                <Stat label={`Weight per ${unitWord}`} value={matWeight(spec.weightKg, state, sys)} sub={draft.quantity > 1 ? `total ${matWeight(totalKg, state, sys)}` : undefined} />
+                <Stat label={t('itemEd.volPerUnit', { word: unitWord })} value={vol(material.volumeL, state, sys)} sub={draft.quantity > 1 ? `× ${draft.quantity} = ${vol(material.volumeL * draft.quantity, state, sys)}` : undefined} />
+                <Stat label={t(solid ? 'itemEd.bulkDensity' : 'itemEd.density')} value={formatMaterialDensity(material.densityKgPerL, state, sys)} />
+                <Stat label={locale === 'zh' ? `每${unitWord}重量` : `Weight per ${unitWord}`} value={matWeight(spec.weightKg, state, sys)} sub={draft.quantity > 1 ? t('itemEd.totalHint', { mass: matWeight(totalKg, state, sys) }) : undefined} />
                 {solid ? (
-                  <Stat label="Legal max per load" value={legal ? vol(legal.litres, state, sys) : '-'} sub={legal ? `${legal.vehicle} (${legal.limitedBy.toLowerCase()})` : 'no dump truck'} />
+                  <Stat
+                    label={t('itemEd.legalMaxLoad')}
+                    value={legal ? vol(legal.litres, state, sys) : '-'}
+                    sub={legal ? `${legal.vehicle} (${locale === 'zh' ? translateLimitLabel(legal.limitedBy, locale) : translateLimitLabel(legal.limitedBy, locale).toLowerCase()})` : t('itemEd.noDumpTruck')}
+                  />
                 ) : (
-                  <Stat label="Max fill" value={`${fillPct} %`} sub="of compartment capacity" />
+                  <Stat label={t('itemEd.maxFill')} value={`${fillPct} %`} sub={t('itemEd.ofCompCap')} />
                 )}
               </>
             ) : (
               <>
-                <Stat label="Volume" value={formatVolume(derived.volume, sys)} sub={draft.quantity > 1 ? `× ${draft.quantity} = ${formatVolume(derived.volume * draft.quantity, sys)}` : undefined} />
-                <Stat label="Density" value={Number.isFinite(derived.density) ? formatDensity(derived.density, sys) : '-'} />
-                <Stat label="Footprint" value={formatArea(derived.footprint, sys)} />
-                <Stat label="Loading metres" value={`${formatNumber(derived.ldm, 2)} ldm`} sub={draft.quantity > 1 ? `× ${draft.quantity} = ${formatNumber(derived.ldm * draft.quantity, 2)} ldm` : undefined} />
-                <Stat label="Weight" value={formatWeight(spec.weightKg, sys)} sub={draft.quantity > 1 ? `total ${formatWeight(totalKg, sys)}` : undefined} />
-                <Stat label="Forklift" value={spec.weightKg > plan.settings.forkliftCapacityKg ? 'Over capacity' : 'OK'} sub={`limit ${formatWeight(plan.settings.forkliftCapacityKg, sys)}`} />
+                <Stat label={t('itemEd.volume')} value={formatVolume(derived.volume, sys)} sub={draft.quantity > 1 ? `× ${draft.quantity} = ${formatVolume(derived.volume * draft.quantity, sys)}` : undefined} />
+                <Stat label={t('itemEd.density')} value={Number.isFinite(derived.density) ? formatDensity(derived.density, sys) : '-'} />
+                <Stat label={t('itemEd.footprint')} value={formatArea(derived.footprint, sys)} />
+                <Stat label={t('itemEd.loadingMetres')} value={`${formatNumber(derived.ldm, 2)} ldm`} sub={draft.quantity > 1 ? `× ${draft.quantity} = ${formatNumber(derived.ldm * draft.quantity, 2)} ldm` : undefined} />
+                <Stat label={t('table.col.weight')} value={formatWeight(spec.weightKg, sys)} sub={draft.quantity > 1 ? t('itemEd.totalHint', { mass: formatWeight(totalKg, sys) }) : undefined} />
+                <Stat label={t('itemEd.forklift')} value={t(spec.weightKg > plan.settings.forkliftCapacityKg ? 'itemEd.overCap' : 'common.ok')} sub={t('itemEd.forkliftLimit', { weight: formatWeight(plan.settings.forkliftCapacityKg, sys) })} />
               </>
             )}
           </div>
           <div className="flex flex-col gap-2.5 rounded-lg border border-line p-2.5">
             {bulk && solid ? (
               <>
-                <FitList title="Fits in · plan dump trucks" fits={derived.planFits} empty="No dump truck in this plan." />
-                <FitList title="Dump-truck presets" fits={derived.presetFits} empty="No dump-truck presets." />
+                <FitList title={t('itemEd.fitsPlanDump')} fits={derived.planFits} empty={t('itemEd.emptyPlanDump')} />
+                <FitList title={t('itemEd.presetDump')} fits={derived.presetFits} empty={t('itemEd.emptyPresetDump')} />
               </>
             ) : bulk ? (
               <>
-                <FitList title="Fits in · plan tankers" fits={derived.planFits} empty="No tanker in this plan." />
-                <FitList title="Tanker presets" fits={derived.presetFits} empty="No tanker presets." />
+                <FitList title={t('itemEd.fitsPlanTanker')} fits={derived.planFits} empty={t('itemEd.emptyPlanTanker')} />
+                <FitList title={t('itemEd.presetTanker')} fits={derived.presetFits} empty={t('itemEd.emptyPresetTanker')} />
               </>
             ) : (
               <>
-                <FitList title="Plan vehicles" fits={derived.planFits} empty="No box or flatbed vehicle in this plan." />
-                <FitList title="Vehicle presets" fits={derived.presetFits} empty="No vehicle presets." />
+                <FitList title={t('itemEd.fitsPlanBox')} fits={derived.planFits} empty={t('itemEd.emptyPlanBox')} />
+                <FitList title={t('itemEd.presetBox')} fits={derived.presetFits} empty={t('itemEd.emptyPresetBox')} />
               </>
             )}
           </div>
           <div className="rounded-lg border border-line p-2.5">
             <div className="mb-1 flex items-center gap-2 text-xs font-semibold text-ink-soft">
-              Checks
-              {issues.warnings.length > 0 && <Chip tone="warn">{issues.warnings.length} warning{issues.warnings.length === 1 ? '' : 's'}</Chip>}
+              {locale === 'zh' ? '校验检查' : 'Checks'}
+              {issues.warnings.length > 0 && (
+                <Chip tone="warn">
+                  {locale === 'zh' ? `${issues.warnings.length} 条警告` : `${issues.warnings.length} warning${issues.warnings.length === 1 ? '' : 's'}`}
+                </Chip>
+              )}
             </div>
             <IssueList issues={issues} />
           </div>

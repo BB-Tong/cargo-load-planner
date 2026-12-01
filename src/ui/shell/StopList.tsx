@@ -3,12 +3,13 @@ import { useMemo, useState, type FormEvent } from 'react';
 import { STOP_PALETTE } from '../../domain/colors';
 import { formatDistance, formatMass, KM_PER_MI } from '../../domain/units';
 import type { Customer, Stop, UnitSystem } from '../../domain/types';
+import { useI18n } from '../../i18n';
 import { useEvaluation, useUnitSystem } from '../../state/hooks';
 import { useStore } from '../../state/store';
 import { Button, IconButton } from '../common/Button';
 import { ColorDot } from '../common/Chip';
 import { inputClass, NumberInput } from '../common/fields';
-import { countLabel } from './shellFormat';
+import { countKindLabel } from './shellFormat';
 
 const DRAG_TYPE = 'application/x-stop-id';
 
@@ -28,6 +29,7 @@ function DistanceInput({ km, onChange, sys, label }: { km: number; onChange: (km
 }
 
 function StopEditor({ stop, customer, onDone }: { stop: Stop; customer: Customer | undefined; onDone: () => void }) {
+  const { t } = useI18n();
   const commit = useStore((s) => s.commit);
   const sys = useUnitSystem();
   const [name, setName] = useState(stop.name);
@@ -50,35 +52,35 @@ function StopEditor({ stop, customer, onDone }: { stop: Stop; customer: Customer
   };
   return (
     <form onSubmit={save} className="space-y-1.5 rounded-xl border border-line bg-canvas/70 p-2" onKeyDown={(e) => e.key === 'Escape' && (e.stopPropagation(), onDone())}>
-      <input aria-label="Stop name" className={`${inputClass} !h-8 text-xs`} value={name} onChange={(e) => setName(e.target.value)} autoFocus />
-      <input aria-label="Customer name" className={`${inputClass} !h-8 text-xs`} value={customerName} onChange={(e) => setCustomerName(e.target.value)} placeholder="Customer" />
+      <input aria-label={t('stops.stopNameAria')} className={`${inputClass} !h-8 text-xs`} value={name} onChange={(e) => setName(e.target.value)} autoFocus />
+      <input aria-label={t('stops.customerNameAria')} className={`${inputClass} !h-8 text-xs`} value={customerName} onChange={(e) => setCustomerName(e.target.value)} placeholder={t('stops.customerPlaceholder')} />
       <label className="flex items-center gap-2 text-[11px] text-muted">
-        <span className="shrink-0">From previous stop</span>
-        <DistanceInput km={km} onChange={setKm} sys={sys} label="Distance from the previous stop" />
+        <span className="shrink-0">{t('stops.fromPrev')}</span>
+        <DistanceInput km={km} onChange={setKm} sys={sys} label={t('stops.fromPrevAria')} />
       </label>
-      <div role="radiogroup" aria-label="Stop colour" className="flex flex-wrap items-center gap-1">
+      <div role="radiogroup" aria-label={t('stops.colorAria')} className="flex flex-wrap items-center gap-1">
         {STOP_PALETTE.map((c) => (
           <button
             key={c}
             type="button"
             role="radio"
             aria-checked={color.toLowerCase() === c.toLowerCase()}
-            aria-label={`Colour ${c}`}
+            aria-label={t('stops.colorOption', { color: c })}
             onClick={() => setColor(c)}
             className={`h-5 w-5 rounded-full border-2 focus-visible:outline-2 focus-visible:outline-accent ${color.toLowerCase() === c.toLowerCase() ? 'border-ink' : 'border-white'}`}
             style={{ background: c }}
           />
         ))}
-        <label className="relative h-5 w-5 cursor-pointer overflow-hidden rounded-full border border-line-strong" title="Custom colour" style={{ background: color }}>
-          <input type="color" aria-label="Custom colour" value={color} onChange={(e) => setColor(e.target.value)} className="absolute inset-0 cursor-pointer opacity-0" />
+        <label className="relative h-5 w-5 cursor-pointer overflow-hidden rounded-full border border-line-strong" title={t('stops.customColor')} style={{ background: color }}>
+          <input type="color" aria-label={t('stops.customColor')} value={color} onChange={(e) => setColor(e.target.value)} className="absolute inset-0 cursor-pointer opacity-0" />
         </label>
       </div>
       <div className="flex justify-end gap-1">
         <Button size="sm" variant="ghost" onClick={onDone}>
-          Cancel
+          {t('common.cancel')}
         </Button>
         <Button size="sm" variant="primary" type="submit" icon={<Check className="h-3.5 w-3.5" />}>
-          Save
+          {t('common.save')}
         </Button>
       </div>
     </form>
@@ -86,6 +88,7 @@ function StopEditor({ stop, customer, onDone }: { stop: Stop; customer: Customer
 }
 
 function AddStopForm({ onDone }: { onDone: () => void }) {
+  const { t } = useI18n();
   const addStop = useStore((s) => s.addStop);
   const sys = useUnitSystem();
   const [name, setName] = useState('');
@@ -102,18 +105,18 @@ function AddStopForm({ onDone }: { onDone: () => void }) {
         onDone();
       }}
     >
-      <input aria-label="New stop name" className={`${inputClass} !h-8 text-xs`} value={name} onChange={(e) => setName(e.target.value)} placeholder="Stop name or address" autoFocus />
-      <input aria-label="Customer" className={`${inputClass} !h-8 text-xs`} value={customerName} onChange={(e) => setCustomerName(e.target.value)} placeholder="Customer (existing or new)" />
+      <input aria-label={t('stops.newStopNameAria')} className={`${inputClass} !h-8 text-xs`} value={name} onChange={(e) => setName(e.target.value)} placeholder={t('stops.newStopPlaceholder')} autoFocus />
+      <input aria-label={t('stops.customerPlaceholder')} className={`${inputClass} !h-8 text-xs`} value={customerName} onChange={(e) => setCustomerName(e.target.value)} placeholder={t('stops.customerExistingNew')} />
       <label className="flex items-center gap-2 text-[11px] text-muted">
-        <span className="shrink-0">From previous stop</span>
-        <DistanceInput km={km} onChange={setKm} sys={sys} label="Distance from the previous stop" />
+        <span className="shrink-0">{t('stops.fromPrev')}</span>
+        <DistanceInput km={km} onChange={setKm} sys={sys} label={t('stops.fromPrevAria')} />
       </label>
       <div className="flex justify-end gap-1">
         <Button size="sm" variant="ghost" onClick={onDone}>
-          Cancel
+          {t('common.cancel')}
         </Button>
         <Button size="sm" variant="primary" type="submit" disabled={!name.trim()}>
-          Add stop
+          {t('stops.addStop')}
         </Button>
       </div>
     </form>
@@ -122,6 +125,7 @@ function AddStopForm({ onDone }: { onDone: () => void }) {
 
 /** The empty drive back to the depot after the last stop (counted in the fuel estimate). */
 function ReturnLeg() {
+  const { t } = useI18n();
   const sys = useUnitSystem();
   const returnKm = useStore((s) => s.plan.meta.returnKm);
   const updateMeta = useStore((s) => s.updateMeta);
@@ -138,9 +142,9 @@ function ReturnLeg() {
           setEditing(false);
         }}
       >
-        <span className="shrink-0 text-[11px] text-muted">Back to depot</span>
-        <DistanceInput km={km} onChange={setKm} sys={sys} label="Return distance to the depot" />
-        <IconButton label="Save return distance" size="sm" variant="primary" type="submit" className="!h-8 !w-8 shrink-0">
+        <span className="shrink-0 text-[11px] text-muted">{t('stops.backToDepot')}</span>
+        <DistanceInput km={km} onChange={setKm} sys={sys} label={t('stops.backToDepotAria')} />
+        <IconButton label={t('stops.saveReturn')} size="sm" variant="primary" type="submit" className="!h-8 !w-8 shrink-0">
           <Check className="h-3.5 w-3.5" />
         </IconButton>
       </form>
@@ -148,9 +152,11 @@ function ReturnLeg() {
   return (
     <div className="group flex items-center gap-1.5 rounded-lg px-1 py-1.5 text-muted hover:bg-black/[0.03]">
       <CornerDownLeft className="h-3.5 w-3.5 shrink-0" aria-hidden />
-      <span className="flex-1 text-[11px]">Back to depot{returnKm > 0 ? ` · ${formatDistance(returnKm, sys)}` : ' · not counted'}</span>
+      <span className="flex-1 text-[11px]">
+        {t('stops.backToDepot')} · {returnKm > 0 ? formatDistance(returnKm, sys) : t('stops.notCounted')}
+      </span>
       <IconButton
-        label="Edit return distance"
+        label={t('stops.editReturn')}
         size="sm"
         className="!h-6 !w-6 opacity-0 transition-opacity group-focus-within:opacity-100 group-hover:opacity-100"
         onClick={() => {
@@ -166,6 +172,7 @@ function ReturnLeg() {
 
 /** Delivery stops in route order: drag (or arrow buttons) to reorder, inline edit of name and colour, add/remove. */
 export function StopList() {
+  const { locale, t } = useI18n();
   const sys = useUnitSystem();
   const evaluation = useEvaluation();
   const plan = evaluation.plan;
@@ -182,11 +189,11 @@ export function StopList() {
   const totals = useMemo(() => {
     const m = new Map<string, { units: number; placed: number; kg: number }>();
     for (const u of evaluation.units) {
-      const t = m.get(u.stopId) ?? { units: 0, placed: 0, kg: 0 };
-      t.units += 1;
-      t.kg += u.spec.weightKg;
-      if (plan.placements[u.id]) t.placed += 1;
-      m.set(u.stopId, t);
+      const tot = m.get(u.stopId) ?? { units: 0, placed: 0, kg: 0 };
+      tot.units += 1;
+      tot.kg += u.spec.weightKg;
+      if (plan.placements[u.id]) tot.placed += 1;
+      m.set(u.stopId, tot);
     }
     return m;
   }, [evaluation.units, plan.placements]);
@@ -210,10 +217,10 @@ export function StopList() {
 
   return (
     <div>
-      <ol className="space-y-0.5" aria-label="Delivery stops in route order" onDragLeave={(e) => !e.currentTarget.contains(e.relatedTarget as Node) && setDropIndex(null)}>
+      <ol className="space-y-0.5" aria-label={t('stops.aria')} onDragLeave={(e) => !e.currentTarget.contains(e.relatedTarget as Node) && setDropIndex(null)}>
         {stops.map((stop, i) => {
           const customer = customers.get(stop.customerId);
-          const t = totals.get(stop.id);
+          const tot = totals.get(stop.id);
           if (editing === stop.id)
             return (
               <li key={stop.id}>
@@ -255,26 +262,26 @@ export function StopList() {
                   {customer?.name ?? stop.name}
                 </span>
                 <span className="num block truncate text-[11px] text-muted" title={stop.name}>
-                  {t ? `${t.placed === t.units ? countLabel(t.units, 'unit') : `${t.placed}/${countLabel(t.units, 'unit')}`} · ${formatMass(t.kg, sys)}` : 'no items'}
+                  {tot ? `${tot.placed === tot.units ? countKindLabel(tot.units, 'unit', locale) : `${tot.placed}/${countKindLabel(tot.units, 'unit', locale)}`} · ${formatMass(tot.kg, sys)}` : t('stops.noItems')}
                   {(stop.distanceKm ?? 0) > 0 && ` · ${formatDistance(stop.distanceKm ?? 0, sys)}`}
                 </span>
               </span>
               <span className="absolute right-1 top-1/2 flex -translate-y-1/2 rounded-md bg-card opacity-0 shadow-sm ring-1 ring-line transition-opacity group-focus-within:opacity-100 group-hover:opacity-100">
-                <IconButton label={`Move ${stop.name} earlier`} size="sm" className="!h-6 !w-6" disabled={i === 0} onClick={() => move(i, i - 1)}>
+                <IconButton label={t('stops.moveEarlier', { name: stop.name })} size="sm" className="!h-6 !w-6" disabled={i === 0} onClick={() => move(i, i - 1)}>
                   <ArrowUp className="h-3 w-3" />
                 </IconButton>
-                <IconButton label={`Move ${stop.name} later`} size="sm" className="!h-6 !w-6" disabled={i === stops.length - 1} onClick={() => move(i, i + 1)}>
+                <IconButton label={t('stops.moveLater', { name: stop.name })} size="sm" className="!h-6 !w-6" disabled={i === stops.length - 1} onClick={() => move(i, i + 1)}>
                   <ArrowDown className="h-3 w-3" />
                 </IconButton>
-                <IconButton label={`Edit ${stop.name}`} size="sm" className="!h-6 !w-6" onClick={() => setEditing(stop.id)}>
+                <IconButton label={t('stops.editStop', { name: stop.name })} size="sm" className="!h-6 !w-6" onClick={() => setEditing(stop.id)}>
                   <Pencil className="h-3 w-3" />
                 </IconButton>
                 <IconButton
-                  label={`Remove ${stop.name}`}
+                  label={t('stops.removeStop', { name: stop.name })}
                   size="sm"
                   className="!h-6 !w-6"
                   onClick={() => {
-                    if (!removeStop(stop.id)) toast(`${stop.name} still has items; move or delete them first`, 'error');
+                    if (!removeStop(stop.id)) toast(t('stops.stillHasItems', { name: stop.name }), 'error');
                   }}
                 >
                   <Trash2 className="h-3 w-3" />
@@ -289,11 +296,11 @@ export function StopList() {
         <AddStopForm onDone={() => setAdding(false)} />
       ) : (
         <Button size="sm" variant="ghost" className="mt-1" icon={<Plus className="h-3.5 w-3.5" />} onClick={() => setAdding(true)}>
-          Add stop
+          {t('stops.addStop')}
         </Button>
       )}
       {stops.length === 0 && !adding && (
-        <p className="mt-1 text-[11px] text-muted">No stops yet. Add the first delivery stop.</p>
+        <p className="mt-1 text-[11px] text-muted">{t('stops.emptyHint')}</p>
       )}
     </div>
   );

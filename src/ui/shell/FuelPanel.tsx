@@ -3,6 +3,8 @@ import type { ReactNode } from 'react';
 import type { UnitSystem } from '../../domain/types';
 import { formatConsumption, formatLitres, formatMass, formatMoney, formatNumber, formatPercent, KM_PER_MI, L_PER_US_GAL, lPer100kmToMpg } from '../../domain/units';
 import type { FuelEstimate } from '../../physics/fuel';
+import { useI18n, type Locale } from '../../i18n';
+import { translateFuelLegLabel } from '../../i18n/domain';
 import { useUnitSystem } from '../../state/hooks';
 import { useStore } from '../../state/store';
 import { Chip } from '../common/Chip';
@@ -20,16 +22,19 @@ function Tile({ label, value, sub, tone }: { label: string; value: ReactNode; su
 }
 
 const SPLIT = [
-  { key: 'drivingL', label: 'Driving', className: 'bg-accent' },
-  { key: 'reeferL', label: 'Reefer', className: 'bg-info' },
-  { key: 'idleL', label: 'Idling', className: 'bg-ink-soft' },
+  { key: 'drivingL', labelKey: 'fuel.driving', className: 'bg-accent' },
+  { key: 'reeferL', labelKey: 'fuel.reefer', className: 'bg-info' },
+  { key: 'idleL', labelKey: 'fuel.idling', className: 'bg-ink-soft' },
 ] as const;
 
 const KG_PER_SHORT_TON = 907.18474;
 
 /** Freight efficiency: metric "3.12 L per 100 t·km", imperial "512 ton-mi/gal" (US short tons). */
-function freightEfficiency(f: FuelEstimate, sys: UnitSystem): string {
-  if (sys === 'metric') return `${formatNumber(f.lPer100Tkm, 2)} L per 100 t·km`;
+function freightEfficiency(f: FuelEstimate, sys: UnitSystem, locale: Locale): string {
+  if (sys === 'metric') {
+    const val = formatNumber(f.lPer100Tkm, 2);
+    return locale === 'en' ? `${val} L per 100 t·km` : `${val} L / 100 t·km`;
+  }
   const tonMiles = (f.tonneKm * (1000 / KG_PER_SHORT_TON)) / KM_PER_MI;
   return `${formatNumber(tonMiles / (f.drivingL / L_PER_US_GAL), 0)} ton-mi/gal`;
 }
@@ -39,6 +44,7 @@ function freightEfficiency(f: FuelEstimate, sys: UnitSystem): string {
  * split and every leg with the cargo still aboard. The leg driven next is highlighted during the unload view.
  */
 export function FuelPanel({ shown }: { shown: ShownState }) {
+  const { locale, t } = useI18n();
   const sys = useUnitSystem();
   const currency = useStore((s) => s.plan.settings.currency);
   const openDialog = useStore((s) => s.openDialog);
@@ -50,31 +56,31 @@ export function FuelPanel({ shown }: { shown: ShownState }) {
   const actions = (
     <div className="mt-2.5 flex flex-wrap gap-x-3 gap-y-1 text-[11px]">
       <button type="button" className="inline-flex items-center gap-1 text-ink-soft hover:text-ink" onClick={() => openDialog('vehicleEditor', { mode: 'edit', vehicleId: v.id })}>
-        <Pencil className="h-3 w-3" /> Vehicle consumption
+        <Pencil className="h-3 w-3" /> {t('fuel.vehicleConsumption')}
       </button>
       <button type="button" className="inline-flex items-center gap-1 text-ink-soft hover:text-ink" onClick={() => openDialog('settings', true)}>
-        <Settings2 className="h-3 w-3" /> Price, CO₂ and timing
+        <Settings2 className="h-3 w-3" /> {t('fuel.priceCo2Timing')}
       </button>
     </div>
   );
 
   let body: ReactNode;
   if (!f.legs.length) {
-    body = <p className="text-xs text-muted">No cargo aboard, so this vehicle stays at the depot.</p>;
+    body = <p className="text-xs text-muted">{t('fuel.noCargo')}</p>;
   } else if (f.km <= 0) {
-    body = <p className="text-xs text-muted">Add the distance of each leg (edit a stop in the sidebar) to estimate fuel for this route.</p>;
+    body = <p className="text-xs text-muted">{t('fuel.noDistance')}</p>;
   } else {
     const parts = SPLIT.filter((p) => f[p.key] > 0.005);
     body = (
       <>
         <div className="grid grid-cols-2 gap-1.5">
-          <Tile label="Fuel" value={formatLitres(f.totalL, sys)} sub={formatMoney(f.cost, currency)} />
-          <Tile label="Average" value={formatConsumption(f.avgLPer100km, sys)} sub={f.tonneKm > 0 ? freightEfficiency(f, sys) : undefined} />
-          <Tile label="CO₂" value={formatMass(f.co2Kg, sys)} sub={`${formatNumber(f.hours, 1)} h on the road`} />
+          <Tile label={t('fuel.fuel')} value={formatLitres(f.totalL, sys)} sub={formatMoney(f.cost, currency)} />
+          <Tile label={t('fuel.average')} value={formatConsumption(f.avgLPer100km, sys)} sub={f.tonneKm > 0 ? freightEfficiency(f, sys, locale) : undefined} />
+          <Tile label={t('fuel.co2')} value={formatMass(f.co2Kg, sys)} sub={t('fuel.hoursOnRoad', { hours: formatNumber(f.hours, 1) })} />
           <Tile
-            label="Tank"
+            label={t('fuel.tank')}
             value={formatPercent(f.tankShare)}
-            sub={f.tankShare > 1 ? 'refuel on the way' : `of ${formatLitres(v.fuel.tankL, sys, 0)}`}
+            sub={f.tankShare > 1 ? t('fuel.refuel') : t('fuel.ofTank', { vol: formatLitres(v.fuel.tankL, sys, 0) })}
             tone={f.tankShare > 1 ? 'bad' : undefined}
           />
         </div>
@@ -89,7 +95,7 @@ export function FuelPanel({ shown }: { shown: ShownState }) {
             {parts.map((p) => (
               <li key={p.key} className="inline-flex items-center gap-1">
                 <span className={`h-2 w-2 rounded-full ${p.className}`} aria-hidden />
-                {p.label} <span className="num font-mono text-[10.5px] text-ink">{formatLitres(f[p.key], sys)}</span>
+                {t(p.labelKey)} <span className="num font-mono text-[10.5px] text-ink">{formatLitres(f[p.key], sys)}</span>
               </li>
             ))}
           </ul>
@@ -98,21 +104,21 @@ export function FuelPanel({ shown }: { shown: ShownState }) {
         <table className="mt-3 w-full text-[11px]">
           <thead>
             <tr className="text-left text-[10px] uppercase tracking-wide text-muted">
-              <th className="py-1 pr-1 font-semibold">Leg</th>
+              <th className="py-1 pr-1 font-semibold">{t('fuel.colLeg')}</th>
               <th className="px-1 py-1 text-right font-semibold">{sys === 'metric' ? 'km' : 'mi'}</th>
-              <th className="px-1 py-1 text-right font-semibold">Load</th>
+              <th className="px-1 py-1 text-right font-semibold">{t('fuel.colLoad')}</th>
               <th className="px-1 py-1 text-right font-semibold">{sys === 'metric' ? 'L/100' : 'mpg'}</th>
-              <th className="py-1 pl-1 text-right font-semibold">Fuel</th>
+              <th className="py-1 pl-1 text-right font-semibold">{t('fuel.colFuel')}</th>
             </tr>
           </thead>
           <tbody>
             {f.legs.map((leg) => (
               <tr key={leg.label} className={`border-t border-line/70 ${next && leg.label.startsWith(next) ? 'bg-accent-soft/70' : ''}`}>
                 <td className="whitespace-nowrap py-1 pr-1 text-ink">
-                  {leg.label}
+                  {translateFuelLegLabel(leg.label, locale)}
                   {leg.cold && (
-                    <Chip tone="info" className="ml-1 !px-1 !py-0 !text-[9px]" title="Reefer running">
-                      Reefer
+                    <Chip tone="info" className="ml-1 !px-1 !py-0 !text-[9px]" title={t('fuel.reeferRunning')}>
+                      {t('fuel.reefer')}
                     </Chip>
                   )}
                 </td>
@@ -125,14 +131,14 @@ export function FuelPanel({ shown }: { shown: ShownState }) {
           </tbody>
         </table>
         <p className="mt-1.5 text-[11px] text-muted">
-          {formatConsumption(v.fuel.emptyLPer100km, sys)} empty → {formatConsumption(v.fuel.fullLPer100km, sys)} at full payload; each leg uses the cargo still aboard.
+          {t('fuel.footnote', { empty: formatConsumption(v.fuel.emptyLPer100km, sys), full: formatConsumption(v.fuel.fullLPer100km, sys) })}
         </p>
       </>
     );
   }
 
   return (
-    <Section title="Fuel & emissions" icon={<Fuel />} right={<Chip>Estimate</Chip>}>
+    <Section title={t('fuel.title')} icon={<Fuel />} right={<Chip>{t('fuel.estimate')}</Chip>}>
       {body}
       {actions}
     </Section>

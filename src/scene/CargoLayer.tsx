@@ -18,6 +18,7 @@ import { hazmatColor } from '../domain/colors';
 import { footprintOverlap, type Box } from '../domain/geometry';
 import type { CargoUnit, Customer, Id, Orientation, Stop, UnitSystem } from '../domain/types';
 import { formatDims, formatWeight } from '../domain/units';
+import { useI18n } from '../i18n';
 import { boxToThree, setThree, toThree } from './coords';
 import { GOODS_FILM, GOODS_SOLID, GOODS_TAG, goodsModelFor, useRetainGoods } from './goods/cache';
 import type { GoodsModel } from './goods/model';
@@ -431,6 +432,7 @@ export const CargoLayer = memo(function CargoLayer(props: CargoLayerProps) {
 });
 
 function UnitTooltip({ item, items, stops, customers, units }: { item: CargoItem; items: CargoItem[]; stops: Stop[]; customers: Customer[]; units: UnitSystem }) {
+  const { t } = useI18n();
   const { spec } = item.unit;
   const b = item.box;
   const stop = stops.find((s) => s.id === item.unit.stopId);
@@ -440,10 +442,10 @@ function UnitTooltip({ item, items, stops, customers, units }: { item: CargoItem
     if (other !== item && other.box.min.z >= b.max.z - 0.02 && footprintOverlap(other.box, b) > 1e-4) onTop += other.unit.spec.weightKg;
   }
   const loadLine = spec.fragile
-    ? `${formatWeight(onTop, units)} · fragile, nothing on top`
+    ? t('scene.tipFragile', { weight: formatWeight(onTop, units) })
     : spec.stackable
       ? `${formatWeight(onTop, units)} / ${formatWeight(spec.maxLoadOnTopKg, units)}`
-      : `${formatWeight(onTop, units)} · not stackable`;
+      : t('scene.tipNotStackable', { weight: formatWeight(onTop, units) });
   return (
     <SceneLabel position={toThree((b.min.x + b.max.x) / 2, (b.min.y + b.max.y) / 2, b.max.z + 0.1)} zIndex={40}>
       <div className="w-max max-w-64 -translate-x-1/2 -translate-y-full rounded-lg border border-line bg-card/95 px-2.5 py-2 text-xs shadow-card">
@@ -452,19 +454,19 @@ function UnitTooltip({ item, items, stops, customers, units }: { item: CargoItem
           <span className="truncate">{spec.name}</span>
         </div>
         <dl className="grid grid-cols-[auto_1fr] gap-x-2 gap-y-0.5 text-muted">
-          <dt>Dims</dt>
+          <dt>{t('table.col.dims')}</dt>
           <dd className="num font-mono text-ink-soft">{formatDims(spec.dims, units)}</dd>
-          <dt>Weight</dt>
+          <dt>{t('table.col.weight')}</dt>
           <dd className="num font-mono text-ink-soft">{formatWeight(spec.weightKg, units)}</dd>
-          <dt>Stop</dt>
-          <dd className="text-ink-soft">{stop ? `${stop.sequence} · ${customer?.name ?? stop.name}` : 'No stop'}</dd>
-          <dt>Load on top</dt>
+          <dt>{t('table.col.stop')}</dt>
+          <dd className="text-ink-soft">{stop ? `${stop.sequence} · ${customer?.name ?? stop.name}` : t('scene.tipNoStop')}</dd>
+          <dt>{t('scene.tipLoadOnTop')}</dt>
           <dd className="num font-mono text-ink-soft">{loadLine}</dd>
           {spec.hazmat && (
             <>
-              <dt>Hazmat</dt>
+              <dt>{t('table.col.hazmat')}</dt>
               <dd className="text-ink-soft">
-                {spec.hazmat.unNumber} · class {spec.hazmat.hazClass}
+                {t('scene.tipClass', { un: spec.hazmat.unNumber, cls: spec.hazmat.hazClass })}
               </dd>
             </>
           )}

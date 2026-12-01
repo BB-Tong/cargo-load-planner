@@ -5,6 +5,8 @@ import { hazmatColor, heatColor } from '../domain/colors';
 import type { CargoUnit, Customer, Id, Stop, Compartment, UnitSystem, Vehicle } from '../domain/types';
 import { materialColor } from '../domain/materials';
 import { formatMaterialDensity, formatLitres, formatMass, formatPercent } from '../domain/units';
+import { getLocale, t, useI18n } from '../i18n';
+import { materialName } from '../i18n/domain';
 import { validateMove } from '../rules';
 import type { LoadStep } from '../sim/sequence';
 import { useStore } from '../state/store';
@@ -272,11 +274,17 @@ export const TankLayer = memo(function TankLayer(props: TankLayerProps) {
         if (s.unitId) store.select([s.unitId], s.additive ? 'toggle' : 'replace');
         else if (!s.additive) store.select([]);
       } else if (s.unitId) {
-        const t = targetRef.current;
-        const label = compartments.find((c) => c.id === t?.compartmentId)?.label;
-        if (t && t.compartmentId !== s.compartmentId) {
-          if (t.ok) store.assignCompartment(s.unitId, vehicle.id, t.compartmentId);
-          else store.toast(`Can't move to ${label}: ${t.reason || 'blocked'}`, 'error');
+        const hoveredTarget = targetRef.current;
+        const label = compartments.find((c) => c.id === hoveredTarget?.compartmentId)?.label;
+        if (hoveredTarget && hoveredTarget.compartmentId !== s.compartmentId) {
+          if (hoveredTarget.ok) store.assignCompartment(s.unitId, vehicle.id, hoveredTarget.compartmentId);
+          else {
+            const locale = getLocale();
+            store.toast(
+              t('scene.dragCantMoveComp', { label: label ?? '', reason: hoveredTarget.reason || t('scene.dragBlocked', undefined, locale) }, locale),
+              'error',
+            );
+          }
         }
         store.select([s.unitId], 'replace');
       }
@@ -448,13 +456,14 @@ function LoadingArm({ vehicle, compartment, dockX }: { vehicle: Vehicle; compart
 }
 
 function CompartmentTooltip({ compartment: c, fill: f, vehicle, stops, customers, units }: { compartment: Compartment; fill: TankFill | null } & TankLayerProps) {
+  const { t, locale } = useI18n();
   const { w, h } = vehicle.cargo;
   const pos = toThree((c.fromX + c.toX) / 2, w / 2, h + 0.4);
   if (!f) {
     return (
       <SceneLabel position={pos} zIndex={40}>
         <div className="num w-max -translate-x-1/2 -translate-y-full rounded-lg border border-line bg-card/95 px-2.5 py-1.5 font-mono text-xs text-ink-soft shadow-card">
-          {c.label} · empty · {formatLitres(c.capacityL, units, 0)}
+          {t('scene.tipTankEmpty', { label: c.label, cap: formatLitres(c.capacityL, units, 0) })}
         </div>
       </SceneLabel>
     );
@@ -463,37 +472,38 @@ function CompartmentTooltip({ compartment: c, fill: f, vehicle, stops, customers
   const liquid = spec.material;
   const stop = stops.find((s) => s.id === f.unit.stopId);
   const customer = customers.find((x) => x.id === stop?.customerId);
+  const titleName = liquid ? materialName(liquid.materialId, liquid.name, locale) : spec.name;
   return (
     <SceneLabel position={pos} zIndex={40}>
       <div className="w-max max-w-64 -translate-x-1/2 -translate-y-full rounded-lg border border-line bg-card/95 px-2.5 py-2 text-xs shadow-card">
         <div className="mb-1 flex items-center gap-1.5 font-semibold text-ink">
           <span className="inline-block h-2.5 w-2.5 shrink-0 rounded-full" style={{ background: materialColor(liquid?.materialId ?? 'custom') }} />
           <span className="truncate">
-            {c.label} · {liquid?.name ?? spec.name}
+            {c.label} · {titleName}
           </span>
         </div>
         <dl className="grid grid-cols-[auto_1fr] gap-x-2 gap-y-0.5 text-muted">
-          <dt>Volume</dt>
+          <dt>{t('itemEd.volume')}</dt>
           <dd className="num font-mono text-ink-soft">
             {formatLitres(liquid?.volumeL ?? 0, units, 0)} / {formatLitres(c.capacityL, units, 0)}
           </dd>
-          <dt>Fill</dt>
+          <dt>{locale === 'zh' ? '充装率' : 'Fill'}</dt>
           <dd className="num font-mono text-ink-soft">{formatPercent(f.fill)}</dd>
-          <dt>Weight</dt>
+          <dt>{t('table.col.weight')}</dt>
           <dd className="num font-mono text-ink-soft">{formatMass(spec.weightKg, units)}</dd>
           {liquid && (
             <>
-              <dt>Density</dt>
+              <dt>{t('itemEd.density')}</dt>
               <dd className="num font-mono text-ink-soft">{formatMaterialDensity(liquid.densityKgPerL, liquid.state, units)}</dd>
             </>
           )}
-          <dt>Stop</dt>
-          <dd className="text-ink-soft">{stop ? `${stop.sequence} · ${customer?.name ?? stop.name}` : 'No stop'}</dd>
+          <dt>{t('table.col.stop')}</dt>
+          <dd className="text-ink-soft">{stop ? `${stop.sequence} · ${customer?.name ?? stop.name}` : t('scene.tipNoStop')}</dd>
           {spec.hazmat && (
             <>
-              <dt>Hazmat</dt>
+              <dt>{t('table.col.hazmat')}</dt>
               <dd className="text-ink-soft">
-                {spec.hazmat.unNumber} · class {spec.hazmat.hazClass}
+                {t('scene.tipClass', { un: spec.hazmat.unNumber, cls: spec.hazmat.hazClass })}
               </dd>
             </>
           )}

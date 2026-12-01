@@ -3,6 +3,7 @@
  * annealing for axle loads at every stage, LIFO, COG window, lateral balance and stack quality,
  * a Web Worker client, single-unit placement and fleet proposals.
  */
+import { t } from '../i18n';
 import type { OptimiseRequest, OptimiseResult, WorkerMessage } from './types';
 
 export { optimise } from './optimise';
@@ -33,7 +34,7 @@ export function runOptimiseInWorker(req: OptimiseRequest, onProgress?: (fraction
   };
   worker.onerror = (e: ErrorEvent) => {
     e.preventDefault();
-    settle(() => reject(new Error(e.message || 'The optimiser failed')));
+    settle(() => reject(new Error(e.message || t('pack.workerFailed'))));
   };
   worker.postMessage(req);
   return { promise, cancel: () => settle(() => reject(new Error('cancelled'))) };

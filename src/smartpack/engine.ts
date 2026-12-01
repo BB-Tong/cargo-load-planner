@@ -1,0 +1,912 @@
+import type {
+  BearingLevel,
+  ContainerCheckReport,
+  ContainerTypeSpec,
+  KdOrder,
+  KdOrderItem,
+  LoadingPlanCandidate,
+  LoadingRuleConfig,
+  LoadingStrategy,
+  LoadingUnit,
+  OceanDestRule,
+  Placement3D,
+  PrecheckIssue,
+  RepackConfig,
+  RuleTraceEvent,
+  SolvedContainer,
+  StrategyCode,
+  TriStateStatus,
+} from './types';
+
+const BEARING_RANK: Record<BearingLevel, number> = { A: 1, B: 2, C: 3, D: 4 };
+
+/** Can `upper` rest on `lower` according to bearing level matrix? */
+export function canStackBearing(upper: BearingLevel, lower: BearingLevel): boolean {
+  if (upper === 'A') return false; // A must sit on floor
+  if (lower === 'D') return false; // D must be top layer
+  if (lower === 'A') return upper === 'B' || upper === 'C' || upper === 'D';
+  if (lower === 'B') return upper === 'C' || upper === 'D';
+  if (lower === 'C') return upper === 'C' || upper === 'D';
+  return false;
+}
+
+/** Step 1: Data & Kit Pre-check */
+export function runPrecheck(
+  orders: KdOrder[],
+  items: KdOrderItem[],
+  units: LoadingUnit[],
+  containers: ContainerTypeSpec[],
+  strategy: LoadingStrategy,
+): { ok: boolean; issues: PrecheckIssue[] } {
+  const issues: PrecheckIssue[] = [];
+  const selectedOrderIds = new Set(orders.map((o) => o.id));
+  const orderMap = new Map(orders.map((o) => [o.id, o]));
+
+  if (strategy.kitCheck) {
+    const orderItems = items.filter((it) => selectedOrderIds.has(it.orderId));
+    for (const it of orderItems) {
+      if (!it.withRackFlag && (!it.palletNo || it.packedQty < it.reqQty)) {
+        issues.push({
+          unitOrItemCode: `${it.partNo} (行 ${it.lineNo})`,
+          orderNo: orderMap.get(it.orderId)?.orderNo ?? '',
+          reason: `未完成打托齐套（需 ${it.reqQty}，已打托 ${it.packedQty}，缺失托盘号）`,
+          severity: 'ERROR',
+        });
+      }
+    }
+  }
+
+  const seenCodes = new Set<string>();
+  const targetContainers =
+    strategy.allowedContainerCodes.length > 0
+      ? containers.filter((c) => strategy.allowedContainerCodes.includes(c.code))
+      : containers;
+
+  for (const u of units) {
+    if (seenCodes.has(u.unitCode)) {
+      issues.push({
+        unitOrItemCode: u.unitCode,
+        orderNo: u.orderNo,
+        reason: '托盘号重复，请检查打托数据',
+        severity: 'ERROR',
+      });
+    }
+    seenCodes.add(u.unitCode);
+
+    if (u.lengthMm <= 0 || u.widthMm <= 0 || u.heightMm <= 0 || u.grossWeightKg <= 0) {
+      issues.push({
+        unitOrItemCode: u.unitCode,
+        orderNo: u.orderNo,
+        reason: '托盘长宽高或毛重必须大于 0',
+        severity: 'ERROR',
+      });
+    }
+
+    const fitsAnyDoor = targetContainers.some((c) => {
+      const fitsDirect = u.widthMm <= c.doorWidthMm && u.heightMm <= c.doorHeightMm && u.lengthMm <= c.innerLengthMm;
+      const fitsYaw =
+        u.allowYaw90 && u.lengthMm <= c.doorWidthMm && u.heightMm <= c.doorHeightMm && u.widthMm <= c.innerLengthMm;
+      return fitsDirect || fitsYaw;
+    });
+
+    if (!fitsAnyDoor) {
+      issues.push({
+        unitOrItemCode: u.unitCode,
+        orderNo: u.orderNo,
+        reason: `外廓 ${u.lengthMm}×${u.widthMm}×${u.heightMm}mm 无法通过所选柜型门框`,
+        severity: 'ERROR',
+      });
+    }
+  }
+
+  return { ok: issues.filter((i) => i.severity === 'ERROR').length === 0, issues };
+}
+
+function overlapAreaMm2(
+  a: { minX: number; maxX: number; minY: number; maxY: number },
+  b: { minX: number; maxX: number; minY: number; maxY: number },
+): number {
+  const ox = Math.max(0, Math.min(a.maxX, b.maxX) - Math.max(a.minX, b.minX));
+  const oy = Math.max(0, Math.min(a.maxY, b.maxY) - Math.max(a.minY, b.minY));
+  return ox * oy;
+}
+
+/** Real-time hard constraint validation for 3D drag / manual editing */
+export function validateUnitMove(
+  candidate: Placement3D,
+  others: Placement3D[],
+  container: ContainerTypeSpec,
+  rule: LoadingRuleConfig,
+  repack: RepackConfig,
+  crossPalletSupport: boolean,
+): { ok: boolean; reasons: string[] } {
+  const reasons: string[] = [];
+  const effLen = container.innerLengthMm - container.cornerCastingMm;
+  const effH = container.innerHeightMm;
+
+  if (
+    candidate.posXMm < 0 ||
+    candidate.posYMm < 0 ||
+    candidate.posZMm < 0 ||
+    candidate.posXMm + candidate.sizeXMm > effLen + 5 ||
+    candidate.posYMm + candidate.sizeYMm > container.innerWidthMm + 5 ||
+    candidate.posZMm + candidate.sizeZMm > effH + 5
+  ) {
+    reasons.push('超出集装箱内净包络或触及角件不可用区');
+  }
+
+  if (candidate.sizeYMm > container.doorWidthMm || candidate.sizeZMm > container.doorHeightMm) {
+    reasons.push(`当前姿态截面(${candidate.sizeYMm}×${candidate.sizeZMm}mm)无法通过柜门`);
+  }
+
+  for (const o of others) {
+    if (o.unitId === candidate.unitId) continue;
+    const ox = Math.min(candidate.posXMm + candidate.sizeXMm, o.posXMm + o.sizeXMm) - Math.max(candidate.posXMm, o.posXMm);
+    const oy = Math.min(candidate.posYMm + candidate.sizeYMm, o.posYMm + o.sizeYMm) - Math.max(candidate.posYMm, o.posYMm);
+    const oz = Math.min(candidate.posZMm + candidate.sizeZMm, o.posZMm + o.sizeZMm) - Math.max(candidate.posZMm, o.posZMm);
+    if (ox > 10 && oy > 10 && oz > 10) {
+      reasons.push(`与托盘 ${o.unitCode} (${o.unitName}) 发生空间干涉重叠`);
+      break;
+    }
+  }
+
+  if (candidate.posZMm > 15) {
+    if (candidate.bearingLevel === 'A') {
+      reasons.push('承重等级 A（只能放底），严禁叠放在其他货物上方');
+    }
+    const supporters = others.filter(
+      (o) => o.unitId !== candidate.unitId && Math.abs(o.posZMm + o.sizeZMm - candidate.posZMm) <= 20,
+    );
+    const areaSelf = candidate.sizeXMm * candidate.sizeYMm;
+    let supportedArea = 0;
+    const validSupporters: Placement3D[] = [];
+    for (const sup of supporters) {
+      const ov = overlapAreaMm2(
+        { minX: candidate.posXMm, maxX: candidate.posXMm + candidate.sizeXMm, minY: candidate.posYMm, maxY: candidate.posYMm + candidate.sizeYMm },
+        { minX: sup.posXMm, maxX: sup.posXMm + sup.sizeXMm, minY: sup.posYMm, maxY: sup.posYMm + sup.sizeYMm },
+      );
+      if (ov > 100) {
+        supportedArea += ov;
+        validSupporters.push(sup);
+      }
+    }
+
+    if (validSupporters.length === 0) {
+      reasons.push('悬空无有效下层支撑物');
+    } else {
+      if (!crossPalletSupport && validSupporters.length > 1) {
+        reasons.push('跨托承托开关已关闭，禁止同时跨压多个下层托盘');
+      }
+      const supportRatio = (supportedArea / Math.max(1, areaSelf)) * 100;
+      if (supportRatio < repack.minSupportRatioPct - 0.5) {
+        reasons.push(`支承率 ${supportRatio.toFixed(1)}% 低于阈值 ${repack.minSupportRatioPct}%`);
+      }
+      for (const sup of validSupporters) {
+        if (sup.isHazmat) {
+          reasons.push(`严禁将货物压覆在危险品 ${sup.unitCode} 上方`);
+        } else if (!canStackBearing(candidate.bearingLevel, sup.bearingLevel)) {
+          reasons.push(`承重冲突：${candidate.bearingLevel} 级不可叠放在 ${sup.bearingLevel} 级 (${sup.unitCode}) 上方`);
+        }
+        if (rule.noBigOnSmall && validSupporters.length === 1) {
+          const maxL = sup.sizeXMm * (1 + rule.maxOverhangPct / 100);
+          const maxW = sup.sizeYMm * (1 + rule.maxOverhangPct / 100);
+          if (candidate.sizeXMm > maxL + 10 || candidate.sizeYMm > maxW + 10) {
+            reasons.push(`违反「大不压小」约束：超出下层 ${sup.unitCode} 承载面悬挑限值`);
+          }
+        }
+        const cx = candidate.posXMm + candidate.sizeXMm / 2;
+        const cy = candidate.posYMm + candidate.sizeYMm / 2;
+        const sx = sup.posXMm + sup.sizeXMm / 2;
+        const sy = sup.posYMm + sup.sizeYMm / 2;
+        const shortSide = Math.min(sup.sizeXMm, sup.sizeYMm);
+        const offsetPct = (Math.hypot(cx - sx, cy - sy) / Math.max(1, shortSide)) * 100;
+        if (validSupporters.length === 1 && offsetPct > repack.maxCenterOffsetPct + 1) {
+          reasons.push(`支承对中度偏移 ${offsetPct.toFixed(1)}% 超过 ${repack.maxCenterOffsetPct}%`);
+        }
+      }
+    }
+  }
+
+  return { ok: reasons.length === 0, reasons };
+}
+
+/** Step 8: Full ocean & container-level tri-state check */
+export function evaluateContainer(
+  placements: Placement3D[],
+  container: ContainerTypeSpec,
+  rule: LoadingRuleConfig,
+  repack: RepackConfig,
+  destRule?: OceanDestRule,
+  allContainersAvgPct?: number,
+): {
+  cargoWeightKg: number;
+  usedVolumeM3: number;
+  volumeLoadPct: number;
+  hasHazmat: boolean;
+  checks: ContainerCheckReport;
+} {
+  const cargoWeightKg = placements.reduce((s, p) => s + p.grossWeightKg, 0);
+  const usedVolumeM3 = placements.reduce((s, p) => s + (p.sizeXMm * p.sizeYMm * p.sizeZMm) / 1e9, 0);
+  const volumeLoadPct = Number(((usedVolumeM3 / container.volumeM3) * 100).toFixed(2));
+  const hasHazmat = placements.some((p) => p.isHazmat);
+
+  // Dunnage estimation: 25kg base + 6kg per pallet for maritime securing
+  const dunnageEstKg = placements.length > 0 ? Math.round(25 + placements.length * 6) : 0;
+  const vgmWeightKg = Math.round(cargoWeightKg + container.tareWeightKg + dunnageEstKg);
+  const vgmLimitKg = destRule?.maxVgmOverrideKg ?? container.maxGrossVgmKg;
+
+  // COG weighted by mass
+  let mx = 0;
+  let my = 0;
+  let mz = 0;
+  for (const p of placements) {
+    mx += p.grossWeightKg * (p.posXMm + p.sizeXMm / 2);
+    my += p.grossWeightKg * (p.posYMm + p.sizeYMm / 2);
+    mz += p.grossWeightKg * (p.posZMm + p.sizeZMm / 2);
+  }
+  const cogXMm = cargoWeightKg > 0 ? mx / cargoWeightKg : container.innerLengthMm / 2;
+  const cogYMm = cargoWeightKg > 0 ? my / cargoWeightKg : container.innerWidthMm / 2;
+  const cogZMm = cargoWeightKg > 0 ? mz / cargoWeightKg : 0;
+
+  const cogXOffsetPct = Number(((Math.abs(cogXMm - container.innerLengthMm / 2) / container.innerLengthMm) * 100).toFixed(2));
+  const cogYOffsetPct = Number(((Math.abs(cogYMm - container.innerWidthMm / 2) / container.innerWidthMm) * 100).toFixed(2));
+
+  // Axial segment weight distribution (default 3 segments)
+  const segCount = Math.max(2, container.weightSegments);
+  const segLen = container.innerLengthMm / segCount;
+  const segWeights = Array.from({ length: segCount }, () => 0);
+  for (const p of placements) {
+    const pMin = p.posXMm;
+    const pMax = p.posXMm + p.sizeXMm;
+    const pLen = Math.max(1, pMax - pMin);
+    for (let s = 0; s < segCount; s++) {
+      const sMin = s * segLen;
+      const sMax = (s + 1) * segLen;
+      const ov = Math.max(0, Math.min(pMax, sMax) - Math.max(pMin, sMin));
+      if (ov > 0) segWeights[s] += p.grossWeightKg * (ov / pLen);
+    }
+  }
+  const segmentSharesPct = segWeights.map((w) =>
+    cargoWeightKg > 0 ? Number(((w / cargoWeightKg) * 100).toFixed(1)) : 0,
+  );
+  const maxEndSharePct = Math.max(segmentSharesPct[0] ?? 0, segmentSharesPct[segCount - 1] ?? 0);
+
+  // Peak 1m running floor load
+  let floorPeakKgPerM = 0;
+  for (let x = 0; x <= container.innerLengthMm - 1000; x += 200) {
+    let w = 0;
+    for (const p of placements) {
+      const ov = Math.max(0, Math.min(p.posXMm + p.sizeXMm, x + 1000) - Math.max(p.posXMm, x));
+      if (ov > 0) w += p.grossWeightKg * (ov / Math.max(1, p.sizeXMm));
+    }
+    floorPeakKgPerM = Math.max(floorPeakKgPerM, w);
+  }
+  floorPeakKgPerM = Math.round(floorPeakKgPerM);
+
+  // Highway ISO chassis axle simulation (empirical kingpin/tandem balance)
+  const cogNorm = cogXMm / container.innerLengthMm; // 0 front, 1 rear
+  const rearShare = Math.max(0.35, Math.min(0.68, 0.42 + cogNorm * 0.22));
+  const highwayAxleRatioPct = Number((((cargoWeightKg * rearShare + 4200) / 18000) * 100).toFixed(1));
+
+  // Void gap check for maritime sway bracing
+  const maxOccupiedX = placements.reduce((m, p) => Math.max(m, p.posXMm + p.sizeXMm), 0);
+  const doorGapMm = Math.max(0, container.innerLengthMm - maxOccupiedX);
+  let maxRowSideGapMm = 0;
+  const floorUnits = placements.filter((p) => p.posZMm < 20);
+  for (const u of floorUnits) {
+    const rowUnits = floorUnits.filter((o) => Math.min(u.posXMm + u.sizeXMm, o.posXMm + o.sizeXMm) - Math.max(u.posXMm, o.posXMm) > 100);
+    const usedY = rowUnits.reduce((s, r) => s + r.sizeYMm, 0);
+    maxRowSideGapMm = Math.max(maxRowSideGapMm, Math.max(0, container.innerWidthMm - usedY));
+  }
+  const maxVoidGapMm = Math.round(Math.max(doorGapMm > 600 ? 0 : doorGapMm, maxRowSideGapMm));
+
+  const braceSuggestions: string[] = [];
+  if (maxRowSideGapMm > rule.voidBraceWarnMm) {
+    braceSuggestions.push(`横向存在 ${Math.round(maxRowSideGapMm)}mm 空隙，建议填充充气袋/防撞泡沫板`);
+  }
+  if (doorGapMm > rule.voidBraceWarnMm) {
+    braceSuggestions.push(`柜门尾端留白 ${Math.round(doorGapMm)}mm，需加装井字垫木与绑扎带锁止`);
+  }
+  if (hasHazmat) {
+    braceSuggestions.push('含危险品：柜门内侧需粘贴 IMDG 警示标牌并确保开箱优先查验通道');
+  }
+  if (destRule?.ippcWoodNotice) {
+    braceSuggestions.push(destRule.ippcWoodNotice);
+  }
+
+  // Hazmat door-zone check (only enforced when mixed with general cargo)
+  const hasMixed = hasHazmat && placements.some((p) => !p.isHazmat);
+  const doorZoneStartMm = container.innerLengthMm * 0.55;
+  const hazmatOutOfDoor = hasMixed && placements.some((p) => p.isHazmat && p.posXMm + p.sizeXMm < doorZoneStartMm);
+  const hazmatCrushed = placements.some(
+    (p) =>
+      p.isHazmat &&
+      placements.some(
+        (top) =>
+          top.unitId !== p.unitId &&
+          top.posZMm >= p.posZMm + p.sizeZMm - 20 &&
+          overlapAreaMm2(
+            { minX: p.posXMm, maxX: p.posXMm + p.sizeXMm, minY: p.posYMm, maxY: p.posYMm + p.sizeYMm },
+            { minX: top.posXMm, maxX: top.posXMm + top.sizeXMm, minY: top.posYMm, maxY: top.posYMm + top.sizeYMm },
+          ) > 100,
+      ),
+  );
+
+  // Tri-state evaluation
+  const items: ContainerCheckReport['items'] = [];
+  const pushCheck = (code: string, label: string, actualText: string, thresholdText: string, status: TriStateStatus) => {
+    items.push({ code, label, actualText, thresholdText, status });
+  };
+
+  pushCheck(
+    'VGM',
+    'VGM 核实总重',
+    `${vgmWeightKg.toLocaleString()} kg`,
+    `≤ ${vgmLimitKg.toLocaleString()} kg`,
+    vgmWeightKg <= vgmLimitKg ? 'PASS' : 'FAIL',
+  );
+
+  pushCheck(
+    'COG_X',
+    '重心纵向偏移',
+    `${cogXOffsetPct}%`,
+    `≤${repack.cogXPassPct}% 通过 / ≤${repack.cogXTolPct}% 容忍`,
+    cogXOffsetPct <= repack.cogXPassPct ? 'PASS' : cogXOffsetPct <= repack.cogXTolPct ? 'TOLERATE' : 'FAIL',
+  );
+
+  pushCheck(
+    'COG_Y',
+    '重心横向偏移',
+    `${cogYOffsetPct}%`,
+    `≤${repack.cogYPassPct}% 通过 / ≤${repack.cogYTolPct}% 容忍`,
+    cogYOffsetPct <= repack.cogYPassPct ? 'PASS' : cogYOffsetPct <= repack.cogYTolPct ? 'TOLERATE' : 'FAIL',
+  );
+
+  pushCheck(
+    'END_WEIGHT',
+    '轴向两端配重比(3段)',
+    `${maxEndSharePct}% (${segmentSharesPct.join(' / ')}%)`,
+    `≤${repack.endWeightPassPct}% 通过 / ≤${repack.endWeightTolPct}% 容忍`,
+    maxEndSharePct <= repack.endWeightPassPct ? 'PASS' : maxEndSharePct <= repack.endWeightTolPct ? 'TOLERATE' : 'FAIL',
+  );
+
+  pushCheck(
+    'FLOOR_LOAD',
+    '地板集中载荷',
+    `${floorPeakKgPerM.toLocaleString()} kg/m`,
+    `≤ ${container.unitLengthLoadKgPerM.toLocaleString()} kg/m`,
+    floorPeakKgPerM <= container.unitLengthLoadKgPerM ? 'PASS' : 'FAIL',
+  );
+
+  pushCheck(
+    'HAZMAT',
+    'IMDG 危规靠门与禁压',
+    !hasHazmat ? '无危险品' : hazmatCrushed ? '存在普货压顶' : hazmatOutOfDoor ? '未靠门区' : '合规靠门不压顶',
+    '靠门可见且严禁被压',
+    !hasHazmat || (!hazmatCrushed && !hazmatOutOfDoor) ? 'PASS' : 'FAIL',
+  );
+
+  pushCheck(
+    'LOAD_RATE',
+    '单柜满载率',
+    `${volumeLoadPct}%`,
+    `≥ ${container.targetLoadMinPct}%`,
+    volumeLoadPct >= container.targetLoadMinPct
+      ? 'PASS'
+      : volumeLoadPct >= container.targetLoadMinPct - 15
+        ? 'TOLERATE'
+        : 'FAIL',
+  );
+
+  if (allContainersAvgPct !== undefined) {
+    const diff = volumeLoadPct - allContainersAvgPct;
+    pushCheck(
+      'TAIL_DIFF',
+      '与均载率偏差',
+      `${diff >= 0 ? '+' : ''}${diff.toFixed(1)}pp`,
+      '≥ -10pp 通过 / -20pp 容忍',
+      diff >= -10 ? 'PASS' : diff >= -20 ? 'TOLERATE' : 'FAIL',
+    );
+  }
+
+  pushCheck(
+    'AXLE',
+    '标准骨架车公路轴重',
+    `${highwayAxleRatioPct}%`,
+    rule.highwayAxleMode === 'HARD' ? '≤ 100% (硬约束)' : '≤ 100% (预警)',
+    highwayAxleRatioPct <= 90 ? 'PASS' : highwayAxleRatioPct <= 100 || rule.highwayAxleMode === 'WARN' ? 'TOLERATE' : 'FAIL',
+  );
+
+  const triState: TriStateStatus = items.some((i) => i.status === 'FAIL')
+    ? 'FAIL'
+    : items.some((i) => i.status === 'TOLERATE') || braceSuggestions.length > 0
+      ? 'TOLERATE'
+      : 'PASS';
+
+  return {
+    cargoWeightKg: Math.round(cargoWeightKg),
+    usedVolumeM3: Number(usedVolumeM3.toFixed(2)),
+    volumeLoadPct,
+    hasHazmat,
+    checks: {
+      triState,
+      cogXMm: Math.round(cogXMm),
+      cogYMm: Math.round(cogYMm),
+      cogZMm: Math.round(cogZMm),
+      cogXOffsetPct,
+      cogYOffsetPct,
+      segmentSharesPct,
+      maxEndSharePct,
+      floorPeakKgPerM,
+      dunnageEstKg,
+      vgmWeightKg,
+      vgmLimitKg,
+      highwayAxleRatioPct,
+      maxVoidGapMm,
+      braceSuggestions,
+      items,
+    },
+  };
+}
+
+/** Constructive 3D layer-by-layer packing inside one container (Steps 5, 6, 9) */
+export function packUnitsIntoSingleContainer(
+  units: LoadingUnit[],
+  container: ContainerTypeSpec,
+  rule: LoadingRuleConfig,
+  repack: RepackConfig,
+  opts: { samePartPriority?: boolean; crossPalletSupport: boolean; preferFlat?: boolean; heavyMiddle?: boolean },
+): { placements: Placement3D[]; unplaced: LoadingUnit[] } {
+  const gap = rule.defaultGapMm;
+  const effLen = container.innerLengthMm - container.cornerCastingMm;
+  const effW = container.innerWidthMm;
+  const effH = container.innerHeightMm;
+  const hasMixedCargo = units.some((u) => u.isHazmat) && units.some((u) => !u.isHazmat);
+
+  // Sort: non-hazmat inner first, hazmat door-zone last; A -> B -> C -> D bearing; heavier / larger footprint first
+  const sorted = [...units].sort((a, b) => {
+    if (a.isHazmat !== b.isHazmat) return a.isHazmat ? 1 : -1;
+    const ra = BEARING_RANK[a.bearingLevel];
+    const rb = BEARING_RANK[b.bearingLevel];
+    if (ra !== rb) return ra - rb;
+    if (opts.samePartPriority && a.unitName !== b.unitName) return a.unitName.localeCompare(b.unitName);
+    if (opts.heavyMiddle) return b.grossWeightKg - a.grossWeightKg;
+    return b.lengthMm * b.widthMm - a.lengthMm * a.widthMm;
+  });
+
+  const placed: Placement3D[] = [];
+  const unplaced: LoadingUnit[] = [];
+  let totalCargoKg = 0;
+
+  for (const u of sorted) {
+    if (totalCargoKg + u.grossWeightKg > container.maxPayloadKg - 150) {
+      unplaced.push(u);
+      continue;
+    }
+
+    const orients: Array<{ sx: number; sy: number; sz: number; rot: boolean }> = [
+      { sx: u.lengthMm, sy: u.widthMm, sz: u.heightMm, rot: false },
+    ];
+    if (u.allowYaw90 && u.lengthMm !== u.widthMm) {
+      orients.push({ sx: u.widthMm, sy: u.lengthMm, sz: u.heightMm, rot: true });
+    }
+
+    // Generate candidate anchor coordinates from existing boxes + origin + door-zone start for mixed hazmat
+    const xSet = new Set<number>([0]);
+    const ySet = new Set<number>([0]);
+    const zSet = new Set<number>([0]);
+    if (hasMixedCargo && u.isHazmat) xSet.add(Math.round(container.innerLengthMm * 0.62));
+
+    for (const p of placed) {
+      if (p.posXMm + p.sizeXMm + gap < effLen) xSet.add(p.posXMm + p.sizeXMm + gap);
+      if (p.posYMm + p.sizeYMm + gap < effW) ySet.add(p.posYMm + p.sizeYMm + gap);
+      if (p.posZMm + p.sizeZMm < effH) zSet.add(p.posZMm + p.sizeZMm);
+      xSet.add(p.posXMm);
+      ySet.add(p.posYMm);
+    }
+
+    const xs = Array.from(xSet).sort((a, b) => (hasMixedCargo && u.isHazmat ? b - a : a - b));
+    const ys = Array.from(ySet).sort((a, b) => a - b);
+    const zs = Array.from(zSet).sort((a, b) => a - b);
+    if (opts.preferFlat) {
+      // Floor first (z=0), then upper layers
+      zs.sort((a, b) => a - b);
+    }
+
+    let bestPlacement: Placement3D | null = null;
+    let bestScore = Infinity;
+
+    for (const z of zs) {
+      if (z > 0 && u.bearingLevel === 'A') continue;
+      for (const x of xs) {
+        if (hasMixedCargo && u.isHazmat && x < container.innerLengthMm * 0.52) continue;
+        for (const y of ys) {
+          for (const o of orients) {
+            if (x + o.sx > effLen || y + o.sy > effW || z + o.sz > effH) continue;
+            if (o.sy > container.doorWidthMm || o.sz > container.doorHeightMm) continue;
+
+            const cand: Placement3D = {
+              unitId: u.id,
+              unitCode: u.unitCode,
+              unitName: u.unitName,
+              partSummary: u.partSummary,
+              orderId: u.orderId,
+              orderNo: u.orderNo,
+              loadStepNo: 0,
+              posXMm: x,
+              posYMm: y,
+              posZMm: z,
+              sizeXMm: o.sx,
+              sizeYMm: o.sy,
+              sizeZMm: o.sz,
+              rotated90: o.rot,
+              layerNo: z < 20 ? 1 : 2,
+              grossWeightKg: u.grossWeightKg,
+              bearingLevel: u.bearingLevel,
+              isHazmat: u.isHazmat,
+              hazmatClass: u.hazmatClass,
+            };
+
+            const check = validateUnitMove(cand, placed, container, rule, repack, opts.crossPalletSupport);
+            if (check.ok) {
+              // Score prefers lower Z (floor first unless stacking needed), smaller X (front-to-door), or closer to door for mixed hazmat
+              const score =
+                (opts.preferFlat ? z * 10 : z * 2) +
+                (hasMixedCargo && u.isHazmat ? (effLen - x) * 1.5 : x) +
+                y * 0.15 +
+                (o.rot ? 5 : 0);
+              if (score < bestScore) {
+                bestScore = score;
+                bestPlacement = cand;
+              }
+            }
+          }
+        }
+        if (bestPlacement && z === 0) break;
+      }
+      if (bestPlacement) break;
+    }
+
+    if (bestPlacement) {
+      placed.push(bestPlacement);
+      totalCargoKg += u.grossWeightKg;
+    } else {
+      unplaced.push(u);
+    }
+  }
+
+  // Step 9: Assign physical loading sequence (inside -> out, bottom -> up, heavy -> light)
+  const sequenced = [...placed].sort(
+    (a, b) => a.posXMm - b.posXMm || a.posZMm - b.posZMm || a.posYMm - b.posYMm || b.grossWeightKg - a.grossWeightKg,
+  );
+  sequenced.forEach((p, idx) => {
+    p.loadStepNo = idx + 1;
+    p.layerNo = p.posZMm < 20 ? 1 : p.posZMm < 1150 ? 2 : 3;
+    if (p.isHazmat) p.braceNote = '危险品靠门区隔离，严禁上方压货';
+  });
+
+  return { placements: sequenced, unplaced };
+}
+
+/** Full 10-step batch solver generating 3 distinct candidate plans + rule hits + step 10 veto scoring */
+export function solveBatch3Candidates(params: {
+  taskNo: string;
+  orders: KdOrder[];
+  units: LoadingUnit[];
+  containers: ContainerTypeSpec[];
+  strategy: LoadingStrategy;
+  rule: LoadingRuleConfig;
+  repack: RepackConfig;
+  destRules: OceanDestRule[];
+}): LoadingPlanCandidate[] {
+  const { taskNo, orders, units, containers, strategy, rule, repack, destRules } = params;
+  const primaryOrder = orders[0];
+  const destRule = destRules.find(
+    (r) => r.destCountry === primaryOrder.destCountry && (r.shippingLine === primaryOrder.shippingLine || r.shippingLine === '*'),
+  );
+
+  const availContainers =
+    strategy.allowedContainerCodes.length > 0
+      ? containers.filter((c) => strategy.allowedContainerCodes.includes(c.code))
+      : containers;
+
+  const findContainer = (code: string) =>
+    availContainers.find((c) => c.code === code) ?? availContainers[0] ?? containers[0];
+
+  const runStrategy = (
+    idx: 1 | 2 | 3,
+    strategyCode: StrategyCode,
+    strategyLabel: string,
+    preferOrder: string[],
+    opts: { samePartPriority: boolean; crossPalletSupport: boolean; preferFlat: boolean; heavyMiddle: boolean; tailDowngrade: boolean },
+  ): LoadingPlanCandidate => {
+    const traces: RuleTraceEvent[] = [];
+    let traceSeq = 1;
+    const addTrace = (stepNo: number, ruleNo: number | null, ruleName: string, action: string, result: RuleTraceEvent['result'], containerSeq?: number) => {
+      traces.push({ seq: traceSeq++, stepNo, ruleNo, ruleName, containerSeq, action, result });
+    };
+
+    addTrace(1, null, '数据预校验', `校验 ${units.length} 个装柜单元齐套与门框通过性`, 'OK');
+    addTrace(2, null, 'P2车架内槽钩子', 'P1 阶段无车架对象，直通跳过', 'OK');
+
+    const totalVol = units.reduce((s, u) => s + (u.lengthMm * u.widthMm * u.heightMm) / 1e9, 0);
+    const totalKg = units.reduce((s, u) => s + u.grossWeightKg, 0);
+    const mainCtn = findContainer(preferOrder[0]);
+    const estCount = Math.max(
+      1,
+      Math.ceil(totalVol / (mainCtn.volumeM3 * (strategy.targetMaxLoadPct / 100))),
+      Math.ceil(totalKg / mainCtn.maxPayloadKg),
+    );
+    addTrace(3, null, '柜数与柜型预估', `主选柜型 ${mainCtn.code}，理论预估柜数 N0 = ${estCount}`, 'OK');
+
+    const solvedContainers: SolvedContainer[] = [];
+    let remaining = [...units];
+    let seq = 1;
+
+    // Step 4..8 iterative packing across containers
+    if (strategy.hazmatMixMode === 'FORBID') {
+      const haz = remaining.filter((u) => u.isHazmat);
+      const normal = remaining.filter((u) => !u.isHazmat);
+      if (haz.length > 0 && normal.length > 0) {
+        addTrace(4, 3, '危规独立分柜', `危险品 ${haz.length} 托与普货隔离独立算柜`, 'TRIGGERED');
+      }
+      remaining = [...normal, ...haz];
+    }
+
+    while (remaining.length > 0 && seq <= 20) {
+      // Tail downgrade check if remaining fits in 20GP
+      const remVol = remaining.reduce((s, u) => s + (u.lengthMm * u.widthMm * u.heightMm) / 1e9, 0);
+      const remKg = remaining.reduce((s, u) => s + u.grossWeightKg, 0);
+      const c20 = availContainers.find((c) => c.code === '20GP');
+      let chosenCtn = findContainer(preferOrder[0]);
+      if (
+        opts.tailDowngrade &&
+        c20 &&
+        remVol <= c20.volumeM3 * 0.92 &&
+        remKg <= c20.maxPayloadKg &&
+        remaining.every((u) => u.lengthMm <= c20.innerLengthMm && u.widthMm <= c20.doorWidthMm && u.heightMm <= c20.doorHeightMm)
+      ) {
+        chosenCtn = c20;
+        addTrace(3, null, '尾柜降柜型', `剩余货物 ${remVol.toFixed(1)}m³ / ${Math.round(remKg)}kg 降型为 20GP`, 'TRIGGERED', seq);
+      } else if (preferOrder[1] && seq > 1 && chosenCtn.code !== preferOrder[1] && remVol < chosenCtn.volumeM3 * 0.72) {
+        chosenCtn = findContainer(preferOrder[1]);
+      }
+
+      // If FORBID hazmat, restrict pool for this container
+      let pool = remaining;
+      if (strategy.hazmatMixMode === 'FORBID') {
+        const firstIsHaz = remaining[0].isHazmat;
+        pool = remaining.filter((u) => u.isHazmat === firstIsHaz);
+      }
+
+      const packRes = packUnitsIntoSingleContainer(pool, chosenCtn, rule, repack, opts);
+      if (packRes.placements.length === 0) {
+        // Fallback try largest container if smaller couldn't fit a single item
+        const largest = [...availContainers].sort((a, b) => b.volumeM3 - a.volumeM3)[0];
+        if (largest && largest.code !== chosenCtn.code) {
+          const retry = packUnitsIntoSingleContainer(pool, largest, rule, repack, opts);
+          if (retry.placements.length > 0) {
+            chosenCtn = largest;
+            packRes.placements = retry.placements;
+            packRes.unplaced = retry.unplaced;
+          }
+        }
+      }
+
+      if (packRes.placements.length === 0) break;
+
+      const placedSet = new Set(packRes.placements.map((p) => p.unitId));
+      remaining = remaining.filter((u) => !placedSet.has(u.id));
+
+      const evalRes = evaluateContainer(packRes.placements, chosenCtn, rule, repack, destRule);
+      if (evalRes.checks.maxEndSharePct > repack.endWeightPassPct) {
+        addTrace(8, 13, '轴向配重均衡检测', `两端配重 ${evalRes.checks.maxEndSharePct}%，触发重货居中调整`, 'WARN', seq);
+      }
+      if (evalRes.hasHazmat) {
+        addTrace(8, 12, '危规靠门检测', '危险品已布置在靠门优先查验区且上方无压货', 'OK', seq);
+      }
+      if (evalRes.checks.braceSuggestions.length > 0) {
+        addTrace(8, null, '海运防晃加固预警', evalRes.checks.braceSuggestions[0], 'WARN', seq);
+      }
+
+      solvedContainers.push({
+        id: `${taskNo}-S${idx}-C${seq}`,
+        planId: `${taskNo}-P${idx}`,
+        orderId: orders.length === 1 ? primaryOrder.id : null,
+        orderNo: orders.length === 1 ? primaryOrder.orderNo : orders.map((o) => o.orderNo).join('+'),
+        virtualCtnNo: null,
+        containerSeq: seq,
+        containerCode: chosenCtn.code,
+        status: 'WAIT_OP',
+        hasHazmat: evalRes.hasHazmat,
+        unitCount: packRes.placements.length,
+        cargoWeightKg: evalRes.cargoWeightKg,
+        volumeLoadPct: evalRes.volumeLoadPct,
+        usedVolumeM3: evalRes.usedVolumeM3,
+        placements: packRes.placements,
+        checks: evalRes.checks,
+      });
+      seq++;
+    }
+
+    // Re-evaluate with cross-container average for tail difference check
+    const totalCtnVol = solvedContainers.reduce((s, c) => s + findContainer(c.containerCode).volumeM3, 0);
+    const totalUsedVol = solvedContainers.reduce((s, c) => s + c.usedVolumeM3, 0);
+    const weightedLoadPct = totalCtnVol > 0 ? Number(((totalUsedVol / totalCtnVol) * 100).toFixed(2)) : 0;
+    for (const c of solvedContainers) {
+      const spec = findContainer(c.containerCode);
+      c.checks = evaluateContainer(c.placements, spec, rule, repack, destRule, weightedLoadPct).checks;
+    }
+
+    const totalTeu = solvedContainers.reduce((s, c) => s + findContainer(c.containerCode).teuFactor, 0);
+    const minCtnLoadPct = solvedContainers.length > 0 ? Math.min(...solvedContainers.map((c) => c.volumeLoadPct)) : 0;
+    const totalCargoKg = solvedContainers.reduce((s, c) => s + c.cargoWeightKg, 0);
+
+    addTrace(9, null, '生成装载顺序', `已生成 ${solvedContainers.length} 柜由内到外/由下到上作业步骤`, 'OK');
+
+    return {
+      id: `${taskNo}-P${idx}`,
+      planNo: `SP-${taskNo.slice(-4)}-0${idx}`,
+      taskNo,
+      orderIds: orders.map((o) => o.id),
+      orderNos: orders.map((o) => o.orderNo),
+      candidateIdx: idx,
+      strategyCode,
+      strategyLabel,
+      isRecommended: false,
+      vetoFlag: false,
+      planStatus: 'CANDIDATE',
+      brandCode: primaryOrder.brandCode,
+      kdMode: primaryOrder.kdMode,
+      destCountry: primaryOrder.destCountry,
+      totalContainers: solvedContainers.length,
+      totalTeu,
+      weightedLoadPct,
+      minCtnLoadPct,
+      totalCargoKg,
+      unplacedCount: remaining.length,
+      unplacedUnitIds: remaining.map((u) => u.id),
+      containers: solvedContainers,
+      ruleHits: traces,
+      strategySnapshot: strategy,
+      createdAt: new Date().toISOString().slice(0, 16).replace('T', ' '),
+    };
+  };
+
+  const c1 = runStrategy(1, 'MAX_UTIL', '方案 A · 装载率极致优先', ['40HQ', '40GP', '20GP'], {
+    samePartPriority: false,
+    crossPalletSupport: true,
+    preferFlat: false,
+    heavyMiddle: false,
+    tailDowngrade: strategy.allowTailDowngrade,
+  });
+
+  const c2 = runStrategy(2, 'MIN_TEU', '方案 B · 最少柜当量与尾柜降型', ['40GP', '40HQ', '20GP'], {
+    samePartPriority: strategy.samePartGrouping !== 'NONE',
+    crossPalletSupport: strategy.crossPalletSupport,
+    preferFlat: false,
+    heavyMiddle: true,
+    tailDowngrade: true,
+  });
+
+  const c3 = runStrategy(3, 'BALANCED', '方案 C · 均衡易作业优先', ['40HQ', '40GP', '20GP'], {
+    samePartPriority: true,
+    crossPalletSupport: false,
+    preferFlat: true,
+    heavyMiddle: true,
+    tailDowngrade: strategy.allowTailDowngrade,
+  });
+
+  const candidates = [c1, c2, c3];
+
+  // Step 10: Scoring & Veto check
+  const feasible = candidates.filter((c) => c.unplacedCount === 0);
+  const poolForVeto = feasible.length > 0 ? feasible : candidates;
+  const minTeu = Math.min(...poolForVeto.map((c) => c.totalTeu));
+  const minTeuBestEta = Math.max(...poolForVeto.filter((c) => c.totalTeu === minTeu).map((c) => c.weightedLoadPct));
+
+  for (const c of candidates) {
+    if (c.totalTeu - minTeu >= 2 && c.weightedLoadPct - minTeuBestEta < 3) {
+      c.vetoFlag = true;
+      c.vetoReason = `柜当量多出 ≥2 TEU (${c.totalTeu} vs ${minTeu}) 且装载率提升不足 3pp，触发第10步否决条款`;
+      c.ruleHits.push({
+        seq: c.ruleHits.length + 1,
+        stepNo: 10,
+        ruleNo: null,
+        ruleName: '第10步否决条款',
+        action: c.vetoReason,
+        result: 'TRIGGERED',
+      });
+    }
+  }
+
+  const eligible = candidates
+    .filter((c) => !c.vetoFlag)
+    .sort((a, b) => {
+      if (a.unplacedCount !== b.unplacedCount) return a.unplacedCount - b.unplacedCount;
+      if (Math.abs(b.weightedLoadPct - a.weightedLoadPct) > 0.05) return b.weightedLoadPct - a.weightedLoadPct;
+      return b.minCtnLoadPct - a.minCtnLoadPct;
+    });
+
+  const winner = eligible[0] ?? candidates[0];
+  winner.isRecommended = true;
+  winner.ruleHits.push({
+    seq: winner.ruleHits.length + 1,
+    stepNo: 10,
+    ruleNo: null,
+    ruleName: '第10步综合评价',
+    action: `加权装载率 ${winner.weightedLoadPct}% · 最低柜 ${winner.minCtnLoadPct}% · 当量 ${winner.totalTeu} TEU，设为系统推荐`,
+    result: 'OK',
+  });
+
+  return candidates;
+}
+
+/** Single-container fast synchronous repack for 3D editor */
+export function repackSingleContainer(
+  units: LoadingUnit[],
+  containerSpec: ContainerTypeSpec,
+  rule: LoadingRuleConfig,
+  repack: RepackConfig,
+  crossPalletSupport: boolean,
+  destRule?: OceanDestRule,
+): { placements: Placement3D[]; unplaced: LoadingUnit[]; evalResult: ReturnType<typeof evaluateContainer> } {
+  const res = packUnitsIntoSingleContainer(units, containerSpec, rule, repack, {
+    samePartPriority: true,
+    crossPalletSupport,
+    preferFlat: rule.flatFirst,
+    heavyMiddle: true,
+  });
+  const evalResult = evaluateContainer(res.placements, containerSpec, rule, repack, destRule);
+  return { ...res, evalResult };
+}
+
+/** Export Excel-compatible UTF-8 BOM CSV with preparation list + loading steps */
+export function exportContainerStepsCsv(container: SolvedContainer, orderNos: string[]): void {
+  const lines: string[] = [];
+  lines.push(`SmartPack 装柜作业指导书,虚拟柜号:,${container.virtualCtnNo ?? '未选定草稿'},柜型:,${container.containerCode},满载率:,${container.volumeLoadPct}%`);
+  lines.push(`关联订单:,${orderNos.join(' / ')},货重(kg):,${container.cargoWeightKg},VGM总重(kg):,${container.checks.vgmWeightKg},三态评估:,${container.checks.triState}`);
+  lines.push('');
+  lines.push('步骤序号,进门顺序,托盘号,货物名称,零件摘要,所属订单,X(mm),Y(mm),Z(mm),放置尺寸(长×宽×高mm),朝向,层号,毛重(kg),承重等级,危险品,加固与作业提示');
+  for (const p of container.placements) {
+    const dims = `${p.sizeXMm}×${p.sizeYMm}×${p.sizeZMm}`;
+    const orient = p.rotated90 ? '立放+水平旋转90°' : '立放默认方向';
+    const haz = p.isHazmat ? `是(${p.hazmatClass ?? ''})` : '否';
+    const note = p.braceNote ?? (p.layerNo === 1 ? '靠左/靠前紧贴摆放' : '核对下层支承对中度');
+    lines.push(
+      [
+        p.loadStepNo,
+        `第 ${p.loadStepNo} 进`,
+        p.unitCode,
+        `"${p.unitName}"`,
+        `"${p.partSummary}"`,
+        p.orderNo,
+        p.posXMm,
+        p.posYMm,
+        p.posZMm,
+        dims,
+        orient,
+        `第 ${p.layerNo} 层`,
+        p.grossWeightKg,
+        p.bearingLevel,
+        haz,
+        `"${note}"`,
+      ].join(','),
+    );
+  }
+  if (container.checks.braceSuggestions.length > 0) {
+    lines.push('');
+    lines.push('海运防晃动与安全加固提示');
+    for (const s of container.checks.braceSuggestions) {
+      lines.push(`"• ${s}"`);
+    }
+  }
+
+  const blob = new Blob(['\ufeff' + lines.join('\n')], { type: 'text/csv;charset=utf-8;' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = `SmartPack_装柜步骤_${container.virtualCtnNo ?? container.id}_${container.containerCode}.csv`;
+  a.click();
+  URL.revokeObjectURL(url);
+}

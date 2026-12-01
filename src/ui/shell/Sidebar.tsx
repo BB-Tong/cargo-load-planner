@@ -1,21 +1,15 @@
 import { ClipboardList, LayoutDashboard, Route, Warehouse } from 'lucide-react';
 import { useRef, type ReactNode } from 'react';
-import { DISCLAIMER } from '../../domain/settings';
 import { formatDistance, formatMass, formatPercent } from '../../domain/units';
+import { useI18n } from '../../i18n';
+import { disclaimerText } from '../../i18n/domain';
 import { routeKm } from '../../physics/fuel';
 import { useEvaluation, useUnitSystem } from '../../state/hooks';
 import { useStore, type NavPanel } from '../../state/store';
 import { scrollToItemTable, useLoadSimulation } from './navigation';
-import { countLabel, HEALTH_DOT, vehicleHealth } from './shellFormat';
+import { countKindLabel, HEALTH_DOT, vehicleHealth } from './shellFormat';
 import { StopList } from './StopList';
 import { VehicleList } from './VehicleList';
-
-const NAV: { id: NavPanel; label: string; icon: ReactNode }[] = [
-  { id: 'loadplan', label: 'Load plan', icon: <LayoutDashboard /> },
-  { id: 'orders', label: 'Orders', icon: <ClipboardList /> },
-  { id: 'dock', label: 'Dock', icon: <Warehouse /> },
-  { id: 'route', label: 'Route', icon: <Route /> },
-];
 
 function Heading({ children, right, id }: { children: ReactNode; right?: ReactNode; id?: string }) {
   return (
@@ -30,6 +24,7 @@ function Heading({ children, right, id }: { children: ReactNode; right?: ReactNo
 
 /** Left sidebar: navigation, vehicles, stops/customer legend, per-vehicle summary and disclaimer. */
 export function Sidebar() {
+  const { locale, t } = useI18n();
   const sys = useUnitSystem();
   const evaluation = useEvaluation();
   const nav = useStore((s) => s.ui.nav);
@@ -39,6 +34,13 @@ export function Sidebar() {
   const stopsRef = useRef<HTMLDivElement>(null);
   const plan = evaluation.plan;
   const distanceKm = routeKm(plan);
+
+  const navItems: { id: NavPanel; label: string; icon: ReactNode }[] = [
+    { id: 'loadplan', label: t('sidebar.nav.loadplan'), icon: <LayoutDashboard /> },
+    { id: 'orders', label: t('sidebar.nav.orders'), icon: <ClipboardList /> },
+    { id: 'dock', label: t('sidebar.nav.dock'), icon: <Warehouse /> },
+    { id: 'route', label: t('sidebar.nav.route'), icon: <Route /> },
+  ];
 
   const go = (id: NavPanel) => {
     setNav(id);
@@ -54,10 +56,10 @@ export function Sidebar() {
   };
 
   return (
-    <aside aria-label="Plan navigation" className="flex w-60 shrink-0 flex-col overflow-y-auto border-r border-line bg-card px-3 pb-3 pt-3 print:hidden">
-      <nav aria-label="Sections">
+    <aside aria-label={t('sidebar.aria')} className="flex w-60 shrink-0 flex-col overflow-y-auto border-r border-line bg-card px-3 pb-3 pt-3 print:hidden">
+      <nav aria-label={t('sidebar.sectionsAria')}>
         <ul className="space-y-0.5">
-          {NAV.map((n) => (
+          {navItems.map((n) => (
             <li key={n.id}>
               <button
                 type="button"
@@ -75,7 +77,7 @@ export function Sidebar() {
         </ul>
       </nav>
 
-      <Heading>Vehicles</Heading>
+      <Heading>{t('sidebar.vehicles')}</Heading>
       <VehicleList />
 
       <div ref={stopsRef}>
@@ -83,19 +85,19 @@ export function Sidebar() {
           id="sidebar-stops"
           right={
             distanceKm > 0 ? (
-              <span className="num text-[11px] text-muted" title={plan.meta.returnKm > 0 ? `Includes ${formatDistance(plan.meta.returnKm, sys)} back to the depot` : undefined}>
+              <span className="num text-[11px] text-muted" title={plan.meta.returnKm > 0 ? t('sidebar.includesReturn', { dist: formatDistance(plan.meta.returnKm, sys) }) : undefined}>
                 {formatDistance(distanceKm, sys)}
               </span>
             ) : undefined
           }
         >
-          Stops · route order
+          {t('sidebar.stopsOrder')}
         </Heading>
         <StopList />
       </div>
 
       <div className="mt-auto pt-4">
-        <Heading>Summary</Heading>
+        <Heading>{t('sidebar.summary')}</Heading>
         <ul className="space-y-1.5 px-1">
           {evaluation.plan.vehicles.map((v) => {
             const ve = evaluation.byVehicle[v.id];
@@ -106,13 +108,17 @@ export function Sidebar() {
                   <span className="flex-1 truncate font-medium text-ink-soft">{v.name}</span>
                 </div>
                 <p className="num pl-3 text-muted">
-                  {countLabel(ve.fill.units, v.bulk ? 'fill' : 'unit')} · {formatMass(ve.axle.cargoKg, sys)} · {formatPercent(ve.fill.volume)} {v.bulk ? 'full' : 'vol'}
+                  {t(v.bulk ? 'sidebar.summaryLineFull' : 'sidebar.summaryLineVol', {
+                    count: countKindLabel(ve.fill.units, v.bulk ? 'fill' : 'unit', locale),
+                    mass: formatMass(ve.axle.cargoKg, sys),
+                    pct: formatPercent(ve.fill.volume),
+                  })}
                 </p>
               </li>
             );
           })}
         </ul>
-        <p className="mt-3 px-1 text-[10.5px] leading-snug text-muted">{DISCLAIMER}</p>
+        <p className="mt-3 px-1 text-[10.5px] leading-snug text-muted">{disclaimerText(locale)}</p>
       </div>
     </aside>
   );

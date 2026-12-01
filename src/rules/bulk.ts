@@ -8,6 +8,8 @@ import { compartmentFill, isBulk } from '../domain/geometry';
 import { maxFillPct, needsPressureTank } from '../domain/materials';
 import { hazmatRule } from '../domain/settings';
 import { formatMaterialVolume, formatPercent } from '../domain/units';
+import { getLocale, t, type Locale } from '../i18n';
+import { tempLabel } from '../i18n/domain';
 import type { BulkKind, Compartment, Id, ItemSpec, MaterialState, Placement, PlanSettings, StageResult, UnitSystem, Vehicle } from '../domain/types';
 import { toxicFoodPair } from './geometry';
 
@@ -87,78 +89,99 @@ export function fillName(f: Pick<FillRef, 'label' | 'spec'>, sys: UnitSystem): s
 }
 
 /** "max 7,760 L (97 % of 8,000 L)" for tanks, "max 16.0 m³ (level with the sides)" for dump bodies. */
-function maxText(issue: { maxL: number; pct: number }, spec: ItemSpec, c: Compartment, sys: UnitSystem): string {
+function maxText(issue: { maxL: number; pct: number }, spec: ItemSpec, c: Compartment, sys: UnitSystem, locale: Locale): string {
   const max = formatFillVolume(spec, issue.maxL, sys);
-  return stateOf(spec) === 'solid' ? `max ${max} (level with the sides)` : `max ${max} (${formatPercent(issue.pct / 100)} of ${formatFillVolume(spec, c.capacityL, sys)})`;
+  return stateOf(spec) === 'solid'
+    ? t('bulkRule.maxSolid', { max }, locale)
+    : t('bulkRule.maxLiquid', { max, pct: formatPercent(issue.pct / 100), cap: formatFillVolume(spec, c.capacityL, sys) }, locale);
 }
 
-const where = (spec: ItemSpec, c: Compartment): string => (stateOf(spec) === 'solid' ? 'the dump body' : c.label);
+const where = (spec: ItemSpec, c: Compartment, locale: Locale): string =>
+  stateOf(spec) === 'solid' ? t('bulkRule.theDumpBody', undefined, locale) : c.label;
 
 /** Message for a single-fill issue, naming the fill. */
-export function fillIssueMessage(issue: FillIssue, f: Pick<FillRef, 'label' | 'spec' | 'c'>, v: Vehicle, sys: UnitSystem): string {
+export function fillIssueMessage(issue: FillIssue, f: Pick<FillRef, 'label' | 'spec' | 'c'>, v: Vehicle, sys: UnitSystem, locale: Locale = getLocale()): string {
   switch (issue.type) {
     case 'state':
-      return issue.needs === 'tipper' ? `${f.label} needs a dump truck body` : `${f.label} can't go in a dump body`;
+      return t(issue.needs === 'tipper' ? 'bulkRule.msg.stateTipper' : 'bulkRule.msg.stateTank', { label: f.label }, locale);
     case 'overfill':
-      return `${fillName(f, sys)} overfills ${where(f.spec, f.c)}: ${maxText(issue, f.spec, f.c, sys)}`;
+      return t('bulkRule.msg.overfill', { name: fillName(f, sys), where: where(f.spec, f.c, locale), max: maxText(issue, f.spec, f.c, sys, locale) }, locale);
     case 'food-grade':
-      return `${f.label} is a foodstuff: ${v.name} does not have a food-grade tank`;
-    case 'insulation':
-      return `${f.label} is ${f.spec.temp}: it needs an insulated tank`;
+      return t('bulkRule.msg.foodGrade', { label: f.label, vehicle: v.name }, locale);
+    case 'insulation': {
+      const temp = tempLabel(f.spec.temp, locale);
+      return t('bulkRule.msg.insulation', { label: f.label, temp: locale === 'en' ? temp.toLowerCase() : temp }, locale);
+    }
     case 'pressure':
-      return issue.needs ? `${f.label} needs a pressurised tank` : `${f.label} cannot go into a pressurised tank`;
+      return t(issue.needs ? 'bulkRule.msg.pressureYes' : 'bulkRule.msg.pressureNo', { label: f.label }, locale);
   }
 }
 
 /** Message for a single-fill issue, phrased for the fill being moved (validateMove reasons). */
-export function fillIssueReason(issue: FillIssue, spec: ItemSpec, c: Compartment, sys: UnitSystem): string {
+export function fillIssueReason(issue: FillIssue, spec: ItemSpec, c: Compartment, sys: UnitSystem, locale: Locale = getLocale()): string {
   switch (issue.type) {
     case 'state':
-      return issue.needs === 'tipper' ? 'Needs a dump truck body' : "A liquid can't go in a dump body";
+      return t(issue.needs === 'tipper' ? 'bulkRule.rsn.stateTipper' : 'bulkRule.rsn.stateTank', undefined, locale);
     case 'overfill':
-      return `${formatFillVolume(spec, litresOf(spec), sys)} overfills ${where(spec, c)}: ${maxText(issue, spec, c, sys)}`;
+      return t(
+        'bulkRule.rsn.overfill',
+        { vol: formatFillVolume(spec, litresOf(spec), sys), where: where(spec, c, locale), max: maxText(issue, spec, c, sys, locale) },
+        locale,
+      );
     case 'food-grade':
-      return 'Needs a food-grade tank';
+      return t('bulkRule.rsn.foodGrade', undefined, locale);
     case 'insulation':
-      return 'Needs an insulated tank';
+      return t('bulkRule.rsn.insulation', undefined, locale);
     case 'pressure':
-      return issue.needs ? 'Needs a pressurised tank' : 'A pressurised tank only carries liquefied gas';
+      return t(issue.needs ? 'bulkRule.rsn.pressureYes' : 'bulkRule.rsn.pressureNo', undefined, locale);
   }
 }
 
 /** Message for a pair issue, naming both fills. */
-export function pairIssueMessage(issue: PairIssue, a: FillRef, b: FillRef): string {
+export function pairIssueMessage(issue: PairIssue, a: FillRef, b: FillRef, locale: Locale = getLocale()): string {
   switch (issue.type) {
     case 'same':
-      return `${a.label} and ${b.label} are both in ${a.c.label}`;
+      return t('bulkRule.pairMsg.same', { a: a.label, b: b.label, comp: a.c.label }, locale);
     case 'contamination': {
       const [food, other] = a.spec.isFood ? [a, b] : [b, a];
-      return `Food ${food.label} and non-food ${other.label} share a food-grade tank`;
+      return t('bulkRule.pairMsg.contamination', { food: food.label, other: other.label }, locale);
     }
     case 'never':
-      return `${a.label} and ${b.label} must not travel in one vehicle (hazmat classes ${a.spec.hazmat?.hazClass} / ${b.spec.hazmat?.hazClass})`;
+      return t(
+        'bulkRule.pairMsg.never',
+        { a: a.label, b: b.label, c1: a.spec.hazmat?.hazClass ?? '', c2: b.spec.hazmat?.hazClass ?? '' },
+        locale,
+      );
     case 'adjacent':
-      return `${a.label} (${a.c.label}) and ${b.label} (${b.c.label}) must not be in adjacent compartments (hazmat classes ${a.spec.hazmat?.hazClass} / ${b.spec.hazmat?.hazClass})`;
+      return t(
+        'bulkRule.pairMsg.adjacent',
+        { a: a.label, ca: a.c.label, b: b.label, cb: b.c.label, c1: a.spec.hazmat?.hazClass ?? '', c2: b.spec.hazmat?.hazClass ?? '' },
+        locale,
+      );
     case 'toxic-food': {
       const [toxic, food] = issue.toxic === 'a' ? [a, b] : [b, a];
-      return `${toxic.label} (class ${toxic.spec.hazmat?.hazClass}) and food ${food.label} must not share a vehicle`;
+      return t('bulkRule.pairMsg.toxicFood', { toxic: toxic.label, cls: toxic.spec.hazmat?.hazClass ?? '', food: food.label }, locale);
     }
   }
 }
 
 /** Message for a pair issue, phrased for `a` (validateMove reasons). */
-export function pairIssueReason(issue: PairIssue, a: FillRef, b: FillRef): string {
+export function pairIssueReason(issue: PairIssue, a: FillRef, b: FillRef, locale: Locale = getLocale()): string {
   switch (issue.type) {
     case 'same':
-      return `${a.c.label} already holds ${b.label}`;
+      return t('bulkRule.pairRsn.same', { comp: a.c.label, other: b.label }, locale);
     case 'contamination':
-      return `Food and non-food liquids must not share a food-grade tank (${b.label})`;
+      return t('bulkRule.pairRsn.contamination', { other: b.label }, locale);
     case 'never':
-      return `Must not travel with ${b.label} (hazmat classes ${a.spec.hazmat?.hazClass} / ${b.spec.hazmat?.hazClass})`;
+      return t('bulkRule.pairRsn.never', { other: b.label, c1: a.spec.hazmat?.hazClass ?? '', c2: b.spec.hazmat?.hazClass ?? '' }, locale);
     case 'adjacent':
-      return `Must not be next to ${b.label} in ${b.c.label} (hazmat classes ${a.spec.hazmat?.hazClass} / ${b.spec.hazmat?.hazClass})`;
+      return t(
+        'bulkRule.pairRsn.adjacent',
+        { other: b.label, comp: b.c.label, c1: a.spec.hazmat?.hazClass ?? '', c2: b.spec.hazmat?.hazClass ?? '' },
+        locale,
+      );
     case 'toxic-food':
-      return issue.toxic === 'a' ? `Must not share a vehicle with food ${b.label}` : `Must not share a vehicle with toxic ${b.label}`;
+      return t(issue.toxic === 'a' ? 'bulkRule.pairRsn.toxicFoodFood' : 'bulkRule.pairRsn.toxicFoodToxic', { other: b.label }, locale);
   }
 }
 

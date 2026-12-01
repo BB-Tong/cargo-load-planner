@@ -23,6 +23,7 @@ import type {
   Vec3,
   Vehicle,
 } from '../domain/types';
+import { getLocale, t } from '../i18n';
 import { runOptimiseInWorker, type OptimiseResult } from '../packing';
 import { validateMove } from '../rules';
 
@@ -457,7 +458,7 @@ export const useStore = create<StoreState>()((set, get) => {
       if (!p || !line) return false;
       const options = allowedOrientations(line.spec);
       if (options.length < 2) {
-        get().toast(`${line.spec.name} must not be rotated`, 'error');
+        get().toast(t('scene.dragMustNotRotate', { name: line.spec.name }), 'error');
         return false;
       }
       const orient = options[(options.indexOf(p.orient) + 1) % options.length];
@@ -466,7 +467,7 @@ export const useStore = create<StoreState>()((set, get) => {
       const pos = { x: p.pos.x + (before.x - after.x) / 2, y: p.pos.y + (before.y - after.y) / 2, z: p.pos.z };
       const check = validateMove(plan, { ...p, pos, orient });
       if (!check.ok) {
-        get().toast(`Can't rotate here: ${check.reasons[0] ?? 'blocked'}`, 'error');
+        get().toast(t('store.cantRotate', { reason: check.reasons[0] ?? t('scene.dragBlocked') }), 'error');
         return false;
       }
       get().moveUnit(unitId, pos, orient);
@@ -508,7 +509,7 @@ export const useStore = create<StoreState>()((set, get) => {
       const vehicleIds = opts.vehicleIds ?? plan.vehicles.map((v) => v.id);
       setUi({ optimise: { running: true, progress: 0 } });
       const job = runOptimiseInWorker(
-        { plan, vehicleIds, unitIds: opts.unitIds, keepExisting: !!opts.keepExisting, seed: plan.settings.seed, timeBudgetMs: plan.settings.optimiserTimeMs },
+        { plan, vehicleIds, unitIds: opts.unitIds, keepExisting: !!opts.keepExisting, seed: plan.settings.seed, timeBudgetMs: plan.settings.optimiserTimeMs, locale: getLocale() },
         (progress) => setUi((u) => ({ optimise: { ...u.optimise, progress } })),
       );
       optimiseJob = job;
@@ -544,9 +545,9 @@ export const useStore = create<StoreState>()((set, get) => {
       setUi({ optimise: { running: false, progress: 0 } });
       const placed = Object.keys(preview.placements).filter((id) => !diff.base.placements[id]).length;
       const moved = diff.outcome.moved;
-      const parts = [`${moved} unit${moved === 1 ? '' : 's'} moved`];
-      if (placed) parts.unshift(`${placed} placed`);
-      get().toast(`Optimised: ${parts.join(', ')}`, 'success');
+      const parts = [t(moved === 1 ? 'opt.unitsMoved' : 'opt.unitsMovedPlural', { n: moved })];
+      if (placed) parts.unshift(t('opt.toastPlaced', { n: placed }));
+      get().toast(t('opt.toastDone', { parts: parts.join(', ') }), 'success');
     },
     discardOptimise: () => setUi({ optimise: { running: false, progress: 0 } }),
 

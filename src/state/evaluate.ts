@@ -12,6 +12,7 @@ import {
   type StagePoint,
 } from '../physics';
 import { estimateFuel, type FuelEstimate } from '../physics/fuel';
+import { getLocale, type Locale } from '../i18n';
 import { checkPlan, type VehiclePhysics } from '../rules';
 
 export interface FillInfo {
@@ -68,16 +69,20 @@ export interface PlanEval {
   fuel: { litres: number; cost: number; co2Kg: number };
 }
 
-const evalCache = new WeakMap<Plan, PlanEval>();
+const evalCache: Record<Locale, WeakMap<Plan, PlanEval>> = {
+  en: new WeakMap<Plan, PlanEval>(),
+  zh: new WeakMap<Plan, PlanEval>(),
+};
 const curveCache = new WeakMap<Vehicle, CurvePoint[]>();
 
 function bayLabel(i: number): string {
   return `B.${String(i + 1).padStart(2, '0')}`;
 }
 
-/** Full physics + rules evaluation of a plan. Pure and memoised per plan object. */
-export function evaluatePlan(plan: Plan): PlanEval {
-  const cached = evalCache.get(plan);
+/** Full physics + rules evaluation of a plan. Pure and memoised per plan object and locale. */
+export function evaluatePlan(plan: Plan, locale: Locale = getLocale()): PlanEval {
+  const cache = evalCache[locale];
+  const cached = cache.get(plan);
   if (cached) return cached;
 
   const units = expandUnits(plan);
@@ -204,7 +209,7 @@ export function evaluatePlan(plan: Plan): PlanEval {
     };
   }
 
-  const violations = checkPlan(plan, units, physics);
+  const violations = checkPlan(plan, units, physics, locale);
   const violationsByUnit = new Map<Id, Violation[]>();
   for (const vio of violations) {
     byVehicle[vio.vehicleId]?.violations.push(vio);
@@ -242,6 +247,6 @@ export function evaluatePlan(plan: Plan): PlanEval {
   }
 
   const result: PlanEval = { plan, units, unitById, byVehicle, violations, violationsByUnit, unplaced, status, bayOfUnit, orders, totalKg, fuel };
-  evalCache.set(plan, result);
+  cache.set(plan, result);
   return result;
 }

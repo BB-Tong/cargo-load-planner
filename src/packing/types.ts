@@ -1,4 +1,5 @@
 import type { Id, Placement, Plan, TempZone } from '../domain/types';
+import type { Locale } from '../i18n/types';
 
 export interface OptimiseRequest {
   plan: Plan;
@@ -10,6 +11,8 @@ export interface OptimiseRequest {
   keepExisting: boolean;
   seed: number;
   timeBudgetMs: number;
+  /** Locale for optimiser unplaced reasons (used inside the Web Worker). */
+  locale?: Locale;
   /**
    * Stop after this many layout evaluations. With a cap (and a time budget that is not reached) the
    * annealing schedule follows the iteration count, so the result depends only on the plan and seed.

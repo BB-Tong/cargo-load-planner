@@ -1,0 +1,256 @@
+<mxfile host="Electron" agent="SmartPack Planner" version="24.7.17">
+  <diagram id="smartpack-arch" name="总体技术架构图">
+    <mxGraphModel dx="1720" dy="1040" grid="1" gridSize="10" guides="1" tooltips="1" connect="1" arrows="1" fold="1" page="1" pageScale="1" pageWidth="1720" pageHeight="1040" math="0" shadow="0">
+      <root>
+        <mxCell id="0" />
+        <mxCell id="1" parent="0" />
+
+        <!-- Title Banner -->
+        <mxCell id="title" value="&lt;b style=&quot;font-size:20px;color:#0F172A;&quot;&gt;SmartPack KD 智能包装与装柜系统 — 总体技术架构图&lt;/b&gt;&lt;br&gt;&lt;span style=&quot;font-size:12px;color:#475569;&quot;&gt;Java 企业业务底座（Spring Boot + XXL-JOB） · Node.js/TS 独立算力服务 · @smartpack/core 前后端同源内核 · React/R3F 3D 工作台&lt;/span&gt;" style="text;html=1;align=center;verticalAlign=middle;whiteSpace=wrap;rounded=0;fontFamily=PingFang SC;" vertex="1" parent="1">
+          <mxGeometry x="30" y="12" width="1660" height="52" as="geometry" />
+        </mxCell>
+
+        <!-- Layer 1: User Layer -->
+        <mxCell id="grp_user" value="" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#F8FAFC;strokeColor=#CBD5E1;strokeWidth=1.5;arcSize=4;" vertex="1" parent="1">
+          <mxGeometry x="30" y="78" width="1230" height="92" as="geometry" />
+        </mxCell>
+        <mxCell id="lbl_user" value="&lt;b&gt;终端用户层&lt;/b&gt;" style="text;html=1;align=left;verticalAlign=middle;fontSize=12;fontColor=#334155;fontFamily=PingFang SC;" vertex="1" parent="1">
+          <mxGeometry x="44" y="82" width="140" height="22" as="geometry" />
+        </mxCell>
+        <mxCell id="u1" value="&lt;b&gt;装货计划员&lt;/b&gt;&lt;br&gt;&lt;span style=&quot;font-size:10px;color:#475569;&quot;&gt;建单算柜 / 3方案比选 / 3D调柜 / 导出&lt;/span&gt;" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#FFFFFF;strokeColor=#94A3B8;fontSize=11;fontFamily=PingFang SC;arcSize=12;" vertex="1" parent="1">
+          <mxGeometry x="50" y="108" width="220" height="50" as="geometry" />
+        </mxCell>
+        <mxCell id="u2" value="&lt;b&gt;包装工程师 [预留]&lt;/b&gt;&lt;br&gt;&lt;span style=&quot;font-size:10px;color:#475569;&quot;&gt;零件包装设计 / 3方案 / 提交评审&lt;/span&gt;" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#FFFFFF;strokeColor=#94A3B8;dashed=1;fontSize=11;fontFamily=PingFang SC;arcSize=12;" vertex="1" parent="1">
+          <mxGeometry x="292" y="108" width="220" height="50" as="geometry" />
+        </mxCell>
+        <mxCell id="u3" value="&lt;b&gt;审批主管 [预留]&lt;/b&gt;&lt;br&gt;&lt;span style=&quot;font-size:10px;color:#475569;&quot;&gt;包装方案会签 / 版本发布锁定&lt;/span&gt;" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#FFFFFF;strokeColor=#94A3B8;dashed=1;fontSize=11;fontFamily=PingFang SC;arcSize=12;" vertex="1" parent="1">
+          <mxGeometry x="534" y="108" width="220" height="50" as="geometry" />
+        </mxCell>
+        <mxCell id="u4" value="&lt;b&gt;现场作业人员 (PC/平板/PDA)&lt;/b&gt;&lt;br&gt;&lt;span style=&quot;font-size:10px;color:#475569;&quot;&gt;只读调阅装柜步骤 / 扫码看 SOP&lt;/span&gt;" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#FFFFFF;strokeColor=#94A3B8;fontSize=11;fontFamily=PingFang SC;arcSize=12;" vertex="1" parent="1">
+          <mxGeometry x="776" y="108" width="220" height="50" as="geometry" />
+        </mxCell>
+        <mxCell id="u5" value="&lt;b&gt;系统与业务管理员&lt;/b&gt;&lt;br&gt;&lt;span style=&quot;font-size:10px;color:#475569;&quot;&gt;RBAC授权 / 主数据 / 接口监控&lt;/span&gt;" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#FFFFFF;strokeColor=#94A3B8;fontSize=11;fontFamily=PingFang SC;arcSize=12;" vertex="1" parent="1">
+          <mxGeometry x="1018" y="108" width="222" height="50" as="geometry" />
+        </mxCell>
+
+        <!-- Layer 2: Frontend apps/web -->
+        <mxCell id="grp_web" value="" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#EFF6FF;strokeColor=#93C5FD;strokeWidth=1.5;arcSize=4;" vertex="1" parent="1">
+          <mxGeometry x="30" y="194" width="1230" height="154" as="geometry" />
+        </mxCell>
+        <mxCell id="lbl_web" value="&lt;b&gt;前端应用层 apps/web（React 19 + TypeScript + Tailwind + Three.js / R3F）&lt;/b&gt;" style="text;html=1;align=left;verticalAlign=middle;fontSize=13;fontColor=#1E40AF;fontFamily=PingFang SC;" vertex="1" parent="1">
+          <mxGeometry x="44" y="200" width="640" height="22" as="geometry" />
+        </mxCell>
+        <mxCell id="web_admin" value="&lt;b&gt;企业中后台菜单壳&lt;/b&gt;&lt;br&gt;&lt;span style=&quot;font-size:10.5px;color:#334155;&quot;&gt;· 系统配置（用户/角色/菜单/数据字典）&lt;br&gt;· 接口集成监控（接收日志/中间表/推ESB/任务）&lt;br&gt;· 基础数据（柜型/零件/规则/重排/目的国规则）&lt;br&gt;· KD订单/明细管理、策略创建、3方案并排比选&lt;/span&gt;" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#FFFFFF;strokeColor=#60A5FA;fontSize=12;align=left;spacingLeft=12;fontFamily=PingFang SC;arcSize=8;" vertex="1" parent="1">
+          <mxGeometry x="50" y="228" width="380" height="106" as="geometry" />
+        </mxCell>
+        <mxCell id="web_3d" value="&lt;b&gt;3D 装柜工作台（React-Three-Fiber）&lt;/b&gt;&lt;br&gt;&lt;span style=&quot;font-size:10.5px;color:#334155;&quot;&gt;· 方案列表 3D 只读预演（门/侧/俯/框架/剖面）&lt;br&gt;· 3D 方案修改页：拖入/拖出/移位/R旋转/换柜型&lt;br&gt;· 底部 3 表联动（柜内/移除/未装柜）+ 1..N 回放&lt;br&gt;· 作业步骤卡在线预览与浏览器打印 / PDF&lt;/span&gt;" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#FFFFFF;strokeColor=#60A5FA;fontSize=12;align=left;spacingLeft=12;fontFamily=PingFang SC;arcSize=8;" vertex="1" parent="1">
+          <mxGeometry x="454" y="228" width="406" height="106" as="geometry" />
+        </mxCell>
+        <mxCell id="web_worker" value="&lt;b&gt;浏览器 Web Worker&lt;/b&gt;&lt;br&gt;&lt;span style=&quot;font-size:10.5px;color:#5B21B6;&quot;&gt;内嵌 @smartpack/core（零DOM纯TS）&lt;/span&gt;&lt;br&gt;&lt;span style=&quot;font-size:10.5px;color:#334155;&quot;&gt;· 拖拽瞬时硬约束校验（红框理由）&lt;br&gt;· 支承率/对中度/A-D承重/危规靠门&lt;br&gt;· 重心偏移 / 分段配重 / VGM 即时计算&lt;/span&gt;" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#F5F3FF;strokeColor=#7C3AED;strokeWidth=1.5;fontSize=12;align=left;spacingLeft=12;fontFamily=PingFang SC;arcSize=8;" vertex="1" parent="1">
+          <mxGeometry x="884" y="228" width="356" height="106" as="geometry" />
+        </mxCell>
+
+        <!-- Layer 3 Left: Business Service Layer services/api -->
+        <mxCell id="grp_api" value="" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#ECFDF5;strokeColor=#6EE7B7;strokeWidth=1.5;arcSize=4;" vertex="1" parent="1">
+          <mxGeometry x="30" y="396" width="760" height="364" as="geometry" />
+        </mxCell>
+        <mxCell id="lbl_api" value="&lt;b&gt;业务服务层 services/api（Java · Spring Boot 3 + MyBatis-Plus + XXL-JOB）&lt;/b&gt;" style="text;html=1;align=left;verticalAlign=middle;fontSize=13;fontColor=#065F46;fontFamily=PingFang SC;" vertex="1" parent="1">
+          <mxGeometry x="44" y="402" width="600" height="22" as="geometry" />
+        </mxCell>
+        <mxCell id="api_sec" value="&lt;b&gt;认证鉴权与多维数据隔离拦截器&lt;/b&gt;&lt;span style=&quot;font-size:11px;color:#334155;&quot;&gt; — 集团 SSO (OAuth2/OIDC) + 本地 RBAC 菜单/按钮授权 + MyBatis-Plus 隔离拦截 (brand_code / kd_mode / dest_country)&lt;/span&gt;" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#FFFFFF;strokeColor=#34D399;fontSize=11.5;fontFamily=PingFang SC;arcSize=10;" vertex="1" parent="1">
+          <mxGeometry x="50" y="432" width="720" height="44" as="geometry" />
+        </mxCell>
+        <mxCell id="api_master" value="&lt;b&gt;系统与主数据服务&lt;/b&gt;&lt;br&gt;&lt;span style=&quot;font-size:10.5px;color:#334155;&quot;&gt;· RBAC/字典维护&lt;br&gt;· 柜型/门框/角件/VGM&lt;br&gt;· 装载规则与重排阈值&lt;br&gt;· 海运目的国/船司限重&lt;/span&gt;" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#FFFFFF;strokeColor=#34D399;fontSize=11.5;align=left;spacingLeft=10;fontFamily=PingFang SC;arcSize=8;" vertex="1" parent="1">
+          <mxGeometry x="50" y="492" width="228" height="122" as="geometry" />
+        </mxCell>
+        <mxCell id="api_order" value="&lt;b&gt;KD 订单与方案服务&lt;/b&gt;&lt;br&gt;&lt;span style=&quot;font-size:10.5px;color:#334155;&quot;&gt;· LoadingUnit 托/零件映射&lt;br&gt;· 承重A-D推导与手工覆写&lt;br&gt;· 双模式齐套校验&lt;br&gt;· 方案/柜级状态机与废止&lt;br&gt;· Excel 备货与步骤卡导出&lt;/span&gt;" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#FFFFFF;strokeColor=#34D399;fontSize=11.5;align=left;spacingLeft=10;fontFamily=PingFang SC;arcSize=8;" vertex="1" parent="1">
+          <mxGeometry x="296" y="492" width="228" height="122" as="geometry" />
+        </mxCell>
+        <mxCell id="api_task" value="&lt;b&gt;算柜任务调度器&lt;/b&gt;&lt;br&gt;&lt;span style=&quot;font-size:10.5px;color:#334155;&quot;&gt;· 整单3方案异步队列&lt;br&gt;· SSE / 轮询进度推送&lt;br&gt;· 单柜同步快算 (&amp;lt; 3s)&lt;br&gt;· 实绩满载率重算调度&lt;/span&gt;" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#FFFFFF;strokeColor=#34D399;fontSize=11.5;align=left;spacingLeft=10;fontFamily=PingFang SC;arcSize=8;" vertex="1" parent="1">
+          <mxGeometry x="542" y="492" width="228" height="122" as="geometry" />
+        </mxCell>
+        <mxCell id="api_int" value="&lt;b&gt;接口集成与 XXL-JOB 执行器&lt;/b&gt;&lt;br&gt;&lt;span style=&quot;font-size:10.5px;color:#334155;&quot;&gt;· 接收报文日志 (int_inbound_log) → 中间表 (int_kd_order_stg)&lt;br&gt;· XXL-JOB 定时解析入库 / 实绩扫码重算 / 推 ESB 重试&lt;br&gt;· 内置标准 REST Mock 入口（支持联调前全链路独立测试）&lt;/span&gt;" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#FFFFFF;strokeColor=#34D399;fontSize=11.5;align=left;spacingLeft=10;fontFamily=PingFang SC;arcSize=8;" vertex="1" parent="1">
+          <mxGeometry x="50" y="630" width="380" height="110" as="geometry" />
+        </mxCell>
+        <mxCell id="api_resv" value="&lt;b&gt;演进预留模块 [P2 与智能包装]&lt;/b&gt;&lt;br&gt;&lt;span style=&quot;font-size:10.5px;color:#334155;&quot;&gt;· P2：车架四层解耦槽位配置 (内/外槽 + 目的国规则)&lt;br&gt;· 包装：包材/托盘主数据 · 3策略包装方案 · 审批发布&lt;br&gt;· 包装 SOP (PC/平板/PDA扫码) · 订单包装成本核算&lt;/span&gt;" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#F0FDF4;strokeColor=#059669;dashed=1;dashPattern=6 4;fontSize=11.5;align=left;spacingLeft=10;fontFamily=PingFang SC;arcSize=8;" vertex="1" parent="1">
+          <mxGeometry x="448" y="630" width="322" height="110" as="geometry" />
+        </mxCell>
+
+        <!-- Layer 3 Right: Core Engine Layer services/engine -->
+        <mxCell id="grp_eng" value="" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#F5F3FF;strokeColor=#A78BFA;strokeWidth=1.5;arcSize=4;" vertex="1" parent="1">
+          <mxGeometry x="830" y="396" width="430" height="364" as="geometry" />
+        </mxCell>
+        <mxCell id="lbl_eng" value="&lt;b&gt;核心算力层 services/engine（Node.js 24 + Fastify + Worker Threads）&lt;/b&gt;" style="text;html=1;align=left;verticalAlign=middle;fontSize=12.5;fontColor=#5B21B6;fontFamily=PingFang SC;" vertex="1" parent="1">
+          <mxGeometry x="844" y="402" width="410" height="22" as="geometry" />
+        </mxCell>
+        <mxCell id="eng_api" value="&lt;b&gt;Engine 无状态 HTTP API&lt;/b&gt;&lt;br&gt;&lt;span style=&quot;font-size:10.5px;color:#334155;&quot;&gt;POST /engine/v1/solve-batch · solve-single · recalc-actual · validate-move&lt;/span&gt;" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#FFFFFF;strokeColor=#8B5CF6;fontSize=11.5;fontFamily=PingFang SC;arcSize=8;" vertex="1" parent="1">
+          <mxGeometry x="850" y="432" width="390" height="52" as="geometry" />
+        </mxCell>
+        <mxCell id="eng_pool" value="&lt;b&gt;Worker Threads 并发求解池&lt;/b&gt;&lt;br&gt;&lt;span style=&quot;font-size:10.5px;color:#334155;&quot;&gt;3 策略并行：MAX_UTIL (极致装载率) / MIN_TEU (最少当量降尾柜) / BALANCED (均衡易作业)&lt;/span&gt;" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#FFFFFF;strokeColor=#8B5CF6;fontSize=11.5;fontFamily=PingFang SC;arcSize=8;" vertex="1" parent="1">
+          <mxGeometry x="850" y="498" width="390" height="56" as="geometry" />
+        </mxCell>
+        <mxCell id="eng_core" value="&lt;b&gt;共享内核 @smartpack/core（前后端 100% 同源 TS 包）&lt;/b&gt;&lt;br&gt;&lt;span style=&quot;font-size:10.5px;color:#1E1B4B;&quot;&gt;· 10 步排布流水线 + 18 条重排回退状态机 + RuleTrace 日志&lt;br&gt;· 几何三判据（支承率≥80% / 对中度≤20% / 大不压小）+ A-D 承重&lt;br&gt;· 海运约束：CTU 分段配重(≤45%/50%) / 纵横重心偏移 / VGM含加固&lt;br&gt;· 角件与门框扣除 / IMDG 靠门不压顶 / 空隙防晃加固 / ISO 骨架车轴重&lt;br&gt;· 第 10 步综合评分与否决条款（TEU多≥2且优势&amp;lt;3pp不推荐）&lt;br&gt;· 预留钩子：P2 车架四层解耦槽位（步骤2/7）+ 包装两级装箱核&lt;/span&gt;" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#EDE9FE;strokeColor=#7C3AED;strokeWidth=2;fontSize=11.5;align=left;spacingLeft=10;fontFamily=PingFang SC;arcSize=8;" vertex="1" parent="1">
+          <mxGeometry x="850" y="568" width="390" height="172" as="geometry" />
+        </mxCell>
+
+        <!-- Layer 4: Persistence Layer -->
+        <mxCell id="grp_db" value="" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#FFFBEB;strokeColor=#FCD34D;strokeWidth=1.5;arcSize=4;" vertex="1" parent="1">
+          <mxGeometry x="30" y="796" width="1230" height="110" as="geometry" />
+        </mxCell>
+        <mxCell id="lbl_db" value="&lt;b&gt;数据持久化层&lt;/b&gt;" style="text;html=1;align=left;verticalAlign=middle;fontSize=12.5;fontColor=#92400E;fontFamily=PingFang SC;" vertex="1" parent="1">
+          <mxGeometry x="44" y="802" width="140" height="22" as="geometry" />
+        </mxCell>
+        <mxCell id="db_mysql" value="&lt;b&gt;MySQL 8.0（关系业务表 + JSON 快照）&lt;/b&gt;&lt;br&gt;&lt;span style=&quot;font-size:10.5px;color:#334155;&quot;&gt;sys_* RBAC权限 · int_* 报文日志与中间表 · md_* 柜型/海运规则/重排参数 · biz_* KD订单/LoadingUnit/3方案与3D坐标/实绩复盘 [含P2/包装外键]&lt;/span&gt;" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#FFFFFF;strokeColor=#F59E0B;fontSize=11.5;align=left;spacingLeft=12;fontFamily=PingFang SC;arcSize=8;" vertex="1" parent="1">
+          <mxGeometry x="50" y="828" width="800" height="64" as="geometry" />
+        </mxCell>
+        <mxCell id="db_redis" value="&lt;b&gt;Redis 7（缓存与进度状态）&lt;/b&gt;&lt;br&gt;&lt;span style=&quot;font-size:10.5px;color:#334155;&quot;&gt;SSO 会话 · RBAC/字典缓存 · 算柜任务实时进度 · 分布式锁&lt;/span&gt;" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#FFFFFF;strokeColor=#F59E0B;fontSize=11.5;align=left;spacingLeft=12;fontFamily=PingFang SC;arcSize=8;" vertex="1" parent="1">
+          <mxGeometry x="874" y="828" width="366" height="64" as="geometry" />
+        </mxCell>
+
+        <!-- Right Column: External Enterprise Systems (x=1340..1690) -->
+        <mxCell id="grp_ext" value="" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#FFF7ED;strokeColor=#FDBA74;strokeWidth=1.5;arcSize=4;" vertex="1" parent="1">
+          <mxGeometry x="1340" y="78" width="350" height="828" as="geometry" />
+        </mxCell>
+        <mxCell id="lbl_ext" value="&lt;b&gt;外部企业系统与集成总线&lt;/b&gt;" style="text;html=1;align=left;verticalAlign=middle;fontSize=13;fontColor=#9A3412;fontFamily=PingFang SC;" vertex="1" parent="1">
+          <mxGeometry x="1354" y="84" width="240" height="22" as="geometry" />
+        </mxCell>
+        <mxCell id="ext_sso" value="&lt;b&gt;集团用户中心（SSO）&lt;/b&gt;&lt;br&gt;&lt;span style=&quot;font-size:10.5px;color:#334155;&quot;&gt;OAuth2/OIDC 统一认证鉴权 · 组织与工号同步&lt;/span&gt;" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#FFFFFF;strokeColor=#FB923C;fontSize=11.5;fontFamily=PingFang SC;arcSize=8;" vertex="1" parent="1">
+          <mxGeometry x="1370" y="122" width="286" height="74" as="geometry" />
+        </mxCell>
+        <mxCell id="ext_esb" value="&lt;b&gt;企业服务总线（ESB）&lt;/b&gt;&lt;br&gt;&lt;span style=&quot;font-size:10.5px;color:#334155;&quot;&gt;异步消息路由 · 报文幂等 · 接收/回推通道&lt;/span&gt;" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#FFFFFF;strokeColor=#F97316;strokeWidth=1.8;fontSize=12;fontFamily=PingFang SC;arcSize=8;" vertex="1" parent="1">
+          <mxGeometry x="1370" y="232" width="286" height="90" as="geometry" />
+        </mxCell>
+        <mxCell id="ext_kdms" value="&lt;b&gt;KDMS（KD 制造执行系统）&lt;/b&gt;&lt;br&gt;&lt;span style=&quot;font-size:10.5px;color:#334155;&quot;&gt;· 下发 KD 订单(DKD/SKD/CKD)与打托数据&lt;br&gt;· 接收虚拟柜分配、装箱步骤与 SOP 摘要&lt;br&gt;· 回传现场实物扫描装柜实绩&lt;/span&gt;" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#FFFFFF;strokeColor=#FB923C;fontSize=11.5;align=left;spacingLeft=10;fontFamily=PingFang SC;arcSize=8;" vertex="1" parent="1">
+          <mxGeometry x="1370" y="360" width="286" height="156" as="geometry" />
+        </mxCell>
+        <mxCell id="ext_rnd" value="&lt;b&gt;研发系统（R&amp;amp;D / KD-BOM）&lt;/b&gt;&lt;br&gt;&lt;span style=&quot;font-size:10.5px;color:#334155;&quot;&gt;零件号 / 外形尺寸 / 净重 / BOM 层级唯一来源&lt;/span&gt;" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#FFFFFF;strokeColor=#FB923C;fontSize=11.5;fontFamily=PingFang SC;arcSize=8;" vertex="1" parent="1">
+          <mxGeometry x="1370" y="556" width="286" height="106" as="geometry" />
+        </mxCell>
+        <mxCell id="ext_pur" value="&lt;b&gt;采购与财务系统 [包装预留]&lt;/b&gt;&lt;br&gt;&lt;span style=&quot;font-size:10.5px;color:#334155;&quot;&gt;· 采购系统：包材台账单价实时/定时下发&lt;br&gt;· 财务系统：单件/批次订单包装成本回传&lt;/span&gt;" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#FFFBF5;strokeColor=#EA580C;dashed=1;dashPattern=6 4;fontSize=11.5;align=left;spacingLeft=10;fontFamily=PingFang SC;arcSize=8;" vertex="1" parent="1">
+          <mxGeometry x="1370" y="700" width="286" height="146" as="geometry" />
+        </mxCell>
+
+        <!-- Legend Bar -->
+        <mxCell id="legend_bg" value="" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#F8FAFC;strokeColor=#E2E8F0;arcSize=8;" vertex="1" parent="1">
+          <mxGeometry x="30" y="928" width="1660" height="44" as="geometry" />
+        </mxCell>
+        <mxCell id="legend_txt" value="&lt;b&gt;图例说明：&lt;/b&gt;  ━━ 实线：P1 落地核心交互链路    ┄┄ 紫色粗虚线：Monorepo 共享同源核心包（@smartpack/core）    ┄┄ 虚线框：P2 车架槽位与智能零件包装预留扩展模块" style="text;html=1;align=left;verticalAlign=middle;fontSize=11.5;fontColor=#475569;fontFamily=PingFang SC;" vertex="1" parent="1">
+          <mxGeometry x="50" y="934" width="1620" height="32" as="geometry" />
+        </mxCell>
+
+        <!-- Connectors -->
+        <mxCell id="e_u_web" value="HTTPS / 浏览器" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;strokeColor=#64748B;strokeWidth=1.4;fontSize=10;fontFamily=PingFang SC;labelBackgroundColor=#ffffff;" edge="1" parent="1" source="grp_user" target="grp_web">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+
+        <mxCell id="e_3d_ww" value="校验/算力" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;startArrow=classic;endArrow=classic;strokeColor=#7C3AED;strokeWidth=1.4;fontSize=10;fontFamily=PingFang SC;labelBackgroundColor=#ffffff;" edge="1" parent="1" source="web_3d" target="web_worker">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+
+        <!-- Shared core link in 80px wide corridor (x=1260..1340) -->
+        <mxCell id="e_shared_core" value="Monorepo&lt;br&gt;同源共享&lt;br&gt;TS 核心包" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;startArrow=classic;endArrow=classic;dashed=1;dashPattern=6 4;strokeColor=#7C3AED;strokeWidth=2;fontSize=10;fontColor=#5B21B6;fontFamily=PingFang SC;labelBackgroundColor=#ffffff;exitX=1;exitY=0.5;exitDx=0;exitDy=0;entryX=1;entryY=0.5;entryDx=0;entryDy=0;" edge="1" parent="1" source="web_worker" target="eng_core">
+          <mxGeometry x="0.06" relative="1" as="geometry">
+            <Array as="points">
+              <mxPoint x="1294" y="281" />
+              <mxPoint x="1294" y="654" />
+            </Array>
+            <mxPoint as="offset" />
+          </mxGeometry>
+        </mxCell>
+
+        <mxCell id="e_web_api" value="REST / SSE" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;strokeColor=#059669;strokeWidth=1.6;fontSize=10;fontFamily=PingFang SC;labelBackgroundColor=#ffffff;exitX=0.5;exitY=1;exitDx=0;exitDy=0;entryX=0.25;entryY=0;entryDx=0;entryDy=0;" edge="1" parent="1" source="web_admin" target="api_sec">
+          <mxGeometry relative="1" as="geometry">
+            <Array as="points">
+              <mxPoint x="240" y="372" />
+              <mxPoint x="230" y="372" />
+            </Array>
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="e_3d_api" value="保存 / 单柜重算 / 导出" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;strokeColor=#059669;strokeWidth=1.6;fontSize=10;fontFamily=PingFang SC;labelBackgroundColor=#ffffff;exitX=0.5;exitY=1;exitDx=0;exitDy=0;entryX=0.75;entryY=0;entryDx=0;entryDy=0;" edge="1" parent="1" source="web_3d" target="api_sec">
+          <mxGeometry relative="1" as="geometry">
+            <Array as="points">
+              <mxPoint x="657" y="372" />
+              <mxPoint x="590" y="372" />
+            </Array>
+          </mxGeometry>
+        </mxCell>
+
+        <mxCell id="e_api_eng" value="同步/异步 HTTP" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;startArrow=classic;endArrow=classic;strokeColor=#7C3AED;strokeWidth=1.8;fontSize=10;fontFamily=PingFang SC;labelBackgroundColor=#ffffff;exitX=1;exitY=0.5;exitDx=0;exitDy=0;entryX=0;entryY=0.5;entryDx=0;entryDy=0;" edge="1" parent="1" source="api_task" target="eng_api">
+          <mxGeometry relative="1" as="geometry">
+            <Array as="points">
+              <mxPoint x="810" y="553" />
+              <mxPoint x="810" y="458" />
+            </Array>
+          </mxGeometry>
+        </mxCell>
+
+        <mxCell id="e_eng_1" value="" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;strokeColor=#7C3AED;strokeWidth=1.5;" edge="1" parent="1" source="eng_api" target="eng_pool">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e_eng_2" value="" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;strokeColor=#7C3AED;strokeWidth=1.5;" edge="1" parent="1" source="eng_pool" target="eng_core">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+
+        <mxCell id="e_api_mysql" value="MyBatis-Plus 读写" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;strokeColor=#D97706;strokeWidth=1.6;fontSize=10;fontFamily=PingFang SC;labelBackgroundColor=#ffffff;exitX=0.45;exitY=1;exitDx=0;exitDy=0;entryX=0.4;entryY=0;entryDx=0;entryDy=0;" edge="1" parent="1" source="grp_api" target="db_mysql">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e_api_redis" value="任务进度 / 会话" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;strokeColor=#D97706;strokeWidth=1.4;fontSize=10;fontFamily=PingFang SC;labelBackgroundColor=#ffffff;exitX=0.82;exitY=1;exitDx=0;exitDy=0;entryX=0.5;entryY=0;entryDx=0;entryDy=0;" edge="1" parent="1" source="api_task" target="db_redis">
+          <mxGeometry x="0.82" relative="1" as="geometry">
+            <Array as="points">
+              <mxPoint x="729" y="622" />
+              <mxPoint x="808" y="622" />
+              <mxPoint x="808" y="778" />
+              <mxPoint x="1057" y="778" />
+            </Array>
+            <mxPoint as="offset" />
+          </mxGeometry>
+        </mxCell>
+
+        <mxCell id="e_sso_api" value="SSO 鉴权/用户同步" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;startArrow=classic;endArrow=classic;strokeColor=#EA580C;strokeWidth=1.4;fontSize=10;fontFamily=PingFang SC;labelBackgroundColor=#ffffff;exitX=0;exitY=0.5;exitDx=0;exitDy=0;entryX=0.88;entryY=0;entryDx=0;entryDy=0;" edge="1" parent="1" source="ext_sso" target="api_sec">
+          <mxGeometry x="-0.15" relative="1" as="geometry">
+            <Array as="points">
+              <mxPoint x="1322" y="159" />
+              <mxPoint x="1322" y="372" />
+              <mxPoint x="684" y="372" />
+            </Array>
+            <mxPoint as="offset" />
+          </mxGeometry>
+        </mxCell>
+
+        <mxCell id="e_esb_api" value="异步报文接入与方案回推" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;startArrow=classic;endArrow=classic;strokeColor=#EA580C;strokeWidth=1.8;fontSize=10;fontFamily=PingFang SC;labelBackgroundColor=#ffffff;exitX=0;exitY=0.5;exitDx=0;exitDy=0;entryX=0.5;entryY=1;entryDx=0;entryDy=0;" edge="1" parent="1" source="ext_esb" target="api_int">
+          <mxGeometry x="0.35" relative="1" as="geometry">
+            <Array as="points">
+              <mxPoint x="1322" y="277" />
+              <mxPoint x="1322" y="778" />
+              <mxPoint x="240" y="778" />
+            </Array>
+            <mxPoint as="offset" />
+          </mxGeometry>
+        </mxCell>
+
+        <mxCell id="e_kdms_esb" value="" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;startArrow=classic;endArrow=classic;strokeColor=#EA580C;strokeWidth=1.5;" edge="1" parent="1" source="ext_kdms" target="ext_esb">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e_rnd_esb" value="KD-BOM" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;strokeColor=#EA580C;strokeWidth=1.4;fontSize=10;fontFamily=PingFang SC;labelBackgroundColor=#ffffff;exitX=1;exitY=0.5;exitDx=0;exitDy=0;entryX=1;entryY=0.6;entryDx=0;entryDy=0;" edge="1" parent="1" source="ext_rnd" target="ext_esb">
+          <mxGeometry x="-0.5" relative="1" as="geometry">
+            <Array as="points">
+              <mxPoint x="1672" y="609" />
+              <mxPoint x="1672" y="286" />
+            </Array>
+            <mxPoint as="offset" />
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="e_pur_esb" value="成本/单价" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;startArrow=classic;endArrow=classic;dashed=1;strokeColor=#EA580C;strokeWidth=1.3;fontSize=10;fontFamily=PingFang SC;labelBackgroundColor=#ffffff;exitX=0;exitY=0.5;exitDx=0;exitDy=0;entryX=0;entryY=0.8;entryDx=0;entryDy=0;" edge="1" parent="1" source="ext_pur" target="ext_esb">
+          <mxGeometry x="-0.55" relative="1" as="geometry">
+            <Array as="points">
+              <mxPoint x="1352" y="773" />
+              <mxPoint x="1352" y="304" />
+            </Array>
+            <mxPoint as="offset" />
+          </mxGeometry>
+        </mxCell>
+
+      </root>
+    </mxGraphModel>
+  </diagram>
+</mxfile>

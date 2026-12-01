@@ -1,27 +1,28 @@
 import { CircleAlert, Container, Info, ListChecks, OctagonAlert, PackageOpen, TriangleAlert, Waves, Wand2 } from 'lucide-react';
 import type { Severity, Violation, ViolationKind } from '../../domain/types';
+import { useI18n } from '../../i18n';
 import { useEvaluation } from '../../state/hooks';
 import { useStore } from '../../state/store';
 import { Button } from '../common/Button';
 import { Chip } from '../common/Chip';
 import { scrollToItemTable } from './navigation';
 import { Section } from './Section';
-import { SEVERITY_LABEL, SEVERITY_ORDER, stageShort } from './shellFormat';
+import { severityLabel, SEVERITY_ORDER, stageShort } from './shellFormat';
 
 const ICON: Record<Severity, typeof Info> = { error: OctagonAlert, warning: TriangleAlert, info: Info };
 const TONE: Record<Severity, string> = { error: 'text-bad', warning: 'text-warn', info: 'text-info' };
-/** Kind-specific icon and short title for tanker checks. */
-const KIND_INFO: Partial<Record<ViolationKind, { icon: typeof Info; title: string }>> = {
-  bulk: { icon: Container, title: 'Bulk rule' },
-  surge: { icon: Waves, title: 'Liquid surge' },
-};
 
 function ViolationRow({ v }: { v: Violation }) {
+  const { locale, t } = useI18n();
   const select = useStore((s) => s.select);
   const requestFocus = useStore((s) => s.requestFocus);
   const applyFix = useStore((s) => s.applyFix);
   const toast = useStore((s) => s.toast);
-  const kind = KIND_INFO[v.kind];
+  const kindMeta: Partial<Record<ViolationKind, { icon: typeof Info; title: string }>> = {
+    bulk: { icon: Container, title: t('checks.bulkRule') },
+    surge: { icon: Waves, title: t('checks.liquidSurge') },
+  };
+  const kind = kindMeta[v.kind];
   const Icon = kind?.icon ?? ICON[v.severity];
   const focusable = v.unitIds.length > 0;
   return (
@@ -35,13 +36,13 @@ function ViolationRow({ v }: { v: Violation }) {
           requestFocus(v.unitIds[0]);
         }}
         className="min-w-0 flex-1 rounded text-left text-xs leading-snug text-ink focus-visible:outline-2 focus-visible:outline-accent disabled:cursor-default"
-        title={focusable ? 'Select and focus the units involved' : undefined}
+        title={focusable ? t('checks.focusTitle') : undefined}
       >
         {kind && <span className={`mr-1 font-semibold ${TONE[v.severity]}`}>{kind.title}:</span>}
         {v.message}
         {v.stage !== undefined && (
           <Chip tone={v.stage === 0 ? 'neutral' : 'info'} className="ml-1.5 align-[1px]">
-            {stageShort(v.stage)}
+            {stageShort(v.stage, locale)}
           </Chip>
         )}
       </button>
@@ -55,10 +56,10 @@ function ViolationRow({ v }: { v: Violation }) {
           onClick={() => {
             const fix = v.fix!;
             applyFix(fix.action);
-            toast(`Applied: ${fix.label}`, 'success');
+            toast(t('checks.applied', { label: fix.label }), 'success');
           }}
         >
-          Fix
+          {t('checks.fix')}
         </Button>
       )}
     </li>
@@ -67,6 +68,7 @@ function ViolationRow({ v }: { v: Violation }) {
 
 /** Violations of the active vehicle grouped by severity, with one-click fixes and camera focus. */
 export function ViolationsList({ vehicleId }: { vehicleId: string }) {
+  const { locale, t } = useI18n();
   const evaluation = useEvaluation();
   const setTableTab = useStore((s) => s.setTableTab);
   const list = evaluation.byVehicle[vehicleId]?.violations ?? [];
@@ -77,27 +79,27 @@ export function ViolationsList({ vehicleId }: { vehicleId: string }) {
 
   return (
     <Section
-      title="Checks"
+      title={t('checks.title')}
       icon={<ListChecks />}
       right={
         list.length === 0 ? (
-          <Chip tone="ok">All clear</Chip>
+          <Chip tone="ok">{t('checks.allClear')}</Chip>
         ) : (
           <span className="flex gap-1">
-            {errors > 0 && <Chip tone="bad">{errors} error{errors === 1 ? '' : 's'}</Chip>}
-            {warnings > 0 && <Chip tone="warn">{warnings} warning{warnings === 1 ? '' : 's'}</Chip>}
+            {errors > 0 && <Chip tone="bad">{t(errors === 1 ? 'checks.errorCount' : 'checks.errorCountPlural', { n: errors })}</Chip>}
+            {warnings > 0 && <Chip tone="warn">{t(warnings === 1 ? 'checks.warningCount' : 'checks.warningCountPlural', { n: warnings })}</Chip>}
           </span>
         )
       }
     >
-      {list.length === 0 && <p className="text-xs text-muted">Every axle, weight, stacking, temperature, hazmat and unloading-order check passes at departure and after each stop.</p>}
+      {list.length === 0 && <p className="text-xs text-muted">{t('checks.allPass')}</p>}
       {SEVERITY_ORDER.map((sev) => {
         const items = list.filter((v) => v.severity === sev);
         if (!items.length) return null;
         return (
           <div key={sev} className="mb-2 last:mb-0">
             <h4 className={`mb-0.5 flex items-center gap-1.5 text-[10.5px] font-semibold uppercase tracking-wide ${TONE[sev]}`}>
-              {SEVERITY_LABEL[sev]} <span className="num text-muted">{items.length}</span>
+              {severityLabel(sev, locale)} <span className="num text-muted">{items.length}</span>
             </h4>
             <ul>
               {items.map((v) => (
@@ -117,15 +119,13 @@ export function ViolationsList({ vehicleId }: { vehicleId: string }) {
           className="mt-2 flex w-full items-center gap-2 rounded-lg border border-dashed border-line-strong px-2.5 py-2 text-left text-xs text-ink-soft hover:bg-black/[0.03] focus-visible:outline-2 focus-visible:outline-accent"
         >
           <PackageOpen className="h-3.5 w-3.5 text-muted" aria-hidden />
-          <span className="flex-1">
-            {unplaced} unit{unplaced === 1 ? '' : 's'} not on any vehicle
-          </span>
-          <span className="text-muted">Show</span>
+          <span className="flex-1">{t(unplaced === 1 ? 'checks.unplacedOne' : 'checks.unplacedMany', { n: unplaced })}</span>
+          <span className="text-muted">{t('common.show')}</span>
         </button>
       )}
       {elsewhere > 0 && (
         <p className="mt-2 flex items-center gap-1.5 text-[11px] text-muted">
-          <CircleAlert className="h-3.5 w-3.5" aria-hidden /> {elsewhere} more on other vehicles
+          <CircleAlert className="h-3.5 w-3.5" aria-hidden /> {t('checks.elsewhere', { n: elsewhere })}
         </p>
       )}
     </Section>
