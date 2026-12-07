@@ -6,6 +6,9 @@ import rateLimit from '@fastify/rate-limit';
 import { ZodError } from 'zod';
 import type { AppEnv } from './config/env';
 import { checkDbHealth, type DbPool } from './db/pool';
+import { AppHttpError, createAuthGuards } from './middleware/auth';
+import { registerAdminRoutes } from './routes/admin';
+import { registerAuthRoutes } from './routes/auth';
 
 export interface BuildAppOptions {
   env: AppEnv;
@@ -34,6 +37,15 @@ export async function buildApp(opts: BuildAppOptions): Promise<FastifyInstance> 
   });
 
   app.setErrorHandler((err, _req, reply) => {
+    if (err instanceof AppHttpError) {
+      return reply.status(err.statusCode).send({
+        error: {
+          code: err.code,
+          message: err.message,
+          ...(err.details !== undefined ? { details: err.details } : {}),
+        },
+      });
+    }
     if (err instanceof ZodError) {
       return reply.status(400).send({
         error: {
@@ -74,6 +86,10 @@ export async function buildApp(opts: BuildAppOptions): Promise<FastifyInstance> 
     };
     return reply.status(ok ? 200 : 503).send(payload);
   });
+
+  const guards = createAuthGuards(opts.env, opts.pool);
+  registerAuthRoutes(app, { env: opts.env, pool: opts.pool, guards });
+  registerAdminRoutes(app, { env: opts.env, pool: opts.pool, guards });
 
   return app;
 }

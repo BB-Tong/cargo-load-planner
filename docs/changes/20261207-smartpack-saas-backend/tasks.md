@@ -31,7 +31,7 @@
 ---
 
 ## Slice 2：认证体系、RBAC 守卫、用户管理与系统阈值配置 API
-- [ ] **状态**：待开始
+- [x] **状态**：已完成
 - **本片目标**：落地账号密码登录（`scrypt`）、HttpOnly JWT + Refresh Token 轮换与吊销、改密接口、服务端 4 角色 RBAC 与品牌范围守卫，以及 `BIZ_ADMIN` 专属的用户管理、系统阈值配置（含硬上限与乐观锁）、一键加载演示数据与审计日志接口。
 - **允许改动文件**：
   - `server/auth/{password.ts,jwt.ts}`、`server/middleware/auth.ts`

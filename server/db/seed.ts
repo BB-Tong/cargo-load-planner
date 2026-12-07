@@ -1,4 +1,3 @@
-import crypto from 'node:crypto';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
@@ -8,21 +7,9 @@ import {
   SEED_PARTS,
   SEED_REPACK_CONFIG,
 } from '../../src/smartpack/seedData';
+import { hashPassword } from '../auth/password';
 import { loadEnv, type AppEnv } from '../config/env';
 import { createPool, withTenantTx, withTx, type DbPool } from './pool';
-
-export function hashScryptPassword(password: string): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const salt = crypto.randomBytes(16).toString('hex');
-    crypto.scrypt(password, salt, 64, (err, derivedKey) => {
-      if (err) {
-        reject(err);
-        return;
-      }
-      resolve(`scrypt$${salt}$${derivedKey.toString('hex')}`);
-    });
-  });
-}
 
 export async function runInitialSeed(
   pool: DbPool,
@@ -45,7 +32,7 @@ export async function runInitialSeed(
     return orgRes.rows[0].id;
   });
 
-  const adminPasswordHash = await hashScryptPassword(env.DEFAULT_ADMIN_PASSWORD);
+  const adminPasswordHash = await hashPassword(env.DEFAULT_ADMIN_PASSWORD);
 
   const adminCreated = await withTenantTx(pool, orgId, async (client) => {
     await client.query(

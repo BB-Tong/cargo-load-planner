@@ -1,0 +1,292 @@
+import crypto from 'node:crypto';
+import { describe, expect, it } from 'vitest';
+import { buildApp } from '../app';
+import { hashPassword, verifyPassword } from '../auth/password';
+import { loadEnv } from '../config/env';
+import type { DbClient, DbPool, QueryResultLike } from '../db/pool';
+
+interface StoredUser {
+  id: string;
+  organization_id: string;
+  username: string;
+  display_name: string;
+  password_hash: string;
+  role_code: 'BIZ_ADMIN' | 'LOAD_PLANNER' | 'PACK_ENG' | 'OPERATOR';
+  allowed_brands: string[];
+  status: 'ACTIVE' | 'DISABLED';
+  must_change_password: boolean;
+  last_login_at: string | null;
+  version: number;
+  created_at: string;
+  updated_at: string;
+}
+
+interface StoredRefreshToken {
+  id: string;
+  organization_id: string;
+  user_id: string;
+  token_hash: string;
+  expires_at: string;
+  revoked_at: string | null;
+}
+
+function createAuthTestPool(orgId: string, initialUsers: StoredUser[]): DbPool {
+  const users = [...initialUsers];
+  const tokens: StoredRefreshToken[] = [];
+  const audits: Array<Record<string, unknown>> = [];
+
+  const runQuery = async <T = Record<string, unknown>>(
+    sql: string,
+    values: unknown[] = [],
+  ): Promise<QueryResultLike<T>> => {
+    const q = sql.replace(/\s+/g, ' ').trim();
+    if (q === 'BEGIN' || q === 'COMMIT' || q === 'ROLLBACK' || q.startsWith("SELECT set_config('app.current_org_id'")) {
+      return { rows: [], rowCount: 0 };
+    }
+    if (q.startsWith('SELECT id, status FROM organizations WHERE code = $1')) {
+      return {
+        rows: (values[0] === 'GAC_DEFAULT' ? [{ id: orgId, status: 'ACTIVE' }] : []) as T[],
+        rowCount: values[0] === 'GAC_DEFAULT' ? 1 : 0,
+      };
+    }
+    if (q.includes('FROM users WHERE organization_id = $1 AND username = $2')) {
+      const found = users.filter((u) => u.organization_id === values[0] && u.username === values[1]);
+      return { rows: found as unknown as T[], rowCount: found.length };
+    }
+    if (q.includes('FROM users WHERE id = $1 AND organization_id = $2')) {
+      const found = users.filter((u) => u.id === values[0] && u.organization_id === values[1]);
+      return { rows: found as unknown as T[], rowCount: found.length };
+    }
+    if (q.startsWith('UPDATE users SET last_login_at = NOW()')) {
+      const u = users.find((x) => x.id === values[0]);
+      if (u) u.last_login_at = new Date().toISOString();
+      return { rows: [], rowCount: u ? 1 : 0 };
+    }
+    if (q.startsWith('INSERT INTO auth_refresh_tokens')) {
+      tokens.push({
+        id: crypto.randomUUID(),
+        organization_id: String(values[0]),
+        user_id: String(values[1]),
+        token_hash: String(values[2]),
+        expires_at: String(values[3]),
+        revoked_at: null,
+      });
+      return { rows: [], rowCount: 1 };
+    }
+    if (q.includes('FROM auth_refresh_tokens t JOIN users u ON u.id = t.user_id')) {
+      const t = tokens.find((x) => x.token_hash === values[0] && x.organization_id === values[1]);
+      if (!t) return { rows: [], rowCount: 0 };
+      const u = users.find((x) => x.id === t.user_id);
+      if (!u) return { rows: [], rowCount: 0 };
+      return {
+        rows: [
+          {
+            token_id: t.id,
+            user_id: t.user_id,
+            revoked_at: t.revoked_at,
+            expires_at: t.expires_at,
+            username: u.username,
+            display_name: u.display_name,
+            role_code: u.role_code,
+            allowed_brands: u.allowed_brands,
+            user_status: u.status,
+            must_change_password: u.must_change_password,
+          },
+        ] as unknown as T[],
+        rowCount: 1,
+      };
+    }
+    if (q.startsWith('UPDATE auth_refresh_tokens SET revoked_at = NOW() WHERE id = $1')) {
+      const t = tokens.find((x) => x.id === values[0] && x.revoked_at === null);
+      if (t) t.revoked_at = new Date().toISOString();
+      return { rows: [], rowCount: t ? 1 : 0 };
+    }
+    if (q.startsWith('UPDATE auth_refresh_tokens SET revoked_at = NOW() WHERE token_hash = $1')) {
+      const t = tokens.find((x) => x.token_hash === values[0] && x.revoked_at === null);
+      if (t) t.revoked_at = new Date().toISOString();
+      return { rows: [], rowCount: t ? 1 : 0 };
+    }
+    if (q.startsWith('UPDATE auth_refresh_tokens SET revoked_at = NOW() WHERE user_id = $1')) {
+      let count = 0;
+      for (const t of tokens) {
+        if (t.user_id === values[0] && t.revoked_at === null) {
+          t.revoked_at = new Date().toISOString();
+          count++;
+        }
+      }
+      return { rows: [], rowCount: count };
+    }
+    if (q.startsWith('UPDATE users SET password_hash = $1, must_change_password = FALSE')) {
+      const u = users.find((x) => x.id === values[1] && x.organization_id === values[2]);
+      if (u) {
+        u.password_hash = String(values[0]);
+        u.must_change_password = false;
+        u.version += 1;
+      }
+      return { rows: [], rowCount: u ? 1 : 0 };
+    }
+    if (q.startsWith('INSERT INTO audit_logs')) {
+      audits.push({ action: values[3], summary: values[6] });
+      return { rows: [], rowCount: 1 };
+    }
+    throw new Error(`Unhandled query in auth test mock: ${q}`);
+  };
+
+  return {
+    query: runQuery,
+    async connect(): Promise<DbClient> {
+      return {
+        query: runQuery,
+        release() {},
+      };
+    },
+  };
+}
+
+function cookieHeaderFromRes(res: { cookies: Array<{ name: string; value: string }> }): string {
+  return res.cookies.filter((c) => c.value).map((c) => `${c.name}=${c.value}`).join('; ');
+}
+
+describe('auth routes & scrypt password security', () => {
+  it('hashes and verifies passwords with scrypt and rejects malformed hashes', async () => {
+    const hash = await hashPassword('StrongPass@2026');
+    expect(hash.startsWith('scrypt$')).toBe(true);
+    expect(await verifyPassword('StrongPass@2026', hash)).toBe(true);
+    expect(await verifyPassword('WrongPass', hash)).toBe(false);
+    expect(await verifyPassword('StrongPass@2026', 'plain-text')).toBe(false);
+  });
+
+  it('completes login -> /me -> refresh rotation (blocking replay) -> change-password -> logout', async () => {
+    const orgId = '11111111-1111-4111-8111-111111111111';
+    const userId = '22222222-2222-4222-8222-222222222222';
+    const disabledId = '33333333-3333-4333-8333-333333333333';
+    const passHash = await hashPassword('Admin@123456');
+
+    const users: StoredUser[] = [
+      {
+        id: userId,
+        organization_id: orgId,
+        username: 'admin',
+        display_name: '系统管理员',
+        password_hash: passHash,
+        role_code: 'BIZ_ADMIN',
+        allowed_brands: ['GAC_AION', 'GAC_TRUMPCHI'],
+        status: 'ACTIVE',
+        must_change_password: true,
+        last_login_at: null,
+        version: 1,
+        created_at: new Date().toISOString(),
+        updated_at: new Date().toISOString(),
+      },
+      {
+        id: disabledId,
+        organization_id: orgId,
+        username: 'disabled_user',
+        display_name: '已停用',
+        password_hash: passHash,
+        role_code: 'OPERATOR',
+        allowed_brands: ['GAC_AION'],
+        status: 'DISABLED',
+        must_change_password: false,
+        last_login_at: null,
+        version: 1,
+        created_at: new Date().toISOString(),
+        updated_at: new Date().toISOString(),
+      },
+    ];
+
+    const pool = createAuthTestPool(orgId, users);
+    const app = await buildApp({ env: loadEnv({ NODE_ENV: 'test' }), pool, logger: false });
+
+    try {
+      // Disabled user rejected
+      const disabledLogin = await app.inject({
+        method: 'POST',
+        url: '/api/v1/auth/login',
+        payload: { username: 'disabled_user', password: 'Admin@123456' },
+      });
+      expect(disabledLogin.statusCode).toBe(401);
+
+      // Valid login
+      const loginRes = await app.inject({
+        method: 'POST',
+        url: '/api/v1/auth/login',
+        payload: { username: 'admin', password: 'Admin@123456' },
+      });
+      expect(loginRes.statusCode).toBe(200);
+      expect(loginRes.json().user).toMatchObject({
+        userId,
+        organizationId: orgId,
+        role: 'BIZ_ADMIN',
+        mustChangePassword: true,
+      });
+
+      const initialCookies = cookieHeaderFromRes(loginRes);
+      expect(initialCookies).toContain('sp_access_token=');
+      expect(initialCookies).toContain('sp_refresh_token=');
+
+      // /me
+      const meRes = await app.inject({
+        method: 'GET',
+        url: '/api/v1/auth/me',
+        headers: { cookie: initialCookies },
+      });
+      expect(meRes.statusCode).toBe(200);
+      expect(meRes.json().user.username).toBe('admin');
+
+      // Refresh rotates token
+      const refreshRes = await app.inject({
+        method: 'POST',
+        url: '/api/v1/auth/refresh',
+        headers: { cookie: initialCookies },
+      });
+      expect(refreshRes.statusCode).toBe(200);
+      const rotatedCookies = cookieHeaderFromRes(refreshRes);
+
+      // Replay of old refresh token fails
+      const replayRes = await app.inject({
+        method: 'POST',
+        url: '/api/v1/auth/refresh',
+        headers: { cookie: initialCookies },
+      });
+      expect(replayRes.statusCode).toBe(401);
+
+      // Change password
+      const wrongChange = await app.inject({
+        method: 'POST',
+        url: '/api/v1/auth/change-password',
+        headers: { cookie: rotatedCookies },
+        payload: { currentPassword: 'WrongPassword', newPassword: 'NewStrong@2026' },
+      });
+      expect(wrongChange.statusCode).toBe(400);
+
+      const changeRes = await app.inject({
+        method: 'POST',
+        url: '/api/v1/auth/change-password',
+        headers: { cookie: rotatedCookies },
+        payload: { currentPassword: 'Admin@123456', newPassword: 'NewStrong@2026' },
+      });
+      expect(changeRes.statusCode).toBe(200);
+      expect(changeRes.json().user.mustChangePassword).toBe(false);
+
+      const newCookies = cookieHeaderFromRes(changeRes);
+
+      // Logout revokes refresh token
+      const logoutRes = await app.inject({
+        method: 'POST',
+        url: '/api/v1/auth/logout',
+        headers: { cookie: newCookies },
+      });
+      expect(logoutRes.statusCode).toBe(200);
+
+      const postLogoutRefresh = await app.inject({
+        method: 'POST',
+        url: '/api/v1/auth/refresh',
+        headers: { cookie: newCookies },
+      });
+      expect(postLogoutRefresh.statusCode).toBe(401);
+    } finally {
+      await app.close();
+    }
+  });
+});
