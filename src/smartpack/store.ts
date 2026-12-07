@@ -7,7 +7,12 @@ import {
   ordersApi,
   plansApi,
 } from './api/client';
-import { evaluateContainer, repackSingleContainer, solveBatch3Candidates } from './engine';
+import { evaluateContainer, repackSingleContainer } from './engine';
+import {
+  clearDraftFromSession,
+  saveDraftToSession,
+  type RecoveredDraftRecord,
+} from './draftRecovery';
 import {
   DEFAULT_STRATEGY,
   SEED_CONTAINERS,
@@ -33,6 +38,7 @@ import type {
   NavPageId,
   OceanDestRule,
   PartLoadingAttr,
+  PlanVersionSummary,
   PrecheckIssue,
   RepackConfig,
   RoleCode,
@@ -52,6 +58,7 @@ export interface Editor3DDraft {
 export interface SmartPackState {
   activePage: NavPageId;
   activeRole: RoleCode;
+  currentUserId: string | null;
   brandFilter: BrandCode;
   toast: { id: number; text: string; kind: 'ok' | 'warn' | 'err' } | null;
 
@@ -59,6 +66,10 @@ export interface SmartPackState {
   loadingData: boolean;
   ruleConfigVersion: number;
   thresholds: SystemThresholds | null;
+  planVersions: PlanVersionSummary[];
+  loadingVersions: boolean;
+  planConflictBanner: { planId: string; message: string } | null;
+  savingDraft: boolean;
 
   // Master Data
   containers: ContainerTypeSpec[];
@@ -134,9 +145,14 @@ export interface SmartPackState {
   ) => Promise<{ ok: boolean; issues?: PrecheckIssue[]; taskNo?: string }>;
   clearPrecheckIssues: () => void;
   setActivePlan: (planId: string) => void;
-  selectPlan: (planId: string) => void;
+  selectPlan: (planId: string) => Promise<void>;
   voidOrderPlans: (orderId: string) => Promise<void>;
-  voidContainers: (planId: string, containerIds: string[]) => void;
+  voidContainers: (planId: string, containerIds: string[]) => Promise<void>;
+  fetchPlanVersions: (planId: string) => Promise<void>;
+  rollbackPlanVersion: (planId: string, versionNo: number) => Promise<void>;
+  restoreRecoveredDraft: (record: RecoveredDraftRecord) => void;
+  dismissRecoveredDraft: (planId: string) => void;
+  dismissConflictAndReload: () => Promise<void>;
 
   // 3D Editor actions
   openEditorForPlan: (planId: string, containerId?: string) => void;
@@ -155,9 +171,9 @@ export interface SmartPackState {
   removeUnitFromDraft: (containerId: string, unitId: string) => void;
   addUnitToDraft: (containerId: string, unitId: string) => void;
   changeDraftContainerType: (containerId: string, nextCode: string) => void;
-  repackDraftSingleContainer: (containerId: string) => void;
-  repackDraftOrder: () => void;
-  saveEditorDraft: () => void;
+  repackDraftSingleContainer: (containerId: string) => Promise<void>;
+  repackDraftOrder: () => Promise<void>;
+  saveEditorDraft: () => Promise<void>;
 
   // Master data & Integration actions
   updateContainerSpec: (code: string, patch: Partial<ContainerTypeSpec>) => Promise<void>;
@@ -175,6 +191,21 @@ export interface SmartPackState {
     diffReasonCode: ActualLoadingRecord['diffReasonCode'];
     diffNote: string;
   }) => Promise<boolean>;
+}
+
+function persistDraftSnapshot(
+  userId: string | null,
+  plan: LoadingPlanCandidate | undefined,
+  containers: SolvedContainer[],
+) {
+  if (!userId || !plan) return;
+  saveDraftToSession({
+    planId: plan.id,
+    userId,
+    baseVersion: plan.currentVersionNo ?? 1,
+    savedAt: new Date().toISOString(),
+    containers,
+  });
 }
 
 function buildDraftForPlan(plan: LoadingPlanCandidate | undefined): Editor3DDraft | null {
@@ -195,6 +226,7 @@ function buildDraftForPlan(plan: LoadingPlanCandidate | undefined): Editor3DDraf
 export const useSmartPackStore = create<SmartPackState>((set, get) => ({
   activePage: 'orders',
   activeRole: 'LOAD_PLANNER',
+  currentUserId: null,
   brandFilter: 'ALL',
   toast: null,
 
@@ -202,6 +234,10 @@ export const useSmartPackStore = create<SmartPackState>((set, get) => ({
   loadingData: false,
   ruleConfigVersion: 1,
   thresholds: null,
+  planVersions: [],
+  loadingVersions: false,
+  planConflictBanner: null,
+  savingDraft: false,
 
   containers: SEED_CONTAINERS,
   parts: [],
@@ -232,6 +268,10 @@ export const useSmartPackStore = create<SmartPackState>((set, get) => ({
     set({
       hydrated: false,
       loadingData: false,
+      planVersions: [],
+      loadingVersions: false,
+      planConflictBanner: null,
+      savingDraft: false,
       orders: [],
       items: [],
       units: [],
@@ -434,40 +474,34 @@ export const useSmartPackStore = create<SmartPackState>((set, get) => ({
       activePlanId: planId,
       activeTaskNo: plan?.taskNo ?? get().activeTaskNo,
       editorDraft: buildDraftForPlan(plan),
+      planVersions: [],
+      planConflictBanner: null,
     });
   },
 
-  selectPlan: (planId) => {
-    const state = get();
-    const target = state.plans.find((p) => p.id === planId);
+  selectPlan: async (planId) => {
+    const target = get().plans.find((p) => p.id === planId);
     if (!target) return;
-
-    const vPrefix = `VCTN-${new Date().toISOString().slice(2, 10).replace(/-/g, '')}`;
-    const updatedContainers = target.containers.map((c, idx) => ({
-      ...c,
-      virtualCtnNo: c.virtualCtnNo ?? `${vPrefix}-${String(idx + 1).padStart(2, '0')}`,
-      status: 'WAIT_OP' as const,
-    }));
-
-    const plannedUnitIds = new Set(updatedContainers.flatMap((c) => c.placements.map((p) => p.unitId)));
-    const updatedPlan: LoadingPlanCandidate = { ...target, planStatus: 'SELECTED', containers: updatedContainers };
-
-    set((s) => ({
-      plans: s.plans.map((p) => {
-        if (p.id === planId) return updatedPlan;
-        if (p.taskNo === target.taskNo) return { ...p, planStatus: 'UNSELECTED' };
-        return p;
-      }),
-      orders: s.orders.map((o) => (target.orderIds.includes(o.id) ? { ...o, planStatus: 'SELECTED' } : o)),
-      units: s.units.map((u) => (plannedUnitIds.has(u.id) ? { ...u, planStatus: 'PLANNED', currentPlanId: planId } : u)),
-      items: s.items.map((it) =>
-        it.loadingUnitId && plannedUnitIds.has(it.loadingUnitId) ? { ...it, planStatus: 'PLANNED' } : it,
-      ),
-      activePlanId: planId,
-      editorDraft: buildDraftForPlan(updatedPlan),
-      activePage: 'workbench',
-    }));
-    get().showToast(`方案 ${target.planNo} 已中选`, 'ok');
+    try {
+      const res = await plansApi.select(planId, target.currentVersionNo ?? 1);
+      clearDraftFromSession(get().currentUserId ?? '', planId);
+      set({ planConflictBanner: null, editorDraft: buildDraftForPlan(res.plan) });
+      await get().hydrateAll();
+      set({
+        activePlanId: res.plan.id,
+        activeTaskNo: res.plan.taskNo,
+        editorDraft: buildDraftForPlan(res.plan),
+        activePage: 'workbench',
+      });
+      get().showToast(`方案 ${res.plan.planNo} 已中选并生成待作业虚拟柜`, 'ok');
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 409) {
+        set({ planConflictBanner: { planId, message: err.message } });
+        get().showToast('方案已被其他人更新，请刷新方案后重试选定', 'warn');
+        return;
+      }
+      get().showToast(err instanceof ApiError ? err.message : '选定方案失败', 'err');
+    }
   },
 
   voidOrderPlans: async (orderId) => {
@@ -480,9 +514,8 @@ export const useSmartPackStore = create<SmartPackState>((set, get) => ({
     }
   },
 
-  voidContainers: (planId, containerIds) => {
-    const state = get();
-    const plan = state.plans.find((p) => p.id === planId);
+  voidContainers: async (planId, containerIds) => {
+    const plan = get().plans.find((p) => p.id === planId);
     if (!plan) return;
     const toVoid = plan.containers.filter((c) => containerIds.includes(c.id));
     if (toVoid.some((c) => c.status === 'OPERATED')) {
@@ -490,31 +523,114 @@ export const useSmartPackStore = create<SmartPackState>((set, get) => ({
       return;
     }
 
-    const releasedUnitIds = new Set(toVoid.flatMap((c) => c.placements.map((p) => p.unitId)));
-    const nextContainers = plan.containers.map((c) =>
-      containerIds.includes(c.id) ? { ...c, status: 'VOIDED' as const } : c,
-    );
-    const allVoided = nextContainers.every((c) => c.status === 'VOIDED');
+    try {
+      const res = await plansApi.voidContainers(planId, containerIds, plan.currentVersionNo ?? 1);
+      clearDraftFromSession(get().currentUserId ?? '', planId);
+      set({ planConflictBanner: null, editorDraft: buildDraftForPlan(res.plan) });
+      await get().hydrateAll();
+      set((s) => ({
+        editorDraft: s.activePlanId === planId ? buildDraftForPlan(res.plan) : s.editorDraft,
+      }));
+      get().showToast(`已取消 ${toVoid.length} 个柜并释放关联托盘回待排池`, 'warn');
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 409) {
+        set({ planConflictBanner: { planId, message: err.message } });
+        get().showToast('方案版本已更新，请刷新后重试部分废止', 'warn');
+        return;
+      }
+      get().showToast(err instanceof ApiError ? err.message : '部分废止失败', 'err');
+    }
+  },
 
-    const syncedPlan = {
-      ...plan,
-      planStatus: allVoided ? ('VOIDED' as const) : ('PARTIAL_VOID' as const),
-      containers: nextContainers,
-    };
-    set((s) => ({
-      plans: s.plans.map((p) => (p.id === planId ? syncedPlan : p)),
-      orders: s.orders.map((o) =>
-        plan.orderIds.includes(o.id) ? { ...o, planStatus: allVoided ? 'VOIDED' : 'PARTIAL_VOID' } : o,
-      ),
-      units: s.units.map((u) =>
-        releasedUnitIds.has(u.id) ? { ...u, planStatus: 'UNPLANNED', currentPlanId: undefined } : u,
-      ),
-      items: s.items.map((it) =>
-        it.loadingUnitId && releasedUnitIds.has(it.loadingUnitId) ? { ...it, planStatus: 'UNPLANNED' } : it,
-      ),
-      editorDraft: s.editorDraft?.planId === planId ? buildDraftForPlan(syncedPlan) : s.editorDraft,
-    }));
-    get().showToast(`已取消 ${toVoid.length} 个柜并释放 ${releasedUnitIds.size} 个托盘回待排池`, 'warn');
+  fetchPlanVersions: async (planId) => {
+    set({ loadingVersions: true });
+    try {
+      const res = await plansApi.listVersions(planId);
+      set({ planVersions: res.versions, loadingVersions: false });
+    } catch (err) {
+      set({ loadingVersions: false });
+      get().showToast(err instanceof ApiError ? err.message : '加载方案版本历史失败', 'err');
+    }
+  },
+
+  rollbackPlanVersion: async (planId, versionNo) => {
+    const plan = get().plans.find((p) => p.id === planId);
+    if (!plan) return;
+    set({ savingDraft: true });
+    try {
+      const res = await plansApi.rollbackVersion(planId, versionNo, plan.currentVersionNo ?? 1);
+      clearDraftFromSession(get().currentUserId ?? '', planId);
+      set({
+        savingDraft: false,
+        planConflictBanner: null,
+        editorDraft: buildDraftForPlan(res.plan),
+      });
+      await get().hydrateAll();
+      set({
+        activePlanId: res.plan.id,
+        activeTaskNo: res.plan.taskNo,
+        editorDraft: buildDraftForPlan(res.plan),
+      });
+      await get().fetchPlanVersions(planId);
+      get().showToast(
+        `已回滚至版本 v${versionNo}（当前最新 v${res.plan.currentVersionNo ?? 1}）`,
+        'ok',
+      );
+    } catch (err) {
+      set({ savingDraft: false });
+      if (err instanceof ApiError && err.status === 409) {
+        set({ planConflictBanner: { planId, message: err.message } });
+        get().showToast('回滚冲突：方案版本已被其他人修改，请先刷新方案', 'warn');
+        return;
+      }
+      get().showToast(err instanceof ApiError ? err.message : '回滚方案版本失败', 'err');
+    }
+  },
+
+  restoreRecoveredDraft: (record) => {
+    const plan = get().plans.find((p) => p.id === record.planId);
+    if (!plan) return;
+    const prevDraft = get().editorDraft;
+    const preferredCtn =
+      record.containers.find((c) => c.id === prevDraft?.activeContainerId)?.id ??
+      record.containers[0]?.id ??
+      '';
+    const firstUnit =
+      record.containers.find((c) => c.id === preferredCtn)?.placements[0]?.unitId ?? null;
+    set({
+      activePlanId: plan.id,
+      activeTaskNo: plan.taskNo,
+      editorDraft: {
+        planId: plan.id,
+        activeContainerId: preferredCtn,
+        containers: record.containers,
+        removedUnits: [],
+        selectedUnitId: firstUnit,
+        dirty: true,
+      },
+    });
+    get().showToast('已恢复未保存的 3D 本地草稿，请核对后点击「保存修改」提交服务端', 'warn');
+  },
+
+  dismissRecoveredDraft: (planId) => {
+    clearDraftFromSession(get().currentUserId ?? '', planId);
+  },
+
+  dismissConflictAndReload: async () => {
+    const conflictPlanId = get().planConflictBanner?.planId;
+    set({ planConflictBanner: null, editorDraft: null });
+    await get().hydrateAll();
+    if (conflictPlanId) {
+      const refreshed = get().plans.find((p) => p.id === conflictPlanId);
+      if (refreshed) {
+        set({
+          activePlanId: refreshed.id,
+          activeTaskNo: refreshed.taskNo,
+          editorDraft: buildDraftForPlan(refreshed),
+        });
+      }
+    }
+    get().showToast('已刷新为服务端最新方案版本', 'ok');
   },
 
   openEditorForPlan: (planId, containerId) => {
@@ -525,6 +641,8 @@ export const useSmartPackStore = create<SmartPackState>((set, get) => ({
       activeTaskNo: plan.taskNo,
       activePage: 'workbench',
       editorDraft: buildDraftForPlan(plan),
+      planVersions: [],
+      planConflictBanner: null,
     });
     if (containerId) {
       set((s) => (s.editorDraft ? { editorDraft: { ...s.editorDraft, activeContainerId: containerId } } : s));
@@ -550,13 +668,18 @@ export const useSmartPackStore = create<SmartPackState>((set, get) => ({
   syncDraftFromPlanner: (nextContainers, nextRemovedUnits, selectedUnitId) =>
     set((s) => {
       if (!s.editorDraft) return s;
+      const nextDirty = nextRemovedUnits !== null ? true : s.editorDraft.dirty;
+      if (nextDirty) {
+        const plan = s.plans.find((p) => p.id === s.editorDraft?.planId);
+        persistDraftSnapshot(s.currentUserId, plan, nextContainers);
+      }
       return {
         editorDraft: {
           ...s.editorDraft,
           containers: nextContainers,
           removedUnits: nextRemovedUnits !== null ? nextRemovedUnits : s.editorDraft.removedUnits,
           selectedUnitId,
-          dirty: nextRemovedUnits !== null ? true : s.editorDraft.dirty,
+          dirty: nextDirty,
         },
       };
     }),
@@ -594,6 +717,7 @@ export const useSmartPackStore = create<SmartPackState>((set, get) => ({
     });
 
     set({ editorDraft: { ...draft, containers: nextContainers, dirty: true } });
+    persistDraftSnapshot(state.currentUserId, plan, nextContainers);
   },
 
   removeUnitFromDraft: (containerId, unitId) => {
@@ -626,6 +750,7 @@ export const useSmartPackStore = create<SmartPackState>((set, get) => ({
         dirty: true,
       },
     });
+    persistDraftSnapshot(state.currentUserId, plan, nextContainers);
     get().showToast(`已从当前柜移出 ${unitObj?.unitCode ?? unitId}`, 'warn');
   },
 
@@ -677,6 +802,7 @@ export const useSmartPackStore = create<SmartPackState>((set, get) => ({
         dirty: true,
       },
     });
+    persistDraftSnapshot(state.currentUserId, plan, nextContainers);
     get().showToast(`已将 ${u.unitCode} 添加并自动排入 ${ctn.containerCode}`, 'ok');
   },
 
@@ -684,6 +810,7 @@ export const useSmartPackStore = create<SmartPackState>((set, get) => ({
     const state = get();
     const draft = state.editorDraft;
     if (!draft) return;
+    const plan = state.plans.find((p) => p.id === draft.planId);
     const nextContainers = draft.containers.map((c) => {
       if (c.id !== containerId) return c;
       const spec = state.containers.find((cs) => cs.code === nextCode) ?? state.containers[0];
@@ -691,123 +818,152 @@ export const useSmartPackStore = create<SmartPackState>((set, get) => ({
       return { ...c, containerCode: nextCode, ...evalRes };
     });
     set({ editorDraft: { ...draft, containers: nextContainers, dirty: true } });
-    get().showToast(`已切换柜型为 ${nextCode}，建议点击「单柜方案重算」优化排布`, 'ok');
+    persistDraftSnapshot(state.currentUserId, plan, nextContainers);
+    get().showToast(`已切换柜型为 ${nextCode}，建议点击「单柜重算」或「保存修改」`, 'ok');
   },
 
-  repackDraftSingleContainer: (containerId) => {
+  repackDraftSingleContainer: async (containerId) => {
     const state = get();
     const draft = state.editorDraft;
     if (!draft) return;
     const ctn = draft.containers.find((c) => c.id === containerId);
     const plan = state.plans.find((p) => p.id === draft.planId);
-    if (!ctn) return;
-    const spec = state.containers.find((cs) => cs.code === ctn.containerCode) ?? state.containers[0];
-    const destRule = plan ? state.oceanRules.find((r) => r.destCountry === plan.destCountry) : undefined;
-    const currentUnitIds = new Set(ctn.placements.map((p) => p.unitId));
-    const ctnUnits = state.units.filter((u) => currentUnitIds.has(u.id));
+    if (!ctn || !plan) return;
+    const unitIds = ctn.placements.map((p) => p.unitId);
 
-    const res = repackSingleContainer(
-      ctnUnits,
-      spec,
-      state.loadingRule,
-      state.repackConfig,
-      plan?.strategySnapshot.crossPalletSupport ?? true,
-      destRule,
-    );
-
-    const nextContainers = draft.containers.map((c) =>
-      c.id === containerId
-        ? {
-            ...c,
-            placements: res.placements,
-            unitCount: res.placements.length,
-            ...res.evalResult,
-          }
-        : c,
-    );
-
-    set({
-      editorDraft: {
-        ...draft,
-        containers: nextContainers,
-        removedUnits: [...res.unplaced, ...draft.removedUnits],
-        dirty: true,
-      },
-    });
-    get().showToast(
-      res.unplaced.length > 0
-        ? `单柜重算完成，${res.unplaced.length} 托无法装入已移至「移除明细」`
-        : `单柜重算完成，满载率 ${res.evalResult.volumeLoadPct}%`,
-      res.unplaced.length > 0 ? 'warn' : 'ok',
-    );
+    set({ savingDraft: true });
+    try {
+      const res = await plansApi.repackContainer(plan.id, {
+        containerId: ctn.id,
+        containerCode: ctn.containerCode,
+        unitIds,
+        expectedVersion: plan.currentVersionNo ?? 1,
+      });
+      clearDraftFromSession(get().currentUserId ?? '', plan.id);
+      const nextDraft = buildDraftForPlan(res.plan);
+      if (nextDraft) {
+        const hasTarget = res.plan.containers.some((c) => c.id === containerId);
+        nextDraft.activeContainerId = hasTarget ? containerId : nextDraft.activeContainerId;
+        nextDraft.selectedUnitId =
+          res.plan.containers.find((c) => c.id === nextDraft.activeContainerId)?.placements[0]?.unitId ?? null;
+      }
+      set({
+        savingDraft: false,
+        planConflictBanner: null,
+        editorDraft: nextDraft,
+      });
+      await get().hydrateAll();
+      set({
+        activePlanId: res.plan.id,
+        activeTaskNo: res.plan.taskNo,
+        editorDraft: nextDraft,
+      });
+      get().showToast(
+        `单柜服务端重算完成（v${res.plan.currentVersionNo ?? 1}，加权装载率 ${res.plan.weightedLoadPct}%）`,
+        'ok',
+      );
+    } catch (err) {
+      set({ savingDraft: false });
+      if (err instanceof ApiError && err.status === 409) {
+        persistDraftSnapshot(state.currentUserId, plan, draft.containers);
+        set({ planConflictBanner: { planId: plan.id, message: err.message } });
+        get().showToast('方案版本冲突，本地修改已保存在浏览器草稿中，请刷新后再试', 'warn');
+        return;
+      }
+      get().showToast(err instanceof ApiError ? err.message : '单柜服务端重算失败', 'err');
+    }
   },
 
-  repackDraftOrder: () => {
+  repackDraftOrder: async () => {
     const state = get();
     const draft = state.editorDraft;
     if (!draft) return;
     const plan = state.plans.find((p) => p.id === draft.planId);
     if (!plan) return;
-    const orders = state.orders.filter((o) => plan.orderIds.includes(o.id));
-    const allOrderUnits = state.units.filter((u) => plan.orderIds.includes(u.orderId));
-    const solved = solveBatch3Candidates({
-      taskNo: `RESEED-${Date.now().toString().slice(-4)}`,
-      orders,
-      units: allOrderUnits,
-      containers: state.containers,
-      strategy: plan.strategySnapshot,
-      rule: state.loadingRule,
-      repack: state.repackConfig,
-      destRules: state.oceanRules,
-    });
-    const best = solved.find((p) => p.isRecommended) ?? solved[0];
-    set({
-      editorDraft: {
-        planId: draft.planId,
-        activeContainerId: best.containers[0]?.id ?? '',
-        containers: best.containers,
-        removedUnits: [],
-        selectedUnitId: best.containers[0]?.placements[0]?.unitId ?? null,
-        dirty: true,
-      },
-    });
-    get().showToast(`订单级全量重算完成，新加权装载率 ${best.weightedLoadPct}%`, 'ok');
+
+    set({ savingDraft: true });
+    try {
+      const res = await plansApi.repackOrder(plan.id, plan.currentVersionNo ?? 1);
+      clearDraftFromSession(get().currentUserId ?? '', plan.id);
+      const nextDraft = buildDraftForPlan(res.plan);
+      set({
+        savingDraft: false,
+        planConflictBanner: null,
+        editorDraft: nextDraft,
+      });
+      await get().hydrateAll();
+      set({
+        activePlanId: res.plan.id,
+        activeTaskNo: res.plan.taskNo,
+        editorDraft: nextDraft,
+      });
+      get().showToast(
+        `订单级服务端重算完成（v${res.plan.currentVersionNo ?? 1}，新加权装载率 ${res.plan.weightedLoadPct}%）`,
+        'ok',
+      );
+    } catch (err) {
+      set({ savingDraft: false });
+      if (err instanceof ApiError && err.status === 409) {
+        persistDraftSnapshot(state.currentUserId, plan, draft.containers);
+        set({ planConflictBanner: { planId: plan.id, message: err.message } });
+        get().showToast('方案版本冲突，本地修改已保存在浏览器草稿中，请刷新后再试', 'warn');
+        return;
+      }
+      get().showToast(err instanceof ApiError ? err.message : '订单全量重算失败', 'err');
+    }
   },
 
-  saveEditorDraft: () => {
+  saveEditorDraft: async () => {
     const state = get();
     const draft = state.editorDraft;
     if (!draft) return;
-    const totalCtnVol = draft.containers.reduce(
-      (s, c) => s + (state.containers.find((cs) => cs.code === c.containerCode)?.volumeM3 ?? 67.7),
-      0,
-    );
-    const totalUsed = draft.containers.reduce((s, c) => s + c.usedVolumeM3, 0);
-    const weightedLoadPct = totalCtnVol > 0 ? Number(((totalUsed / totalCtnVol) * 100).toFixed(2)) : 0;
-    const minCtnLoadPct = draft.containers.length > 0 ? Math.min(...draft.containers.map((c) => c.volumeLoadPct)) : 0;
-    const totalTeu = draft.containers.reduce(
-      (s, c) => s + (state.containers.find((cs) => cs.code === c.containerCode)?.teuFactor ?? 2),
-      0,
-    );
-    const totalCargoKg = draft.containers.reduce((s, c) => s + c.cargoWeightKg, 0);
+    const plan = state.plans.find((p) => p.id === draft.planId);
+    if (!plan) return;
 
-    set((s) => ({
-      plans: s.plans.map((p) =>
-        p.id === draft.planId
-          ? {
-              ...p,
-              containers: draft.containers,
-              totalContainers: draft.containers.length,
-              totalTeu,
-              weightedLoadPct,
-              minCtnLoadPct,
-              totalCargoKg,
-            }
-          : p,
-      ),
-      editorDraft: { ...draft, dirty: false },
-    }));
-    get().showToast('已保存 3D 修改后的装柜方案与步骤序号', 'ok');
+    set({ savingDraft: true });
+    try {
+      const res = await plansApi.saveDraft(plan.id, {
+        containers: draft.containers,
+        changeSummary: '3D 工作台人工微调保存',
+        expectedVersion: plan.currentVersionNo ?? 1,
+      });
+      clearDraftFromSession(get().currentUserId ?? '', plan.id);
+      const savedDraft: Editor3DDraft = {
+        planId: res.plan.id,
+        activeContainerId:
+          res.plan.containers.find((c) => c.id === draft.activeContainerId)?.id ??
+          res.plan.containers[0]?.id ??
+          '',
+        containers: JSON.parse(JSON.stringify(res.plan.containers)) as SolvedContainer[],
+        removedUnits: [],
+        selectedUnitId: draft.selectedUnitId,
+        dirty: false,
+      };
+      set({
+        savingDraft: false,
+        planConflictBanner: null,
+        editorDraft: savedDraft,
+      });
+      await get().hydrateAll();
+      set({
+        activePlanId: res.plan.id,
+        activeTaskNo: res.plan.taskNo,
+        editorDraft: savedDraft,
+      });
+      get().showToast(`已保存并校验 3D 方案（当前版本 v${res.plan.currentVersionNo ?? 1}）`, 'ok');
+    } catch (err) {
+      set({ savingDraft: false });
+      persistDraftSnapshot(state.currentUserId, plan, draft.containers);
+      if (err instanceof ApiError && err.status === 409) {
+        set({ planConflictBanner: { planId: plan.id, message: err.message } });
+        get().showToast('保存冲突：他人已更新此方案，本地修改已备份至浏览器草稿', 'warn');
+        return;
+      }
+      get().showToast(
+        err instanceof ApiError ? err.message : '保存方案失败，修改已暂存浏览器草稿',
+        'err',
+      );
+    }
   },
 
   updateContainerSpec: async (code, patch) => {

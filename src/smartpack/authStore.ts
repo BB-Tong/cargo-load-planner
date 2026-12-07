@@ -22,6 +22,7 @@ function syncSmartPackScopeFromUser(user: AuthUser) {
       ? 'ALL'
       : user.allowedBrands[0] ?? 'GAC_AION';
   useSmartPackStore.setState((state) => ({
+    currentUserId: user.userId,
     activeRole: user.role,
     brandFilter: defaultBrand,
     activePage: state.activePage === 'admin' && user.role !== 'BIZ_ADMIN' ? 'orders' : state.activePage,
@@ -66,6 +67,7 @@ export const useAuthStore = create<AuthState>((set) => ({
       // ignore network error on logout
     }
     useSmartPackStore.getState().resetBusinessData();
+    useSmartPackStore.setState({ currentUserId: null });
     set({ status: 'unauthenticated', user: null, error: null });
   },
 

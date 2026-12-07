@@ -1,11 +1,14 @@
 import {
+  AlertTriangle,
   Award,
   Ban,
   CheckCircle2,
   Columns3,
   Download,
   FileSpreadsheet,
+  History,
   ListChecks,
+  Lock,
   Plus,
   Printer,
   RefreshCw,
@@ -18,14 +21,19 @@ import { useState } from 'react';
 import { Button } from '../../ui/common/Button';
 import { Card } from '../../ui/common/Card';
 import { SegmentedControl } from '../../ui/common/fields';
+import { plansApi } from '../api/client';
+import { PlanVersionsModal } from '../components/PlanVersionsModal';
 import { SmartPackViewport } from '../components/SmartPackViewport';
 import { exportContainerStepsCsv } from '../csvDownload';
+import { loadDraftFromSession } from '../draftRecovery';
 import { validateUnitMove } from '../engine';
 import { useSmartPackStore } from '../store';
 import type { SolvedContainer } from '../types';
 
 export function Workbench3DPage() {
   const {
+    activeRole,
+    currentUserId,
     plans,
     activeTaskNo,
     activePlanId,
@@ -34,10 +42,19 @@ export function Workbench3DPage() {
     loadingRule,
     repackConfig,
     editorDraft,
+    planVersions,
+    loadingVersions,
+    planConflictBanner,
+    savingDraft,
     setActivePlan,
     selectPlan,
     voidOrderPlans,
     voidContainers,
+    fetchPlanVersions,
+    rollbackPlanVersion,
+    restoreRecoveredDraft,
+    dismissRecoveredDraft,
+    dismissConflictAndReload,
     setEditorActiveContainer,
     setEditorSelectedUnit,
     updatePlacementInDraft,
@@ -55,8 +72,12 @@ export function Workbench3DPage() {
   const [compareModalOpen, setCompareModalOpen] = useState(false);
   const [rulesModalOpen, setRulesModalOpen] = useState(false);
   const [summaryModalOpen, setSummaryModalOpen] = useState(false);
+  const [versionsModalOpen, setVersionsModalOpen] = useState(false);
   const [printCtn, setPrintCtn] = useState<SolvedContainer | null>(null);
   const [voidSelectionIds, setVoidSelectionIds] = useState<string[]>([]);
+  const [dismissedDraftPlanIds, setDismissedDraftPlanIds] = useState<string[]>([]);
+
+  const canWriteRole = activeRole === 'BIZ_ADMIN' || activeRole === 'LOAD_PLANNER';
 
   // Group plans by task batches for quick order/batch switching
   const taskGroups = Array.from(new Set(plans.map((p) => p.taskNo))).map((tNo) => {
@@ -81,6 +102,19 @@ export function Workbench3DPage() {
     );
   }
 
+  const isLockedStatus = currentPlan.planStatus === 'SELECTED' || currentPlan.planStatus === 'VOIDED';
+  const canEditPlan = canWriteRole && !isLockedStatus;
+  const currentVersionNo = currentPlan.currentVersionNo ?? 1;
+  const activeConflict =
+    planConflictBanner && planConflictBanner.planId === currentPlan.id ? planConflictBanner : null;
+  const recoveredDraft =
+    canEditPlan &&
+    currentUserId &&
+    !editorDraft.dirty &&
+    !dismissedDraftPlanIds.includes(currentPlan.id)
+      ? loadDraftFromSession(currentUserId, currentPlan.id)
+      : null;
+
   const activeCtn =
     editorDraft.containers.find((c) => c.id === editorDraft.activeContainerId) ?? editorDraft.containers[0];
   const containerSpec = containers.find((c) => c.code === activeCtn?.containerCode) ?? containers[0];
@@ -89,8 +123,23 @@ export function Workbench3DPage() {
   const placedInDraftIds = new Set(editorDraft.containers.flatMap((c) => c.placements.map((p) => p.unitId)));
   const unplannedUnits = units.filter((u) => currentPlan.orderIds.includes(u.orderId) && !placedInDraftIds.has(u.id));
 
+  const handleExportSteps = () => {
+    if (!activeCtn) return;
+    if (editorDraft.dirty) {
+      exportContainerStepsCsv(activeCtn, currentPlan.orderNos);
+      showToast('当前草稿尚未保存至服务端，已按本地 3D 草稿导出步骤卡', 'warn');
+      return;
+    }
+    const link = document.createElement('a');
+    link.href = plansApi.stepsCsvUrl(currentPlan.id, activeCtn.id);
+    link.download = '';
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+  };
+
   const handleRotateSelected = () => {
-    if (!activeCtn || !selectedPlacement) return;
+    if (!canEditPlan || !activeCtn || !selectedPlacement) return;
     const cand = {
       ...selectedPlacement,
       sizeXMm: selectedPlacement.sizeYMm,
@@ -176,17 +225,37 @@ export function Workbench3DPage() {
 
         {/* Status-driven Action Cluster */}
         <div className="flex flex-wrap items-center gap-2">
+          <span className="num rounded bg-ink px-2 py-1 font-mono text-[11px] font-semibold text-white">
+            v{currentVersionNo}
+          </span>
           <span className="rounded bg-canvas px-2 py-1 text-[11px] font-semibold text-ink-soft">
             状态: {currentPlan.planStatus}
           </span>
-          {currentPlan.planStatus !== 'SELECTED' && currentPlan.planStatus !== 'VOIDED' && (
-            <Button size="sm" variant="primary" icon={<CheckCircle2 className="h-3.5 w-3.5" />} onClick={() => selectPlan(currentPlan.id)}>
+          <Button
+            size="sm"
+            variant="ghost"
+            icon={<History className="h-3.5 w-3.5" />}
+            onClick={() => {
+              setVersionsModalOpen(true);
+              void fetchPlanVersions(currentPlan.id);
+            }}
+          >
+            历史版本
+          </Button>
+          {canEditPlan && (
+            <Button
+              size="sm"
+              variant="primary"
+              icon={<CheckCircle2 className="h-3.5 w-3.5" />}
+              disabled={savingDraft}
+              onClick={() => selectPlan(currentPlan.id)}
+            >
               选定此方案
             </Button>
           )}
           {activeCtn && (
             <>
-              <Button size="sm" variant="secondary" icon={<Download className="h-3.5 w-3.5" />} onClick={() => exportContainerStepsCsv(activeCtn, currentPlan.orderNos)}>
+              <Button size="sm" variant="secondary" icon={<Download className="h-3.5 w-3.5" />} onClick={handleExportSteps}>
                 导出步骤卡
               </Button>
               <Button size="sm" variant="secondary" icon={<Printer className="h-3.5 w-3.5" />} onClick={() => setPrintCtn(activeCtn)}>
@@ -194,13 +263,81 @@ export function Workbench3DPage() {
               </Button>
             </>
           )}
-          {currentPlan.planStatus === 'SELECTED' && currentPlan.orderIds[0] && (
+          {canWriteRole && currentPlan.planStatus === 'SELECTED' && currentPlan.orderIds[0] && (
             <Button size="sm" variant="danger" icon={<Ban className="h-3.5 w-3.5" />} onClick={() => voidOrderPlans(currentPlan.orderIds[0])}>
               废止重算
             </Button>
           )}
         </div>
       </Card>
+
+      {/* Optimistic Lock Conflict Banner */}
+      {activeConflict && (
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-bad/40 bg-bad-soft px-4 py-2.5 text-xs text-bad">
+          <div className="flex items-center gap-2 font-medium">
+            <AlertTriangle className="h-4 w-4 shrink-0" />
+            <span>
+              版本冲突：{activeConflict.message}
+              {editorDraft.dirty ? '（您当前的 3D 修改已自动备份至浏览器草稿）' : ''}
+            </span>
+          </div>
+          <Button size="sm" variant="danger" onClick={() => dismissConflictAndReload()}>
+            刷新为服务端最新
+          </Button>
+        </div>
+      )}
+
+      {/* Local Session Draft Recovery Banner */}
+      {recoveredDraft && (
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-warn/40 bg-warn-soft px-4 py-2.5 text-xs text-warn">
+          <div className="flex items-center gap-2 font-medium">
+            <AlertTriangle className="h-4 w-4 shrink-0" />
+            <span>
+              检测到 {new Date(recoveredDraft.savedAt).toLocaleString()} 的未保存 3D 本地草稿
+              {recoveredDraft.baseVersion !== currentVersionNo
+                ? `（草稿基于 v${recoveredDraft.baseVersion}，服务端当前为 v${currentVersionNo}）`
+                : `（基于 v${recoveredDraft.baseVersion}）`}
+              ，是否恢复？
+            </span>
+          </div>
+          <div className="flex items-center gap-2">
+            <Button
+              size="sm"
+              variant="secondary"
+              onClick={() => {
+                dismissRecoveredDraft(currentPlan.id);
+                setDismissedDraftPlanIds((prev) => [...prev, currentPlan.id]);
+              }}
+            >
+              忽略并清除
+            </Button>
+            <Button
+              size="sm"
+              variant="primary"
+              onClick={() => {
+                restoreRecoveredDraft(recoveredDraft);
+                setDismissedDraftPlanIds((prev) => [...prev, currentPlan.id]);
+              }}
+            >
+              恢复本地草稿
+            </Button>
+          </div>
+        </div>
+      )}
+
+      {/* Role / Status Read-only Lock Banner */}
+      {!canEditPlan && (
+        <div className="flex items-center gap-2 rounded-xl border border-line bg-canvas px-4 py-2 text-xs text-ink-soft">
+          <Lock className="h-3.5 w-3.5 shrink-0 text-muted" />
+          <span>
+            {isLockedStatus
+              ? `当前方案状态为 ${currentPlan.planStatus}，已进入锁定只读模式（仅可查看 3D、导出施工图/步骤卡${
+                  canWriteRole && currentPlan.planStatus === 'SELECTED' ? '，或点击「废止重算」重新排柜' : ''
+                }）。`
+              : '当前账号角色仅支持 3D 只读预览、查看版本历史与导出步骤卡，无方案修改权限。'}
+          </span>
+        </div>
+      )}
 
       {/* Main 3-Column LoadPlanner Layout: Left Containers (w-60) + Center 3D Viewport (flex-1) + Right Maritime Physics (w-72) */}
       <div className="flex flex-col gap-3 lg:flex-row">
@@ -214,9 +351,18 @@ export function Workbench3DPage() {
             {editorDraft.dirty && <span className="rounded bg-warn-soft px-1.5 py-0.5 text-[10px] font-semibold text-warn">未保存</span>}
           </div>
 
-          <Button size="sm" variant="secondary" icon={<RefreshCw className="h-3.5 w-3.5" />} onClick={repackDraftOrder} className="w-full">
-            订单全量重算
-          </Button>
+          {canEditPlan && (
+            <Button
+              size="sm"
+              variant="secondary"
+              icon={<RefreshCw className="h-3.5 w-3.5" />}
+              disabled={savingDraft}
+              onClick={repackDraftOrder}
+              className="w-full"
+            >
+              {savingDraft ? '服务端算柜中...' : '订单全量重算'}
+            </Button>
+          )}
 
           <div className="space-y-1.5 overflow-y-auto">
             {editorDraft.containers.map((c) => {
@@ -266,16 +412,23 @@ export function Workbench3DPage() {
             <>
               <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2 border-b border-line pb-2">
                 <div className="text-xs text-muted">
-                  拖拽调位（红框阻断）· 月台拖入 · <kbd className="rounded border border-line px-1 font-mono">R</kbd> 旋转 ·{' '}
-                  <kbd className="rounded border border-line px-1 font-mono">Del</kbd> 移至月台
+                  {canEditPlan ? (
+                    <>
+                      拖拽调位（红框阻断）· 月台拖入 · <kbd className="rounded border border-line px-1 font-mono">R</kbd> 旋转 ·{' '}
+                      <kbd className="rounded border border-line px-1 font-mono">Del</kbd> 移至月台
+                    </>
+                  ) : (
+                    <span>只读预览模式 · 可自由旋转/缩放视角并点击托盘核对步骤明细</span>
+                  )}
                 </div>
                 <div className="flex flex-wrap items-center gap-2 text-xs">
                   <div className="flex items-center gap-1">
                     <span className="text-muted">柜型</span>
                     <select
+                      disabled={!canEditPlan || savingDraft}
                       value={activeCtn.containerCode}
                       onChange={(e) => changeDraftContainerType(activeCtn.id, e.target.value)}
-                      className="h-8 rounded-lg border border-line bg-card px-2 font-mono font-semibold text-ink"
+                      className="h-8 rounded-lg border border-line bg-card px-2 font-mono font-semibold text-ink disabled:cursor-not-allowed disabled:opacity-60"
                     >
                       {containers.map((c) => (
                         <option key={c.code} value={c.code}>
@@ -284,17 +437,33 @@ export function Workbench3DPage() {
                       ))}
                     </select>
                   </div>
-                  <Button size="sm" variant="secondary" icon={<RefreshCw className="h-3.5 w-3.5" />} onClick={() => repackDraftSingleContainer(activeCtn.id)}>
-                    单柜重算
-                  </Button>
-                  <Button size="sm" variant="primary" icon={<Save className="h-3.5 w-3.5" />} onClick={saveEditorDraft}>
-                    保存修改
-                  </Button>
+                  {canEditPlan && (
+                    <>
+                      <Button
+                        size="sm"
+                        variant="secondary"
+                        icon={<RefreshCw className="h-3.5 w-3.5" />}
+                        disabled={savingDraft}
+                        onClick={() => repackDraftSingleContainer(activeCtn.id)}
+                      >
+                        单柜重算
+                      </Button>
+                      <Button
+                        size="sm"
+                        variant="primary"
+                        icon={<Save className="h-3.5 w-3.5" />}
+                        disabled={savingDraft}
+                        onClick={saveEditorDraft}
+                      >
+                        {savingDraft ? '保存中...' : '保存修改'}
+                      </Button>
+                    </>
+                  )}
                 </div>
               </div>
 
               <SmartPackViewport
-                mode="edit"
+                mode={canEditPlan ? 'edit' : 'preview'}
                 kdMode={true}
                 plan={currentPlan}
                 containers={editorDraft.containers}
@@ -326,20 +495,22 @@ export function Workbench3DPage() {
                 <div className="num mt-0.5 font-mono text-[11px] text-accent-strong">
                   坐标 ({selectedPlacement.posXMm}, {selectedPlacement.posYMm}, {selectedPlacement.posZMm}) mm
                 </div>
-                <div className="mt-2 flex gap-1.5">
-                  <Button size="sm" variant="secondary" icon={<RotateCw className="h-3 w-3" />} onClick={handleRotateSelected} className="flex-1">
-                    旋转90°
-                  </Button>
-                  <Button
-                    size="sm"
-                    variant="danger"
-                    icon={<Trash2 className="h-3 w-3" />}
-                    onClick={() => removeUnitFromDraft(activeCtn.id, selectedPlacement.unitId)}
-                    className="flex-1"
-                  >
-                    移出
-                  </Button>
-                </div>
+                {canEditPlan && (
+                  <div className="mt-2 flex gap-1.5">
+                    <Button size="sm" variant="secondary" icon={<RotateCw className="h-3 w-3" />} onClick={handleRotateSelected} className="flex-1">
+                      旋转90°
+                    </Button>
+                    <Button
+                      size="sm"
+                      variant="danger"
+                      icon={<Trash2 className="h-3 w-3" />}
+                      onClick={() => removeUnitFromDraft(activeCtn.id, selectedPlacement.unitId)}
+                      className="flex-1"
+                    >
+                      移出
+                    </Button>
+                  </div>
+                )}
               </div>
             ) : (
               <div className="rounded-lg border border-line bg-canvas p-3 text-xs text-muted">
@@ -474,16 +645,20 @@ export function Workbench3DPage() {
                         {p.bearingLevel} · {p.isHazmat ? <span className="text-bad">危品</span> : '普货'}
                       </td>
                       <td className="px-2 py-1.5 text-right">
-                        <Button
-                          size="sm"
-                          variant="danger"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            removeUnitFromDraft(activeCtn.id, p.unitId);
-                          }}
-                        >
-                          移出
-                        </Button>
+                        {canEditPlan ? (
+                          <Button
+                            size="sm"
+                            variant="danger"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              removeUnitFromDraft(activeCtn.id, p.unitId);
+                            }}
+                          >
+                            移出
+                          </Button>
+                        ) : (
+                          <span className="text-[11px] text-muted">只读</span>
+                        )}
                       </td>
                     </tr>
                   ))}
@@ -514,14 +689,18 @@ export function Workbench3DPage() {
                       <td className="num px-2 py-2 font-mono">{u.grossWeightKg}</td>
                       <td className="px-2 py-2 font-mono">{u.bearingLevel}</td>
                       <td className="px-2 py-2 text-right">
-                        <Button
-                          size="sm"
-                          variant="primary"
-                          icon={<Plus className="h-3 w-3" />}
-                          onClick={() => addUnitToDraft(activeCtn.id, u.id)}
-                        >
-                          装入当前柜
-                        </Button>
+                        {canEditPlan ? (
+                          <Button
+                            size="sm"
+                            variant="primary"
+                            icon={<Plus className="h-3 w-3" />}
+                            onClick={() => addUnitToDraft(activeCtn.id, u.id)}
+                          >
+                            装入当前柜
+                          </Button>
+                        ) : (
+                          <span className="text-[11px] text-muted">只读</span>
+                        )}
                       </td>
                     </tr>
                   ))}
@@ -577,16 +756,18 @@ export function Workbench3DPage() {
                     >
                       在 3D 中查看
                     </Button>
-                    <Button
-                      size="sm"
-                      variant="primary"
-                      onClick={() => {
-                        selectPlan(p.id);
-                        setCompareModalOpen(false);
-                      }}
-                    >
-                      选定此方案
-                    </Button>
+                    {canWriteRole && p.planStatus !== 'SELECTED' && p.planStatus !== 'VOIDED' && (
+                      <Button
+                        size="sm"
+                        variant="primary"
+                        onClick={() => {
+                          selectPlan(p.id);
+                          setCompareModalOpen(false);
+                        }}
+                      >
+                        选定此方案
+                      </Button>
+                    )}
                   </div>
                 </Card>
               ))}
@@ -658,7 +839,7 @@ export function Workbench3DPage() {
                       <td className="px-2 py-2">
                         <input
                           type="checkbox"
-                          disabled={c.status !== 'WAIT_OP'}
+                          disabled={!canWriteRole || c.status !== 'WAIT_OP'}
                           checked={voidSelectionIds.includes(c.id)}
                           onChange={() =>
                             setVoidSelectionIds((prev) => (prev.includes(c.id) ? prev.filter((x) => x !== c.id) : [...prev, c.id]))
@@ -689,20 +870,22 @@ export function Workbench3DPage() {
                 </tbody>
               </table>
             </div>
-            <div className="mt-4 flex justify-end gap-2 border-t border-line pt-3">
-              <Button
-                size="sm"
-                variant="danger"
-                disabled={voidSelectionIds.length === 0}
-                onClick={() => {
-                  voidContainers(currentPlan.id, voidSelectionIds);
-                  setVoidSelectionIds([]);
-                  setSummaryModalOpen(false);
-                }}
-              >
-                取消选中柜 (部分废止释放托盘)
-              </Button>
-            </div>
+            {canWriteRole && (
+              <div className="mt-4 flex justify-end gap-2 border-t border-line pt-3">
+                <Button
+                  size="sm"
+                  variant="danger"
+                  disabled={voidSelectionIds.length === 0}
+                  onClick={() => {
+                    voidContainers(currentPlan.id, voidSelectionIds);
+                    setVoidSelectionIds([]);
+                    setSummaryModalOpen(false);
+                  }}
+                >
+                  取消选中柜 (部分废止释放托盘)
+                </Button>
+              </div>
+            )}
           </Card>
         </div>
       )}
@@ -761,6 +944,17 @@ export function Workbench3DPage() {
           </Card>
         </div>
       )}
+
+      <PlanVersionsModal
+        open={versionsModalOpen}
+        onClose={() => setVersionsModalOpen(false)}
+        plan={currentPlan}
+        versions={planVersions}
+        loading={loadingVersions}
+        canEditPlan={canEditPlan}
+        saving={savingDraft}
+        onRollback={(versionNo) => void rollbackPlanVersion(currentPlan.id, versionNo)}
+      />
     </div>
   );
 }

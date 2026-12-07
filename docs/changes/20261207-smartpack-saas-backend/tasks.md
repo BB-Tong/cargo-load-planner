@@ -126,7 +126,7 @@
 ---
 
 ## Slice 7：3D 装柜工作台接入服务端算柜、方案版本历史回滚与断网草稿保护
-- [ ] **状态**：待开始
+- [x] **状态**：已完成
 - **本片目标**：将 `Workbench3DPage` 的算柜、单柜/整单重排、3D 精调保存、选定/作废与步骤导出全量切到后端 API；新增「历史版本」抽屉（指标对比 + 一键回滚）、乐观锁冲突 `409` 刷新引导、`SELECTED`/只读锁定，以及断网/Token 过期时的 `sessionStorage` 3D 草稿自动保护与恢复。
 - **允许改动文件**：
   - `src/smartpack/store.ts`、`src/smartpack/pages/Workbench3DPage.tsx`
