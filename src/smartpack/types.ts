@@ -9,7 +9,9 @@ export type ContainerStatus = 'WAIT_OP' | 'OPERATED' | 'VOIDED';
 export type HazmatMixMode = 'ALLOW' | 'CONDITIONAL_DOOR' | 'FORBID';
 export type RoleCode = 'LOAD_PLANNER' | 'PACK_ENG' | 'APPROVER' | 'OPERATOR' | 'BIZ_ADMIN';
 
-export type NavPageId = 'orders' | 'workbench' | 'master' | 'integration';
+export type ConcreteBrandCode = 'GAC_AION' | 'GAC_TRUMPCHI';
+export type AppRoleCode = 'BIZ_ADMIN' | 'LOAD_PLANNER' | 'PACK_ENG' | 'OPERATOR';
+export type NavPageId = 'orders' | 'workbench' | 'master' | 'integration' | 'admin';
 
 export interface ContainerTypeSpec {
   code: string;
@@ -318,4 +320,81 @@ export interface ActualLoadingRecord {
   diffReasonCode: 'MATCH' | 'SHORT_LOAD' | 'WRONG_LOAD' | 'SWAP';
   diffNote: string;
   recalcTime: string;
+}
+
+export interface AuthUser {
+  userId: string;
+  organizationId: string;
+  username: string;
+  displayName: string;
+  role: AppRoleCode;
+  allowedBrands: ConcreteBrandCode[];
+  mustChangePassword: boolean;
+}
+
+export interface AdminUserItem {
+  id: string;
+  organizationId: string;
+  username: string;
+  displayName: string;
+  role: AppRoleCode;
+  allowedBrands: ConcreteBrandCode[];
+  status: 'ACTIVE' | 'DISABLED';
+  mustChangePassword: boolean;
+  lastLoginAt: string | null;
+  version: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface ThresholdBound {
+  min: number;
+  max: number;
+  defaultValue: number;
+}
+
+export interface ThresholdBounds {
+  maxPalletsPerSolve: ThresholdBound;
+  solveTimeoutSec: ThresholdBound;
+  maxCsvFileMb: ThresholdBound;
+  maxCsvRows: ThresholdBound;
+  maxPlanVersions: ThresholdBound;
+}
+
+export interface SystemThresholds {
+  maxPalletsPerSolve: number;
+  solveTimeoutSec: number;
+  maxCsvFileMb: number;
+  maxCsvRows: number;
+  maxPlanVersions: number;
+  version: number;
+  updatedAt: string;
+}
+
+export interface PlanVersionSummary {
+  id: string;
+  planId: string;
+  versionNo: number;
+  changeType: 'INITIAL_SOLVE' | 'EDIT_3D' | 'REPACK' | 'ROLLBACK' | 'SELECT' | 'VOID';
+  changeSummary: string;
+  metrics: {
+    totalContainers: number;
+    totalTeu: number;
+    weightedLoadPct: number;
+    minCtnLoadPct: number;
+    totalCargoKg: number;
+    unplacedCount: number;
+  };
+  createdByName: string;
+  createdAt: string;
+}
+
+export interface AuditLogEntry {
+  id: string;
+  actorUsername: string;
+  action: string;
+  resourceType: string;
+  resourceId: string | null;
+  summary: string;
+  createdAt: string;
 }

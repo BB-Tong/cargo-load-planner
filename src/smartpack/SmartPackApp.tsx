@@ -1,13 +1,18 @@
-import { ClipboardList, Database, Network, Plus, Box } from 'lucide-react';
-import { useEffect } from 'react';
+import { Box, ClipboardList, Database, KeyRound, LogOut, Network, Plus, Shield } from 'lucide-react';
+import { useEffect, useState } from 'react';
+import { useI18n } from '../i18n';
 import { Button } from '../ui/common/Button';
 import { ShellDialogs } from '../ui/shell/ShellDialogs';
+import { useAuthStore } from './authStore';
+import { ChangePasswordModal } from './components/ChangePasswordModal';
+import { AdminSystemPage } from './pages/AdminSystemPage';
 import { IntegrationAndSystemPage } from './pages/IntegrationAndSystemPage';
+import { LoginPage } from './pages/LoginPage';
 import { MasterDataPage } from './pages/MasterDataPage';
 import { OrdersPage } from './pages/OrdersPage';
 import { Workbench3DPage } from './pages/Workbench3DPage';
 import { useSmartPackStore } from './store';
-import type { BrandCode, NavPageId, RoleCode } from './types';
+import type { BrandCode, NavPageId } from './types';
 
 function LogoMark() {
   return (
@@ -20,43 +25,70 @@ function LogoMark() {
   );
 }
 
-const DOMAIN_TABS: Array<{ id: NavPageId; label: string; icon: typeof Box }> = [
-  { id: 'orders', label: '① 订单与打托', icon: ClipboardList },
-  { id: 'workbench', label: '② 3D 装柜工作台', icon: Box },
-  { id: 'master', label: '③ 规则与主数据', icon: Database },
-  { id: 'integration', label: '④ 集成与复盘', icon: Network },
-];
-
 export function SmartPackApp() {
-  const { activePage, activeRole, brandFilter, toast, setPage, setRole, setBrandFilter, clearToast } =
-    useSmartPackStore();
+  const { t, locale, setLocale } = useI18n();
+  const { status, user, checkSession, logout } = useAuthStore();
+  const { activePage, brandFilter, toast, setPage, setBrandFilter, clearToast } = useSmartPackStore();
+  const [changePwOpen, setChangePwOpen] = useState(false);
+
+  useEffect(() => {
+    void checkSession();
+  }, [checkSession]);
 
   useEffect(() => {
     if (!toast) return;
-    const t = setTimeout(() => clearToast(), 3600);
-    return () => clearTimeout(t);
+    const timer = setTimeout(() => clearToast(), 3600);
+    return () => clearTimeout(timer);
   }, [toast, clearToast]);
+
+  if (status === 'loading') {
+    return (
+      <div className="flex min-h-screen items-center justify-center bg-canvas text-sm text-muted">
+        {t('sp.auth.checkingSession')}
+      </div>
+    );
+  }
+
+  if (status === 'unauthenticated' || !user) {
+    return <LoginPage />;
+  }
+
+  const tabs: Array<{ id: NavPageId; label: string; icon: typeof Box }> = [
+    { id: 'orders', label: t('sp.nav.orders'), icon: ClipboardList },
+    { id: 'workbench', label: t('sp.nav.workbench'), icon: Box },
+    { id: 'master', label: t('sp.nav.master'), icon: Database },
+    { id: 'integration', label: t('sp.nav.integration'), icon: Network },
+    ...(user.role === 'BIZ_ADMIN'
+      ? [{ id: 'admin' as const, label: t('sp.nav.admin'), icon: Shield }]
+      : []),
+  ];
+
+  const authorizedBrands =
+    user.role === 'BIZ_ADMIN'
+      ? (['GAC_AION', 'GAC_TRUMPCHI'] as const)
+      : user.allowedBrands;
+
+  const canCreateSolve = user.role === 'BIZ_ADMIN' || user.role === 'LOAD_PLANNER';
 
   return (
     <div className="flex h-full flex-col bg-canvas text-ink">
-      {/* Unified Single-Header LoadPlanner Shell */}
+      {/* Unified Single-Header SmartPack Shell */}
       <header className="flex h-14 shrink-0 items-center justify-between gap-3 border-b border-line bg-card px-4 print:hidden">
         <div className="flex items-center gap-2.5">
           <LogoMark />
           <div className="leading-tight">
             <div className="flex items-center gap-1.5">
-              <span className="text-[15px] font-semibold tracking-tight text-ink">SmartPack KD</span>
+              <span className="text-[15px] font-semibold tracking-tight text-ink">{t('sp.app.title')}</span>
               <span className="hidden rounded bg-accent-soft px-1.5 py-0.5 text-[10px] font-semibold text-accent-strong sm:inline">
-                汽车出海智能配载
+                {t('sp.app.badge')}
               </span>
             </div>
-            <p className="hidden text-[11px] text-muted xl:block">DKD / SKD / CKD · 10步智能装柜与 3D 仿真工作台</p>
+            <p className="hidden text-[11px] text-muted xl:block">{t('sp.app.subtitle')}</p>
           </div>
         </div>
 
-        {/* 4-Domain Primary Navigation */}
         <nav aria-label="主工作流导航" className="flex items-center gap-1 rounded-xl border border-line bg-canvas p-1">
-          {DOMAIN_TABS.map((tab) => {
+          {tabs.map((tab) => {
             const Icon = tab.icon;
             const active = activePage === tab.id;
             return (
@@ -76,32 +108,64 @@ export function SmartPackApp() {
         </nav>
 
         <div className="flex items-center gap-2 text-xs">
-          <select
-            aria-label="品牌隔离"
-            value={brandFilter}
-            onChange={(e) => setBrandFilter(e.target.value as BrandCode)}
-            className="hidden h-8 rounded-lg border border-line bg-card px-2 text-xs font-medium text-ink focus:border-accent focus:outline-none md:block"
-          >
-            <option value="ALL">全部品牌</option>
-            <option value="GAC_AION">广汽埃安</option>
-            <option value="GAC_TRUMPCHI">广汽传祺</option>
-          </select>
+          {authorizedBrands.length > 1 ? (
+            <select
+              aria-label="授权品牌筛选"
+              value={brandFilter}
+              onChange={(e) => setBrandFilter(e.target.value as BrandCode)}
+              className="hidden h-8 rounded-lg border border-line bg-card px-2 text-xs font-medium text-ink focus:border-accent focus:outline-none md:block"
+            >
+              <option value="ALL">{t('sp.brand.ALL')}</option>
+              {authorizedBrands.map((b) => (
+                <option key={b} value={b}>
+                  {t(`sp.brand.${b}`)}
+                </option>
+              ))}
+            </select>
+          ) : (
+            <span className="hidden rounded-lg border border-line bg-canvas px-2.5 py-1 text-xs font-medium text-ink-soft md:inline-block">
+              {authorizedBrands[0] ? t(`sp.brand.${authorizedBrands[0]}`) : '-'}
+            </span>
+          )}
 
-          <select
-            aria-label="角色权限"
-            value={activeRole}
-            onChange={(e) => setRole(e.target.value as RoleCode)}
-            className="hidden h-8 rounded-lg border border-line bg-card px-2 text-xs font-medium text-ink focus:border-accent focus:outline-none lg:block"
-          >
-            <option value="LOAD_PLANNER">装货计划员</option>
-            <option value="BIZ_ADMIN">业务管理员</option>
-            <option value="PACK_ENG">包装工程师</option>
-            <option value="OPERATOR">现场作业(只读)</option>
-          </select>
+          <div className="hidden items-center gap-1.5 rounded-lg border border-line bg-canvas px-2.5 py-1 lg:inline-flex">
+            <span className="font-semibold text-ink">{user.displayName}</span>
+            <span className="rounded bg-accent-soft px-1.5 py-0.5 text-[10px] font-semibold text-accent-strong">
+              {t(`sp.role.${user.role}`)}
+            </span>
+          </div>
 
-          <Button size="sm" variant="primary" icon={<Plus className="h-3.5 w-3.5" />} onClick={() => setPage('orders')}>
-            新建算柜
-          </Button>
+          <button
+            type="button"
+            onClick={() => setLocale(locale === 'zh' ? 'en' : 'zh')}
+            className="hidden h-8 rounded-lg border border-line bg-card px-2 text-xs font-medium text-ink-soft hover:bg-black/5 sm:inline-block"
+          >
+            {locale === 'zh' ? 'EN' : '中文'}
+          </button>
+
+          <button
+            type="button"
+            title={t('sp.auth.changePassword')}
+            onClick={() => setChangePwOpen(true)}
+            className="inline-flex h-8 w-8 items-center justify-center rounded-lg border border-line bg-card text-ink-soft hover:bg-black/5"
+          >
+            <KeyRound className="h-3.5 w-3.5" />
+          </button>
+
+          <button
+            type="button"
+            title={t('sp.auth.logout')}
+            onClick={() => void logout()}
+            className="inline-flex h-8 w-8 items-center justify-center rounded-lg border border-line bg-card text-ink-soft hover:bg-black/5"
+          >
+            <LogOut className="h-3.5 w-3.5" />
+          </button>
+
+          {canCreateSolve && (
+            <Button size="sm" variant="primary" icon={<Plus className="h-3.5 w-3.5" />} onClick={() => setPage('orders')}>
+              {t('sp.nav.newSolve')}
+            </Button>
+          )}
         </div>
       </header>
 
@@ -111,9 +175,16 @@ export function SmartPackApp() {
         {activePage === 'orders' && <OrdersPage />}
         {activePage === 'master' && <MasterDataPage />}
         {activePage === 'integration' && <IntegrationAndSystemPage />}
+        {activePage === 'admin' && user.role === 'BIZ_ADMIN' && <AdminSystemPage />}
       </main>
 
       <ShellDialogs />
+
+      <ChangePasswordModal
+        open={user.mustChangePassword || changePwOpen}
+        forced={user.mustChangePassword}
+        onClose={() => setChangePwOpen(false)}
+      />
 
       {toast && (
         <div
