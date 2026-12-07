@@ -861,8 +861,11 @@ export function repackSingleContainer(
   return { ...res, evalResult };
 }
 
-/** Export Excel-compatible UTF-8 BOM CSV with preparation list + loading steps */
-export function exportContainerStepsCsv(container: SolvedContainer, orderNos: string[]): void {
+/** Build Excel-compatible UTF-8 BOM CSV with preparation list + loading steps (pure, no DOM). */
+export function buildContainerStepsCsv(
+  container: SolvedContainer,
+  orderNos: string[],
+): { filename: string; content: string } {
   const lines: string[] = [];
   lines.push(`SmartPack 装柜作业指导书,虚拟柜号:,${container.virtualCtnNo ?? '未选定草稿'},柜型:,${container.containerCode},满载率:,${container.volumeLoadPct}%`);
   lines.push(`关联订单:,${orderNos.join(' / ')},货重(kg):,${container.cargoWeightKg},VGM总重(kg):,${container.checks.vgmWeightKg},三态评估:,${container.checks.triState}`);
@@ -902,11 +905,8 @@ export function exportContainerStepsCsv(container: SolvedContainer, orderNos: st
     }
   }
 
-  const blob = new Blob(['\ufeff' + lines.join('\n')], { type: 'text/csv;charset=utf-8;' });
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement('a');
-  a.href = url;
-  a.download = `SmartPack_装柜步骤_${container.virtualCtnNo ?? container.id}_${container.containerCode}.csv`;
-  a.click();
-  URL.revokeObjectURL(url);
+  return {
+    filename: `SmartPack_装柜步骤_${container.virtualCtnNo ?? container.id}_${container.containerCode}.csv`,
+    content: '\ufeff' + lines.join('\n'),
+  };
 }

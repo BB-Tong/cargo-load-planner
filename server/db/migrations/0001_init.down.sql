@@ -1,0 +1,19 @@
+-- Rollback 0001_init: drop tables in reverse FK-safe order
+DROP TABLE IF EXISTS actual_loading_records;
+DROP TABLE IF EXISTS esb_outbound_logs;
+DROP TABLE IF EXISTS inbound_logs;
+DROP TABLE IF EXISTS loading_plan_versions;
+DROP TABLE IF EXISTS loading_plans;
+DROP TABLE IF EXISTS solve_tasks;
+DROP TABLE IF EXISTS loading_units;
+DROP TABLE IF EXISTS kd_order_items;
+DROP TABLE IF EXISTS kd_orders;
+DROP TABLE IF EXISTS org_rule_configs;
+DROP TABLE IF EXISTS ocean_dest_rules;
+DROP TABLE IF EXISTS part_loading_attrs;
+DROP TABLE IF EXISTS container_type_specs;
+DROP TABLE IF EXISTS audit_logs;
+DROP TABLE IF EXISTS system_thresholds;
+DROP TABLE IF EXISTS auth_refresh_tokens;
+DROP TABLE IF EXISTS users;
+DROP TABLE IF EXISTS organizations;

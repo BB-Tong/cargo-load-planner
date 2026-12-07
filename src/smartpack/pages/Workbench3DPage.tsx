@@ -19,7 +19,8 @@ import { Button } from '../../ui/common/Button';
 import { Card } from '../../ui/common/Card';
 import { SegmentedControl } from '../../ui/common/fields';
 import { SmartPackViewport } from '../components/SmartPackViewport';
-import { exportContainerStepsCsv, validateUnitMove } from '../engine';
+import { exportContainerStepsCsv } from '../csvDownload';
+import { validateUnitMove } from '../engine';
 import { useSmartPackStore } from '../store';
 import type { SolvedContainer } from '../types';
 
