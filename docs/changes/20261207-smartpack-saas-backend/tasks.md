@@ -68,7 +68,7 @@
 ---
 
 ## Slice 4：服务端同源 TS 权威算柜、3D 草稿复验、方案版本管理与集成复盘 API
-- [ ] **状态**：待开始
+- [x] **状态**：已完成
 - **本片目标**：通过 Node `worker_threads` 接入同源纯 TS 引擎执行算柜与重排（遵守动态 `maxPalletsPerSolve` 与 `solveTimeoutSec` 硬超时 + 同订单防重锁）；实现 3D 草稿保存二次物理复验、方案版本快照与一键回滚、选定锁定与作废、步骤 CSV 导出，以及集成日志/实绩复盘 API。
 - **允许改动文件**：
   - `server/services/packingWorker.ts`、`server/routes/{plans.ts,integration.ts}`、`server/app.ts`

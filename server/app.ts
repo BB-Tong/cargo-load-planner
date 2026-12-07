@@ -9,13 +9,17 @@ import { checkDbHealth, type DbPool } from './db/pool';
 import { AppHttpError, createAuthGuards } from './middleware/auth';
 import { registerAdminRoutes } from './routes/admin';
 import { registerAuthRoutes } from './routes/auth';
+import { registerIntegrationRoutes } from './routes/integration';
 import { registerMasterDataRoutes } from './routes/masterData';
 import { registerOrderRoutes } from './routes/orders';
+import { registerPlanRoutes } from './routes/plans';
+import { createWorkerPackingRunner, type PackingRunner } from './services/packingWorker';
 
 export interface BuildAppOptions {
   env: AppEnv;
   pool: DbPool;
   logger?: boolean;
+  packingRunner?: PackingRunner;
 }
 
 export async function buildApp(opts: BuildAppOptions): Promise<FastifyInstance> {
@@ -90,10 +94,13 @@ export async function buildApp(opts: BuildAppOptions): Promise<FastifyInstance> 
   });
 
   const guards = createAuthGuards(opts.env, opts.pool);
+  const packingRunner = opts.packingRunner ?? createWorkerPackingRunner();
   registerAuthRoutes(app, { env: opts.env, pool: opts.pool, guards });
   registerAdminRoutes(app, { env: opts.env, pool: opts.pool, guards });
   registerMasterDataRoutes(app, { env: opts.env, pool: opts.pool, guards });
   registerOrderRoutes(app, { env: opts.env, pool: opts.pool, guards });
+  registerPlanRoutes(app, { env: opts.env, pool: opts.pool, guards, packingRunner });
+  registerIntegrationRoutes(app, { env: opts.env, pool: opts.pool, guards });
 
   return app;
 }

@@ -1,0 +1,1533 @@
+import crypto from 'node:crypto';
+import type { FastifyInstance } from 'fastify';
+import { z } from 'zod';
+import { buildContainerStepsCsv, runPrecheck } from '../../src/smartpack/engine';
+import type {
+  BearingLevel,
+  ContainerTypeSpec,
+  KdMode,
+  KdOrder,
+  KdOrderItem,
+  LoadingPlanCandidate,
+  LoadingRuleConfig,
+  LoadingStrategy,
+  LoadingUnit,
+  OceanDestRule,
+  OrderPlanStatus,
+  PlanStatus,
+  RepackConfig,
+  RuleTraceEvent,
+  SolvedContainer,
+  StrategyCode,
+} from '../../src/smartpack/types';
+import type { ConcreteBrandCode } from '../auth/jwt';
+import type { AppEnv } from '../config/env';
+import { withTenantTx, type DbClient, type DbPool } from '../db/pool';
+import {
+  AppHttpError,
+  assertBrandAllowed,
+  effectiveAllowedBrands,
+  type AuthContext,
+  type AuthGuards,
+} from '../middleware/auth';
+import { recordAuditLog } from '../services/audit';
+import {
+  computePlanMetrics,
+  revalidateDraftContainers,
+  type PackingRunner,
+} from '../services/packingWorker';
+
+const solveSchema = z.object({
+  orderIds: z.array(z.string().min(1)).min(1, '请至少选择一个订单'),
+  unitIds: z.array(z.string().min(1)).optional(),
+  strategy: z.object({
+    containerMode: z.enum(['SINGLE', 'MIXED', 'AUTO', 'SPECIFIED']),
+    allowedContainerCodes: z.array(z.string().min(1)).min(1),
+    targetMaxLoadPct: z.number().min(30).max(100),
+    allowTailDowngrade: z.boolean(),
+    samePartGrouping: z.enum(['NONE', 'VERTICAL', 'FLAT']),
+    allowOrderMerge: z.boolean(),
+    hazmatMixMode: z.enum(['ALLOW', 'CONDITIONAL_DOOR', 'FORBID']),
+    kitCheck: z.boolean(),
+    kitBatchScope: z.enum(['ORDER', 'PROD', 'SHIP']),
+    crossPalletSupport: z.boolean(),
+    allowIrregularStack: z.boolean(),
+  }),
+});
+
+const saveDraftSchema = z.object({
+  containers: z.array(z.unknown()).min(1, '至少需要保留一个集装箱'),
+  changeSummary: z.string().trim().max(200).optional(),
+  expectedVersion: z.number().int().min(1),
+});
+
+const repackContainerSchema = z.object({
+  containerId: z.string().min(1),
+  containerCode: z.string().min(1).optional(),
+  unitIds: z.array(z.string().min(1)),
+  expectedVersion: z.number().int().min(1),
+});
+
+const expectedVersionSchema = z.object({
+  expectedVersion: z.number().int().min(1),
+});
+
+const voidContainersSchema = z.object({
+  containerIds: z.array(z.string().min(1)).min(1, '请至少选择一个集装箱'),
+  expectedVersion: z.number().int().min(1),
+});
+
+interface PlanRow {
+  id: string;
+  plan_no: string;
+  task_no: string;
+  brand_code: ConcreteBrandCode;
+  kd_mode: KdMode;
+  dest_country: string;
+  order_ids: string[];
+  order_nos: string[];
+  candidate_idx: 1 | 2 | 3;
+  strategy_code: StrategyCode;
+  strategy_label: string;
+  is_recommended: boolean;
+  veto_flag: boolean;
+  veto_reason: string | null;
+  plan_status: PlanStatus;
+  total_containers: number;
+  total_teu: number;
+  weighted_load_pct: number;
+  min_ctn_load_pct: number;
+  total_cargo_kg: number;
+  unplaced_count: number;
+  unplaced_unit_ids: string[];
+  containers_json: SolvedContainer[];
+  rule_hits_json: RuleTraceEvent[];
+  strategy_snapshot_json: LoadingStrategy;
+  current_version_no: number;
+  version: number;
+  created_at: string;
+}
+
+interface PlanVersionRow {
+  id: string;
+  plan_id: string;
+  version_no: number;
+  change_type: 'INITIAL_SOLVE' | 'EDIT_3D' | 'REPACK' | 'ROLLBACK' | 'SELECT' | 'VOID';
+  change_summary: string;
+  metrics_json: {
+    totalContainers: number;
+    totalTeu: number;
+    weightedLoadPct: number;
+    minCtnLoadPct: number;
+    totalCargoKg: number;
+    unplacedCount: number;
+  };
+  containers_json: SolvedContainer[];
+  unplaced_unit_ids: string[];
+  created_by_name: string;
+  created_at: string;
+}
+
+function mapPlanRow(r: PlanRow): LoadingPlanCandidate {
+  return {
+    id: r.id,
+    planNo: r.plan_no,
+    taskNo: r.task_no,
+    orderIds: r.order_ids,
+    orderNos: r.order_nos,
+    candidateIdx: r.candidate_idx,
+    strategyCode: r.strategy_code,
+    strategyLabel: r.strategy_label,
+    isRecommended: r.is_recommended,
+    vetoFlag: r.veto_flag,
+    ...(r.veto_reason ? { vetoReason: r.veto_reason } : {}),
+    planStatus: r.plan_status,
+    brandCode: r.brand_code,
+    kdMode: r.kd_mode,
+    destCountry: r.dest_country,
+    totalContainers: r.total_containers,
+    totalTeu: r.total_teu,
+    weightedLoadPct: r.weighted_load_pct,
+    minCtnLoadPct: r.min_ctn_load_pct,
+    totalCargoKg: r.total_cargo_kg,
+    unplacedCount: r.unplaced_count,
+    unplacedUnitIds: r.unplaced_unit_ids,
+    containers: r.containers_json,
+    ruleHits: r.rule_hits_json,
+    strategySnapshot: r.strategy_snapshot_json,
+    createdAt: r.created_at,
+    currentVersionNo: r.current_version_no,
+    version: r.version,
+  };
+}
+
+async function loadMasterContext(client: DbClient, organizationId: string) {
+  const [cRes, oRes, rRes, tRes] = await Promise.all([
+    client.query<{ spec_json: ContainerTypeSpec }>(
+      'SELECT spec_json FROM container_type_specs WHERE organization_id = $1',
+      [organizationId],
+    ),
+    client.query<{ rule_json: OceanDestRule }>(
+      'SELECT rule_json FROM ocean_dest_rules WHERE organization_id = $1',
+      [organizationId],
+    ),
+    client.query<{ loading_rule_json: LoadingRuleConfig; repack_config_json: RepackConfig }>(
+      'SELECT loading_rule_json, repack_config_json FROM org_rule_configs WHERE organization_id = $1',
+      [organizationId],
+    ),
+    client.query<{
+      max_pallets_per_solve: number;
+      solve_timeout_sec: number;
+      max_plan_versions: number;
+    }>(
+      'SELECT max_pallets_per_solve, solve_timeout_sec, max_plan_versions FROM system_thresholds WHERE organization_id = $1',
+      [organizationId],
+    ),
+  ]);
+
+  const thresholds = tRes.rows[0] ?? {
+    max_pallets_per_solve: 300,
+    solve_timeout_sec: 30,
+    max_plan_versions: 20,
+  };
+  const ruleCfg = rRes.rows[0];
+  if (!ruleCfg) {
+    throw new AppHttpError(500, 'MISSING_RULE_CONFIG', '缺少组织装柜规则配置');
+  }
+
+  return {
+    containerSpecs: cRes.rows.map((r) => r.spec_json),
+    oceanRules: oRes.rows.map((r) => r.rule_json),
+    loadingRule: ruleCfg.loading_rule_json,
+    repackConfig: ruleCfg.repack_config_json,
+    thresholds,
+  };
+}
+
+async function loadUnitsForOrders(client: DbClient, organizationId: string, orderIds: string[]) {
+  const uRes = await client.query<{
+    id: string;
+    order_id: string;
+    order_no: string;
+    unit_code: string;
+    unit_name: string;
+    part_summary: string;
+    length_mm: number;
+    width_mm: number;
+    height_mm: number;
+    gross_weight_kg: number;
+    bearing_level: BearingLevel;
+    bearing_source: 'DERIVED' | 'MANUAL';
+    max_load_on_top_kg: number | null;
+    allow_yaw_90: boolean;
+    allow_side_lying: boolean;
+    load_priority: number;
+    is_hazmat: boolean;
+    hazmat_class: string | null;
+    un_number: string | null;
+    is_irregular: boolean;
+    plan_status: 'UNPLANNED' | 'PLANNED';
+    current_plan_id: string | null;
+    current_container_id: string | null;
+  }>(
+    `SELECT id, order_id, order_no, unit_code, unit_name, part_summary,
+            length_mm, width_mm, height_mm, gross_weight_kg, bearing_level, bearing_source,
+            max_load_on_top_kg, allow_yaw_90, allow_side_lying, load_priority,
+            is_hazmat, hazmat_class, un_number, is_irregular, plan_status,
+            current_plan_id, current_container_id
+     FROM loading_units
+     WHERE organization_id = $1 AND order_id = ANY($2::text[])
+     ORDER BY created_at ASC`,
+    [organizationId, orderIds],
+  );
+
+  return uRes.rows.map<LoadingUnit>((r) => ({
+    id: r.id,
+    orderId: r.order_id,
+    orderNo: r.order_no,
+    unitCode: r.unit_code,
+    unitName: r.unit_name,
+    partSummary: r.part_summary,
+    lengthMm: r.length_mm,
+    widthMm: r.width_mm,
+    heightMm: r.height_mm,
+    grossWeightKg: r.gross_weight_kg,
+    bearingLevel: r.bearing_level,
+    bearingSource: r.bearing_source,
+    ...(r.max_load_on_top_kg !== null ? { maxLoadOnTopKg: r.max_load_on_top_kg } : {}),
+    allowYaw90: r.allow_yaw_90,
+    allowSideLying: r.allow_side_lying,
+    loadPriority: r.load_priority,
+    isHazmat: r.is_hazmat,
+    ...(r.hazmat_class ? { hazmatClass: r.hazmat_class } : {}),
+    ...(r.un_number ? { unNumber: r.un_number } : {}),
+    isIrregular: r.is_irregular,
+    planStatus: r.plan_status,
+    ...(r.current_plan_id ? { currentPlanId: r.current_plan_id } : {}),
+    ...(r.current_container_id ? { currentContainerId: r.current_container_id } : {}),
+  }));
+}
+
+async function appendPlanVersionAndTrim(
+  client: DbClient,
+  params: {
+    auth: AuthContext;
+    plan: PlanRow;
+    nextVersionNo: number;
+    changeType: PlanVersionRow['change_type'];
+    changeSummary: string;
+    containers: SolvedContainer[];
+    metrics: ReturnType<typeof computePlanMetrics>;
+    maxVersions: number;
+  },
+) {
+  await client.query(
+    `INSERT INTO loading_plan_versions (
+       organization_id, plan_id, brand_code, version_no, change_type, change_summary,
+       metrics_json, containers_json, unplaced_unit_ids, created_by, created_by_name
+     ) VALUES ($1,$2,$3,$4,$5,$6,$7::jsonb,$8::jsonb,$9::text[],$10,$11)`,
+    [
+      params.auth.organizationId,
+      params.plan.id,
+      params.plan.brand_code,
+      params.nextVersionNo,
+      params.changeType,
+      params.changeSummary,
+      JSON.stringify({
+        totalContainers: params.metrics.totalContainers,
+        totalTeu: params.metrics.totalTeu,
+        weightedLoadPct: params.metrics.weightedLoadPct,
+        minCtnLoadPct: params.metrics.minCtnLoadPct,
+        totalCargoKg: params.metrics.totalCargoKg,
+        unplacedCount: params.metrics.unplacedCount,
+      }),
+      JSON.stringify(params.containers),
+      params.metrics.unplacedUnitIds,
+      params.auth.userId,
+      params.auth.displayName,
+    ],
+  );
+
+  await client.query(
+    `DELETE FROM loading_plan_versions
+     WHERE plan_id = $1 AND organization_id = $2
+       AND version_no NOT IN (
+         SELECT version_no FROM loading_plan_versions
+         WHERE plan_id = $1 AND organization_id = $2
+         ORDER BY version_no DESC
+         LIMIT $3
+       )`,
+    [params.plan.id, params.auth.organizationId, params.maxVersions],
+  );
+}
+
+const PLAN_SELECT_COLS = `
+  id, plan_no, task_no, brand_code, kd_mode, dest_country, order_ids, order_nos,
+  candidate_idx, strategy_code, strategy_label, is_recommended, veto_flag, veto_reason,
+  plan_status, total_containers, total_teu, weighted_load_pct, min_ctn_load_pct,
+  total_cargo_kg, unplaced_count, unplaced_unit_ids, containers_json, rule_hits_json,
+  strategy_snapshot_json, current_version_no, version, created_at
+`;
+
+export function registerPlanRoutes(
+  app: FastifyInstance,
+  deps: { env: AppEnv; pool: DbPool; guards: AuthGuards; packingRunner: PackingRunner },
+): void {
+  const { pool, guards, packingRunner } = deps;
+  const planWriteGuard = [guards.requireAuth, guards.requireRoles('BIZ_ADMIN', 'LOAD_PLANNER')];
+
+  app.get<{ Querystring: { brandCode?: string } }>(
+    '/api/v1/plans',
+    { preHandler: [guards.requireAuth] },
+    async (req, reply) => {
+      const auth = req.auth!;
+      const qBrand = req.query?.brandCode;
+      let targetBrands: ConcreteBrandCode[];
+      if (qBrand && qBrand !== 'ALL') {
+        assertBrandAllowed(auth, qBrand);
+        targetBrands = [qBrand as ConcreteBrandCode];
+      } else {
+        targetBrands = effectiveAllowedBrands(auth);
+      }
+
+      const plans = await withTenantTx(pool, auth.organizationId, async (client) => {
+        const statusClause = auth.role === 'OPERATOR' ? "AND plan_status = 'SELECTED'" : '';
+        const res = await client.query<PlanRow>(
+          `SELECT ${PLAN_SELECT_COLS}
+           FROM loading_plans
+           WHERE organization_id = $1 AND brand_code = ANY($2::text[]) ${statusClause}
+           ORDER BY created_at DESC, candidate_idx ASC`,
+          [auth.organizationId, targetBrands],
+        );
+        return res.rows.map(mapPlanRow);
+      });
+
+      return reply.status(200).send({ plans });
+    },
+  );
+
+  app.post('/api/v1/plans/solve', { preHandler: planWriteGuard }, async (req, reply) => {
+    const auth = req.auth!;
+    const body = solveSchema.parse(req.body);
+    const taskNo = `TASK-${Date.now().toString().slice(-8)}-${crypto.randomBytes(2).toString('hex')}`;
+
+    const prep = await withTenantTx(pool, auth.organizationId, async (client) => {
+      const oRes = await client.query<{
+        id: string;
+        order_no: string;
+        order_batch_no: string;
+        prod_batch_no: string;
+        ship_batch_no: string;
+        brand_code: ConcreteBrandCode;
+        kd_mode: KdMode;
+        dest_country: string;
+        dest_country_name: string;
+        shipping_line: string;
+        vehicle_model: string;
+        set_qty: number;
+        etd_date: string;
+        plan_status: OrderPlanStatus;
+      }>(
+        `SELECT id, order_no, order_batch_no, prod_batch_no, ship_batch_no, brand_code,
+                kd_mode, dest_country, dest_country_name, shipping_line, vehicle_model,
+                set_qty, etd_date, plan_status
+         FROM kd_orders
+         WHERE organization_id = $1 AND id = ANY($2::text[])`,
+        [auth.organizationId, body.orderIds],
+      );
+
+      if (oRes.rows.length !== body.orderIds.length) {
+        throw new AppHttpError(404, 'ORDER_NOT_FOUND', '部分所选 KD 订单不存在');
+      }
+
+      const orders: KdOrder[] = oRes.rows.map((r) => {
+        assertBrandAllowed(auth, r.brand_code);
+        return {
+          id: r.id,
+          orderNo: r.order_no,
+          orderBatchNo: r.order_batch_no,
+          prodBatchNo: r.prod_batch_no,
+          shipBatchNo: r.ship_batch_no,
+          brandCode: r.brand_code,
+          kdMode: r.kd_mode,
+          destCountry: r.dest_country,
+          destCountryName: r.dest_country_name,
+          shippingLine: r.shipping_line,
+          vehicleModel: r.vehicle_model,
+          setQty: r.set_qty,
+          etdDate: r.etd_date,
+          planStatus: r.plan_status,
+        };
+      });
+
+      const master = await loadMasterContext(client, auth.organizationId);
+      const allUnits = await loadUnitsForOrders(client, auth.organizationId, body.orderIds);
+      const targetUnits =
+        body.unitIds && body.unitIds.length > 0
+          ? allUnits.filter((u) => body.unitIds!.includes(u.id))
+          : allUnits;
+
+      if (targetUnits.length === 0) {
+        throw new AppHttpError(400, 'NO_UNITS_TO_SOLVE', '所选订单下没有可算柜的装柜单元（托盘）');
+      }
+
+      if (targetUnits.length > master.thresholds.max_pallets_per_solve) {
+        throw new AppHttpError(
+          400,
+          'PALLET_LIMIT_EXCEEDED',
+          `本批待算托盘数（${targetUnits.length} 托）超过系统上限（${master.thresholds.max_pallets_per_solve} 托），请分批算柜`,
+        );
+      }
+
+      const iRes = await client.query<{
+        id: string;
+        order_id: string;
+        line_no: string;
+        part_no: string;
+        part_name: string;
+        req_qty: number;
+        packed_qty: number;
+        pallet_no: string | null;
+        loading_unit_id: string | null;
+        with_rack_flag: boolean;
+        bearing_level: BearingLevel;
+        is_hazmat: boolean;
+        hazmat_class: string | null;
+        plan_status: 'UNPLANNED' | 'PLANNED';
+      }>(
+        `SELECT id, order_id, line_no, part_no, part_name, req_qty, packed_qty,
+                pallet_no, loading_unit_id, with_rack_flag, bearing_level,
+                is_hazmat, hazmat_class, plan_status
+         FROM kd_order_items
+         WHERE organization_id = $1 AND order_id = ANY($2::text[])`,
+        [auth.organizationId, body.orderIds],
+      );
+
+      const orderItems: KdOrderItem[] = iRes.rows.map((r) => ({
+        id: r.id,
+        orderId: r.order_id,
+        lineNo: r.line_no,
+        partNo: r.part_no,
+        partName: r.part_name,
+        reqQty: r.req_qty,
+        packedQty: r.packed_qty,
+        palletNo: r.pallet_no,
+        loadingUnitId: r.loading_unit_id,
+        withRackFlag: r.with_rack_flag,
+        bearingLevel: r.bearing_level,
+        isHazmat: r.is_hazmat,
+        ...(r.hazmat_class ? { hazmatClass: r.hazmat_class } : {}),
+        planStatus: r.plan_status,
+      }));
+
+      const precheck = runPrecheck(
+        orders,
+        orderItems,
+        targetUnits,
+        master.containerSpecs,
+        body.strategy,
+      );
+      if (!precheck.ok) {
+        throw new AppHttpError(
+          422,
+          'PRECHECK_FAILED',
+          precheck.issues[0]?.reason ?? '步骤 1 齐套校验未通过',
+          { issues: precheck.issues },
+        );
+      }
+
+      // Concurrency duplicate-solve guard via advisory lock + running task check
+      await client.query("SELECT pg_advisory_xact_lock(hashtext($1))", [
+        `${auth.organizationId}:${body.orderIds.slice().sort().join(',')}`,
+      ]);
+      const runningRes = await client.query<{ id: string; task_no: string }>(
+        `SELECT id, task_no FROM solve_tasks
+         WHERE organization_id = $1 AND status = 'RUNNING' AND order_ids && $2::text[]
+         LIMIT 1`,
+        [auth.organizationId, body.orderIds],
+      );
+      if (runningRes.rows.length > 0) {
+        throw new AppHttpError(
+          409,
+          'SOLVE_ALREADY_RUNNING',
+          `所选订单已有正在执行的算柜任务（${runningRes.rows[0].task_no}），请勿重复提交`,
+        );
+      }
+
+      const taskRes = await client.query<{ id: string }>(
+        `INSERT INTO solve_tasks (
+           organization_id, task_no, brand_code, order_ids, status, strategy_json, created_by
+         ) VALUES ($1,$2,$3,$4::text[],'RUNNING',$5::jsonb,$6)
+         RETURNING id`,
+        [
+          auth.organizationId,
+          taskNo,
+          orders[0].brandCode,
+          body.orderIds,
+          JSON.stringify(body.strategy),
+          auth.userId,
+        ],
+      );
+
+      return {
+        taskId: taskRes.rows[0].id,
+        orders,
+        targetUnits,
+        master,
+      };
+    });
+
+    let candidates: LoadingPlanCandidate[];
+    try {
+      candidates = await packingRunner.solveBatch3(
+        {
+          taskNo,
+          orders: prep.orders,
+          units: prep.targetUnits,
+          containers: prep.master.containerSpecs,
+          strategy: body.strategy,
+          rule: prep.master.loadingRule,
+          repack: prep.master.repackConfig,
+          destRules: prep.master.oceanRules,
+        },
+        prep.master.thresholds.solve_timeout_sec * 1000,
+      );
+    } catch (err) {
+      const isTimeout = err instanceof AppHttpError && err.code === 'SOLVE_TIMEOUT';
+      await withTenantTx(pool, auth.organizationId, async (client) => {
+        await client.query(
+          `UPDATE solve_tasks SET status = $1, error_message = $2, finished_at = NOW() WHERE id = $3`,
+          [isTimeout ? 'TIMEOUT' : 'FAILED', err instanceof Error ? err.message : '算柜失败', prep.taskId],
+        );
+      }).catch(() => {});
+      throw err;
+    }
+
+    const savedPlans = await withTenantTx(pool, auth.organizationId, async (client) => {
+      const created: LoadingPlanCandidate[] = [];
+
+      for (const rawPlan of candidates) {
+        const scopedPlanId = `${auth.organizationId}:plan-${crypto.randomUUID().slice(0, 8)}`;
+        const scopedContainers = rawPlan.containers.map((c) => ({
+          ...c,
+          id: `${scopedPlanId}-c${c.containerSeq}`,
+          planId: scopedPlanId,
+        }));
+
+        const pRes = await client.query<PlanRow>(
+          `INSERT INTO loading_plans (
+             id, organization_id, plan_no, task_no, brand_code, kd_mode, dest_country,
+             order_ids, order_nos, candidate_idx, strategy_code, strategy_label,
+             is_recommended, veto_flag, veto_reason, plan_status, total_containers,
+             total_teu, weighted_load_pct, min_ctn_load_pct, total_cargo_kg,
+             unplaced_count, unplaced_unit_ids, containers_json, rule_hits_json,
+             strategy_snapshot_json, current_version_no, created_by, updated_by
+           ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8::text[],$9::text[],$10,$11,$12,$13,$14,$15,'CANDIDATE',$16,$17,$18,$19,$20,$21,$22::text[],$23::jsonb,$24::jsonb,$25::jsonb,1,$26,$26)
+           RETURNING ${PLAN_SELECT_COLS}`,
+          [
+            scopedPlanId,
+            auth.organizationId,
+            rawPlan.planNo,
+            taskNo,
+            rawPlan.brandCode,
+            rawPlan.kdMode,
+            rawPlan.destCountry,
+            rawPlan.orderIds,
+            rawPlan.orderNos,
+            rawPlan.candidateIdx,
+            rawPlan.strategyCode,
+            rawPlan.strategyLabel,
+            rawPlan.isRecommended,
+            rawPlan.vetoFlag,
+            rawPlan.vetoReason ?? null,
+            rawPlan.totalContainers,
+            rawPlan.totalTeu,
+            rawPlan.weightedLoadPct,
+            rawPlan.minCtnLoadPct,
+            rawPlan.totalCargoKg,
+            rawPlan.unplacedCount,
+            rawPlan.unplacedUnitIds,
+            JSON.stringify(scopedContainers),
+            JSON.stringify(rawPlan.ruleHits),
+            JSON.stringify(rawPlan.strategySnapshot),
+            auth.userId,
+          ],
+        );
+
+        const row = pRes.rows[0];
+        await client.query(
+          `INSERT INTO loading_plan_versions (
+             organization_id, plan_id, brand_code, version_no, change_type, change_summary,
+             metrics_json, containers_json, unplaced_unit_ids, created_by, created_by_name
+           ) VALUES ($1,$2,$3,1,'INITIAL_SOLVE',$4,$5::jsonb,$6::jsonb,$7::text[],$8,$9)`,
+          [
+            auth.organizationId,
+            scopedPlanId,
+            row.brand_code,
+            `智能算柜生成候选方案 v1（${row.strategy_label}）`,
+            JSON.stringify({
+              totalContainers: row.total_containers,
+              totalTeu: row.total_teu,
+              weightedLoadPct: row.weighted_load_pct,
+              minCtnLoadPct: row.min_ctn_load_pct,
+              totalCargoKg: row.total_cargo_kg,
+              unplacedCount: row.unplaced_count,
+            }),
+            JSON.stringify(scopedContainers),
+            row.unplaced_unit_ids,
+            auth.userId,
+            auth.displayName,
+          ],
+        );
+
+        created.push(mapPlanRow(row));
+      }
+
+      await client.query(
+        `UPDATE kd_orders
+         SET plan_status = 'CANDIDATE', version = version + 1, updated_by = $1, updated_at = NOW()
+         WHERE organization_id = $2 AND id = ANY($3::text[]) AND plan_status = 'UNPLANNED'`,
+        [auth.userId, auth.organizationId, body.orderIds],
+      );
+
+      await client.query(
+        `UPDATE solve_tasks SET status = 'COMPLETED', finished_at = NOW() WHERE id = $1`,
+        [prep.taskId],
+      );
+
+      await recordAuditLog(client, {
+        organizationId: auth.organizationId,
+        actorUserId: auth.userId,
+        actorUsername: auth.username,
+        action: 'SOLVE_PLANS',
+        resourceType: 'SOLVE_TASK',
+        resourceId: taskNo,
+        summary: `完成算柜任务 ${taskNo}（订单 ${prep.orders.map((o) => o.orderNo).join(',')}，生成 ${created.length} 套候选方案）`,
+      });
+
+      return created;
+    });
+
+    return reply.status(201).send({ taskNo, plans: savedPlans });
+  });
+
+  app.put<{ Params: { id: string } }>(
+    '/api/v1/plans/:id/draft',
+    { preHandler: planWriteGuard },
+    async (req, reply) => {
+      const auth = req.auth!;
+      const body = saveDraftSchema.parse(req.body);
+
+      const saved = await withTenantTx(pool, auth.organizationId, async (client) => {
+        const pRes = await client.query<PlanRow>(
+          `SELECT ${PLAN_SELECT_COLS} FROM loading_plans WHERE id = $1 AND organization_id = $2`,
+          [req.params.id, auth.organizationId],
+        );
+        const plan = pRes.rows[0];
+        if (!plan) {
+          throw new AppHttpError(404, 'PLAN_NOT_FOUND', '未找到目标装柜方案');
+        }
+        assertBrandAllowed(auth, plan.brand_code);
+
+        if (plan.plan_status === 'SELECTED' || plan.plan_status === 'VOIDED') {
+          throw new AppHttpError(409, 'PLAN_LOCKED', `当前方案状态为 ${plan.plan_status}，已锁定只读`);
+        }
+        if (plan.version !== body.expectedVersion) {
+          throw new AppHttpError(409, 'OPTIMISTIC_LOCK_CONFLICT', '方案已被他人更新，请刷新最新数据');
+        }
+
+        const master = await loadMasterContext(client, auth.organizationId);
+        const units = await loadUnitsForOrders(client, auth.organizationId, plan.order_ids);
+        const destRule = master.oceanRules.find(
+          (r) => r.destCountry === plan.dest_country && r.containerCode === (body.containers[0] as SolvedContainer)?.containerCode,
+        );
+
+        const planUnitIds = Array.from(
+          new Set([
+            ...plan.containers_json.flatMap((c) => c.placements.map((p) => p.unitId)),
+            ...plan.unplaced_unit_ids,
+          ]),
+        );
+
+        const validated = revalidateDraftContainers({
+          draftContainers: body.containers as SolvedContainer[],
+          planUnitIds: planUnitIds.length > 0 ? planUnitIds : units.map((u) => u.id),
+          units,
+          containerSpecs: master.containerSpecs,
+          rule: master.loadingRule,
+          repack: master.repackConfig,
+          strategySnapshot: plan.strategy_snapshot_json,
+          destRule,
+        });
+
+        const nextVersionNo = plan.current_version_no + 1;
+        const updRes = await client.query<PlanRow>(
+          `UPDATE loading_plans
+           SET containers_json = $1::jsonb,
+               total_containers = $2,
+               total_teu = $3,
+               weighted_load_pct = $4,
+               min_ctn_load_pct = $5,
+               total_cargo_kg = $6,
+               unplaced_count = $7,
+               unplaced_unit_ids = $8::text[],
+               current_version_no = $9,
+               version = version + 1,
+               updated_by = $10,
+               updated_at = NOW()
+           WHERE id = $11 AND organization_id = $12 AND version = $13
+           RETURNING ${PLAN_SELECT_COLS}`,
+          [
+            JSON.stringify(validated.containers),
+            validated.metrics.totalContainers,
+            validated.metrics.totalTeu,
+            validated.metrics.weightedLoadPct,
+            validated.metrics.minCtnLoadPct,
+            validated.metrics.totalCargoKg,
+            validated.metrics.unplacedCount,
+            validated.metrics.unplacedUnitIds,
+            nextVersionNo,
+            auth.userId,
+            plan.id,
+            auth.organizationId,
+            body.expectedVersion,
+          ],
+        );
+        if (updRes.rows.length === 0) {
+          throw new AppHttpError(409, 'OPTIMISTIC_LOCK_CONFLICT', '方案已被他人更新，请刷新最新数据');
+        }
+
+        await appendPlanVersionAndTrim(client, {
+          auth,
+          plan,
+          nextVersionNo,
+          changeType: 'EDIT_3D',
+          changeSummary: body.changeSummary ?? `3D 精调保存 v${nextVersionNo}`,
+          containers: validated.containers,
+          metrics: validated.metrics,
+          maxVersions: master.thresholds.max_plan_versions,
+        });
+
+        await recordAuditLog(client, {
+          organizationId: auth.organizationId,
+          actorUserId: auth.userId,
+          actorUsername: auth.username,
+          action: 'SAVE_PLAN_DRAFT',
+          resourceType: 'LOADING_PLAN',
+          resourceId: plan.id,
+          summary: `保存方案 ${plan.plan_no} 3D 精调版本 v${nextVersionNo}`,
+        });
+
+        return mapPlanRow(updRes.rows[0]);
+      });
+
+      return reply.status(200).send({ plan: saved });
+    },
+  );
+
+  app.post<{ Params: { id: string } }>(
+    '/api/v1/plans/:id/repack-container',
+    { preHandler: planWriteGuard },
+    async (req, reply) => {
+      const auth = req.auth!;
+      const body = repackContainerSchema.parse(req.body);
+
+      const prep = await withTenantTx(pool, auth.organizationId, async (client) => {
+        const pRes = await client.query<PlanRow>(
+          `SELECT ${PLAN_SELECT_COLS} FROM loading_plans WHERE id = $1 AND organization_id = $2`,
+          [req.params.id, auth.organizationId],
+        );
+        const plan = pRes.rows[0];
+        if (!plan) throw new AppHttpError(404, 'PLAN_NOT_FOUND', '未找到目标装柜方案');
+        assertBrandAllowed(auth, plan.brand_code);
+        if (plan.plan_status === 'SELECTED' || plan.plan_status === 'VOIDED') {
+          throw new AppHttpError(409, 'PLAN_LOCKED', '已选定或已废止方案禁止重排');
+        }
+        if (plan.version !== body.expectedVersion) {
+          throw new AppHttpError(409, 'OPTIMISTIC_LOCK_CONFLICT', '方案已被他人更新，请刷新后重试');
+        }
+        const targetCtn = plan.containers_json.find((c) => c.id === body.containerId);
+        if (!targetCtn) {
+          throw new AppHttpError(404, 'CONTAINER_NOT_FOUND', '未找到目标集装箱');
+        }
+        const master = await loadMasterContext(client, auth.organizationId);
+        const ctnCode = body.containerCode ?? targetCtn.containerCode;
+        const spec = master.containerSpecs.find((c) => c.code === ctnCode);
+        if (!spec) throw new AppHttpError(400, 'INVALID_CONTAINER_CODE', `未知柜型 ${ctnCode}`);
+        const units = await loadUnitsForOrders(client, auth.organizationId, plan.order_ids);
+        const targetUnits = units.filter((u) => body.unitIds.includes(u.id));
+        const destRule = master.oceanRules.find(
+          (r) => r.destCountry === plan.dest_country && r.containerCode === ctnCode,
+        );
+        return { plan, targetCtn, ctnCode, spec, units, targetUnits, master, destRule };
+      });
+
+      const repackRes = await packingRunner.repackSingle(
+        {
+          units: prep.targetUnits,
+          containerSpec: prep.spec,
+          rule: prep.master.loadingRule,
+          repack: prep.master.repackConfig,
+          crossPalletSupport: prep.plan.strategy_snapshot_json.crossPalletSupport,
+          destRule: prep.destRule,
+        },
+        prep.master.thresholds.solve_timeout_sec * 1000,
+      );
+
+      const updated = await withTenantTx(pool, auth.organizationId, async (client) => {
+        const nextContainers = prep.plan.containers_json.map((c) =>
+          c.id !== prep.targetCtn.id
+            ? c
+            : {
+                ...c,
+                containerCode: prep.ctnCode,
+                unitCount: repackRes.placements.length,
+                cargoWeightKg: repackRes.evalResult.cargoWeightKg,
+                usedVolumeM3: Number(repackRes.evalResult.usedVolumeM3.toFixed(3)),
+                volumeLoadPct: repackRes.evalResult.volumeLoadPct,
+                hasHazmat: repackRes.evalResult.hasHazmat,
+                placements: repackRes.placements,
+                checks: repackRes.evalResult.checks,
+              },
+        );
+        const planUnitIds = Array.from(
+          new Set([
+            ...prep.plan.containers_json.flatMap((c) => c.placements.map((p) => p.unitId)),
+            ...prep.plan.unplaced_unit_ids,
+          ]),
+        );
+        const metrics = computePlanMetrics(nextContainers, prep.master.containerSpecs, planUnitIds);
+        const nextVersionNo = prep.plan.current_version_no + 1;
+
+        const updRes = await client.query<PlanRow>(
+          `UPDATE loading_plans
+           SET containers_json = $1::jsonb, total_containers = $2, total_teu = $3,
+               weighted_load_pct = $4, min_ctn_load_pct = $5, total_cargo_kg = $6,
+               unplaced_count = $7, unplaced_unit_ids = $8::text[],
+               current_version_no = $9, version = version + 1, updated_by = $10, updated_at = NOW()
+           WHERE id = $11 AND organization_id = $12 AND version = $13
+           RETURNING ${PLAN_SELECT_COLS}`,
+          [
+            JSON.stringify(nextContainers),
+            metrics.totalContainers,
+            metrics.totalTeu,
+            metrics.weightedLoadPct,
+            metrics.minCtnLoadPct,
+            metrics.totalCargoKg,
+            metrics.unplacedCount,
+            metrics.unplacedUnitIds,
+            nextVersionNo,
+            auth.userId,
+            prep.plan.id,
+            auth.organizationId,
+            body.expectedVersion,
+          ],
+        );
+        if (updRes.rows.length === 0) {
+          throw new AppHttpError(409, 'OPTIMISTIC_LOCK_CONFLICT', '方案已被他人更新，请刷新后重试');
+        }
+
+        await appendPlanVersionAndTrim(client, {
+          auth,
+          plan: prep.plan,
+          nextVersionNo,
+          changeType: 'REPACK',
+          changeSummary: `单柜重排 #${prep.targetCtn.containerSeq} (${prep.ctnCode})`,
+          containers: nextContainers,
+          metrics,
+          maxVersions: prep.master.thresholds.max_plan_versions,
+        });
+
+        return mapPlanRow(updRes.rows[0]);
+      });
+
+      return reply.status(200).send({ plan: updated });
+    },
+  );
+
+  app.post<{ Params: { id: string } }>(
+    '/api/v1/plans/:id/repack-order',
+    { preHandler: planWriteGuard },
+    async (req, reply) => {
+      const auth = req.auth!;
+      const body = expectedVersionSchema.parse(req.body);
+
+      const prep = await withTenantTx(pool, auth.organizationId, async (client) => {
+        const pRes = await client.query<PlanRow>(
+          `SELECT ${PLAN_SELECT_COLS} FROM loading_plans WHERE id = $1 AND organization_id = $2`,
+          [req.params.id, auth.organizationId],
+        );
+        const plan = pRes.rows[0];
+        if (!plan) throw new AppHttpError(404, 'PLAN_NOT_FOUND', '未找到目标装柜方案');
+        assertBrandAllowed(auth, plan.brand_code);
+        if (plan.plan_status === 'SELECTED' || plan.plan_status === 'VOIDED') {
+          throw new AppHttpError(409, 'PLAN_LOCKED', '已选定或已废止方案禁止重排');
+        }
+        if (plan.version !== body.expectedVersion) {
+          throw new AppHttpError(409, 'OPTIMISTIC_LOCK_CONFLICT', '方案已被他人更新，请刷新后重试');
+        }
+        const oRes = await client.query<{
+          id: string;
+          order_no: string;
+          order_batch_no: string;
+          prod_batch_no: string;
+          ship_batch_no: string;
+          brand_code: ConcreteBrandCode;
+          kd_mode: KdMode;
+          dest_country: string;
+          dest_country_name: string;
+          shipping_line: string;
+          vehicle_model: string;
+          set_qty: number;
+          etd_date: string;
+          plan_status: OrderPlanStatus;
+        }>(
+          `SELECT id, order_no, order_batch_no, prod_batch_no, ship_batch_no, brand_code,
+                  kd_mode, dest_country, dest_country_name, shipping_line, vehicle_model,
+                  set_qty, etd_date, plan_status
+           FROM kd_orders WHERE organization_id = $1 AND id = ANY($2::text[])`,
+          [auth.organizationId, plan.order_ids],
+        );
+        const orders: KdOrder[] = oRes.rows.map((r) => ({
+          id: r.id,
+          orderNo: r.order_no,
+          orderBatchNo: r.order_batch_no,
+          prodBatchNo: r.prod_batch_no,
+          shipBatchNo: r.ship_batch_no,
+          brandCode: r.brand_code,
+          kdMode: r.kd_mode,
+          destCountry: r.dest_country,
+          destCountryName: r.dest_country_name,
+          shippingLine: r.shipping_line,
+          vehicleModel: r.vehicle_model,
+          setQty: r.set_qty,
+          etdDate: r.etd_date,
+          planStatus: r.plan_status,
+        }));
+        const master = await loadMasterContext(client, auth.organizationId);
+        const units = await loadUnitsForOrders(client, auth.organizationId, plan.order_ids);
+        return { plan, orders, units, master };
+      });
+
+      const candidates = await packingRunner.solveBatch3(
+        {
+          taskNo: prep.plan.task_no,
+          orders: prep.orders,
+          units: prep.units,
+          containers: prep.master.containerSpecs,
+          strategy: prep.plan.strategy_snapshot_json,
+          rule: prep.master.loadingRule,
+          repack: prep.master.repackConfig,
+          destRules: prep.master.oceanRules,
+        },
+        prep.master.thresholds.solve_timeout_sec * 1000,
+      );
+
+      const matched =
+        candidates.find((c) => c.strategyCode === prep.plan.strategy_code) ?? candidates[0];
+
+      const updated = await withTenantTx(pool, auth.organizationId, async (client) => {
+        const nextContainers = matched.containers.map((c) => ({
+          ...c,
+          id: `${prep.plan.id}-c${c.containerSeq}`,
+          planId: prep.plan.id,
+        }));
+        const metrics = computePlanMetrics(
+          nextContainers,
+          prep.master.containerSpecs,
+          prep.units.map((u) => u.id),
+        );
+        const nextVersionNo = prep.plan.current_version_no + 1;
+
+        const updRes = await client.query<PlanRow>(
+          `UPDATE loading_plans
+           SET containers_json = $1::jsonb, total_containers = $2, total_teu = $3,
+               weighted_load_pct = $4, min_ctn_load_pct = $5, total_cargo_kg = $6,
+               unplaced_count = $7, unplaced_unit_ids = $8::text[],
+               current_version_no = $9, version = version + 1, updated_by = $10, updated_at = NOW()
+           WHERE id = $11 AND organization_id = $12 AND version = $13
+           RETURNING ${PLAN_SELECT_COLS}`,
+          [
+            JSON.stringify(nextContainers),
+            metrics.totalContainers,
+            metrics.totalTeu,
+            metrics.weightedLoadPct,
+            metrics.minCtnLoadPct,
+            metrics.totalCargoKg,
+            metrics.unplacedCount,
+            metrics.unplacedUnitIds,
+            nextVersionNo,
+            auth.userId,
+            prep.plan.id,
+            auth.organizationId,
+            body.expectedVersion,
+          ],
+        );
+        if (updRes.rows.length === 0) {
+          throw new AppHttpError(409, 'OPTIMISTIC_LOCK_CONFLICT', '方案已被他人更新，请刷新后重试');
+        }
+        await appendPlanVersionAndTrim(client, {
+          auth,
+          plan: prep.plan,
+          nextVersionNo,
+          changeType: 'REPACK',
+          changeSummary: `整单重算重排 v${nextVersionNo}`,
+          containers: nextContainers,
+          metrics,
+          maxVersions: prep.master.thresholds.max_plan_versions,
+        });
+        return mapPlanRow(updRes.rows[0]);
+      });
+
+      return reply.status(200).send({ plan: updated });
+    },
+  );
+
+  app.get<{ Params: { id: string } }>(
+    '/api/v1/plans/:id/versions',
+    { preHandler: [guards.requireAuth] },
+    async (req, reply) => {
+      const auth = req.auth!;
+      const versions = await withTenantTx(pool, auth.organizationId, async (client) => {
+        const pRes = await client.query<PlanRow>(
+          `SELECT ${PLAN_SELECT_COLS} FROM loading_plans WHERE id = $1 AND organization_id = $2`,
+          [req.params.id, auth.organizationId],
+        );
+        const plan = pRes.rows[0];
+        if (!plan) throw new AppHttpError(404, 'PLAN_NOT_FOUND', '未找到目标装柜方案');
+        assertBrandAllowed(auth, plan.brand_code);
+        if (auth.role === 'OPERATOR' && plan.plan_status !== 'SELECTED') {
+          throw new AppHttpError(403, 'FORBIDDEN', '现场作业仅可查看已选定方案的历史版本');
+        }
+
+        const vRes = await client.query<PlanVersionRow>(
+          `SELECT id, plan_id, version_no, change_type, change_summary, metrics_json,
+                  containers_json, unplaced_unit_ids, created_by_name, created_at
+           FROM loading_plan_versions
+           WHERE plan_id = $1 AND organization_id = $2
+           ORDER BY version_no DESC`,
+          [plan.id, auth.organizationId],
+        );
+        return vRes.rows.map((v) => ({
+          id: v.id,
+          planId: v.plan_id,
+          versionNo: v.version_no,
+          changeType: v.change_type,
+          changeSummary: v.change_summary,
+          metrics: v.metrics_json,
+          createdByName: v.created_by_name,
+          createdAt: v.created_at,
+        }));
+      });
+
+      return reply.status(200).send({ versions });
+    },
+  );
+
+  app.post<{ Params: { id: string; versionNo: string } }>(
+    '/api/v1/plans/:id/versions/:versionNo/rollback',
+    { preHandler: planWriteGuard },
+    async (req, reply) => {
+      const auth = req.auth!;
+      const body = expectedVersionSchema.parse(req.body);
+      const targetVersionNo = Number(req.params.versionNo);
+      if (!Number.isInteger(targetVersionNo) || targetVersionNo < 1) {
+        throw new AppHttpError(400, 'INVALID_VERSION_NO', '无效的历史版本号');
+      }
+
+      const restoredPlan = await withTenantTx(pool, auth.organizationId, async (client) => {
+        const pRes = await client.query<PlanRow>(
+          `SELECT ${PLAN_SELECT_COLS} FROM loading_plans WHERE id = $1 AND organization_id = $2`,
+          [req.params.id, auth.organizationId],
+        );
+        const plan = pRes.rows[0];
+        if (!plan) throw new AppHttpError(404, 'PLAN_NOT_FOUND', '未找到目标装柜方案');
+        assertBrandAllowed(auth, plan.brand_code);
+        if (plan.plan_status === 'SELECTED' || plan.plan_status === 'VOIDED') {
+          throw new AppHttpError(409, 'PLAN_LOCKED', '已选定或已废止方案不允许回滚');
+        }
+        if (plan.version !== body.expectedVersion) {
+          throw new AppHttpError(409, 'OPTIMISTIC_LOCK_CONFLICT', '方案已被他人更新，请刷新后重试');
+        }
+
+        const vRes = await client.query<PlanVersionRow>(
+          `SELECT id, plan_id, version_no, change_type, change_summary, metrics_json,
+                  containers_json, unplaced_unit_ids, created_by_name, created_at
+           FROM loading_plan_versions
+           WHERE plan_id = $1 AND organization_id = $2 AND version_no = $3`,
+          [plan.id, auth.organizationId, targetVersionNo],
+        );
+        const snap = vRes.rows[0];
+        if (!snap) {
+          throw new AppHttpError(404, 'VERSION_NOT_FOUND', `未找到版本 v${targetVersionNo} 快照`);
+        }
+
+        const master = await loadMasterContext(client, auth.organizationId);
+        const nextVersionNo = plan.current_version_no + 1;
+        const metrics = {
+          ...snap.metrics_json,
+          unplacedUnitIds: snap.unplaced_unit_ids,
+        };
+
+        const updRes = await client.query<PlanRow>(
+          `UPDATE loading_plans
+           SET containers_json = $1::jsonb,
+               total_containers = $2,
+               total_teu = $3,
+               weighted_load_pct = $4,
+               min_ctn_load_pct = $5,
+               total_cargo_kg = $6,
+               unplaced_count = $7,
+               unplaced_unit_ids = $8::text[],
+               current_version_no = $9,
+               version = version + 1,
+               updated_by = $10,
+               updated_at = NOW()
+           WHERE id = $11 AND organization_id = $12 AND version = $13
+           RETURNING ${PLAN_SELECT_COLS}`,
+          [
+            JSON.stringify(snap.containers_json),
+            metrics.totalContainers,
+            metrics.totalTeu,
+            metrics.weightedLoadPct,
+            metrics.minCtnLoadPct,
+            metrics.totalCargoKg,
+            metrics.unplacedCount,
+            snap.unplaced_unit_ids,
+            nextVersionNo,
+            auth.userId,
+            plan.id,
+            auth.organizationId,
+            body.expectedVersion,
+          ],
+        );
+        if (updRes.rows.length === 0) {
+          throw new AppHttpError(409, 'OPTIMISTIC_LOCK_CONFLICT', '方案已被他人更新，请刷新后重试');
+        }
+
+        await appendPlanVersionAndTrim(client, {
+          auth,
+          plan,
+          nextVersionNo,
+          changeType: 'ROLLBACK',
+          changeSummary: `从历史版本 v${targetVersionNo} 回滚恢复为 v${nextVersionNo}`,
+          containers: snap.containers_json,
+          metrics,
+          maxVersions: master.thresholds.max_plan_versions,
+        });
+
+        await recordAuditLog(client, {
+          organizationId: auth.organizationId,
+          actorUserId: auth.userId,
+          actorUsername: auth.username,
+          action: 'ROLLBACK_PLAN_VERSION',
+          resourceType: 'LOADING_PLAN',
+          resourceId: plan.id,
+          summary: `方案 ${plan.plan_no} 回滚至 v${targetVersionNo}（生成 v${nextVersionNo}）`,
+        });
+
+        return mapPlanRow(updRes.rows[0]);
+      });
+
+      return reply.status(200).send({ plan: restoredPlan });
+    },
+  );
+
+  app.post<{ Params: { id: string } }>(
+    '/api/v1/plans/:id/select',
+    { preHandler: planWriteGuard },
+    async (req, reply) => {
+      const auth = req.auth!;
+      const body = expectedVersionSchema.parse(req.body);
+
+      const selectedPlan = await withTenantTx(pool, auth.organizationId, async (client) => {
+        const pRes = await client.query<PlanRow>(
+          `SELECT ${PLAN_SELECT_COLS} FROM loading_plans WHERE id = $1 AND organization_id = $2`,
+          [req.params.id, auth.organizationId],
+        );
+        const plan = pRes.rows[0];
+        if (!plan) throw new AppHttpError(404, 'PLAN_NOT_FOUND', '未找到目标装柜方案');
+        assertBrandAllowed(auth, plan.brand_code);
+        if (plan.plan_status !== 'CANDIDATE') {
+          throw new AppHttpError(409, 'INVALID_PLAN_STATUS', `仅候选方案（CANDIDATE）可执行选定`);
+        }
+        if (plan.version !== body.expectedVersion) {
+          throw new AppHttpError(409, 'OPTIMISTIC_LOCK_CONFLICT', '方案已被他人更新，请刷新后重试');
+        }
+
+        const stampedContainers = plan.containers_json.map((c, idx) => ({
+          ...c,
+          virtualCtnNo:
+            c.virtualCtnNo ??
+            `VCTN-${plan.plan_no.slice(-6)}-${String(idx + 1).padStart(2, '0')}`,
+        }));
+
+        const master = await loadMasterContext(client, auth.organizationId);
+        const nextVersionNo = plan.current_version_no + 1;
+
+        const updRes = await client.query<PlanRow>(
+          `UPDATE loading_plans
+           SET plan_status = 'SELECTED', containers_json = $1::jsonb,
+               current_version_no = $2, version = version + 1, updated_by = $3, updated_at = NOW()
+           WHERE id = $4 AND organization_id = $5 AND version = $6
+           RETURNING ${PLAN_SELECT_COLS}`,
+          [
+            JSON.stringify(stampedContainers),
+            nextVersionNo,
+            auth.userId,
+            plan.id,
+            auth.organizationId,
+            body.expectedVersion,
+          ],
+        );
+        if (updRes.rows.length === 0) {
+          throw new AppHttpError(409, 'OPTIMISTIC_LOCK_CONFLICT', '方案已被他人更新，请刷新后重试');
+        }
+
+        await client.query(
+          `UPDATE loading_plans
+           SET plan_status = 'UNSELECTED', version = version + 1, updated_by = $1, updated_at = NOW()
+           WHERE organization_id = $2 AND task_no = $3 AND id <> $4 AND plan_status = 'CANDIDATE'`,
+          [auth.userId, auth.organizationId, plan.task_no, plan.id],
+        );
+
+        await client.query(
+          `UPDATE kd_orders
+           SET plan_status = 'SELECTED', version = version + 1, updated_by = $1, updated_at = NOW()
+           WHERE organization_id = $2 AND id = ANY($3::text[])`,
+          [auth.userId, auth.organizationId, plan.order_ids],
+        );
+
+        const placedUnitIds = stampedContainers.flatMap((c) => c.placements.map((p) => p.unitId));
+        if (placedUnitIds.length > 0) {
+          await client.query(
+            `UPDATE loading_units
+             SET plan_status = 'PLANNED', current_plan_id = $1, version = version + 1, updated_by = $2, updated_at = NOW()
+             WHERE organization_id = $3 AND id = ANY($4::text[])`,
+            [plan.id, auth.userId, auth.organizationId, placedUnitIds],
+          );
+        }
+
+        await appendPlanVersionAndTrim(client, {
+          auth,
+          plan,
+          nextVersionNo,
+          changeType: 'SELECT',
+          changeSummary: `选定最终方案（分配 ${stampedContainers.length} 个虚拟柜并锁定只读）`,
+          containers: stampedContainers,
+          metrics: {
+            totalContainers: plan.total_containers,
+            totalTeu: plan.total_teu,
+            weightedLoadPct: plan.weighted_load_pct,
+            minCtnLoadPct: plan.min_ctn_load_pct,
+            totalCargoKg: plan.total_cargo_kg,
+            unplacedCount: plan.unplaced_count,
+            unplacedUnitIds: plan.unplaced_unit_ids,
+          },
+          maxVersions: master.thresholds.max_plan_versions,
+        });
+
+        await client.query(
+          `INSERT INTO esb_outbound_logs (
+             id, organization_id, brand_code, trace_id, biz_type, biz_ref_no, send_status, summary
+           ) VALUES ($1,$2,$3,$4,'PLAN_SELECTED',$5,'SUCCESS',$6)`,
+          [
+            `${auth.organizationId}:out-${crypto.randomUUID().slice(0, 8)}`,
+            auth.organizationId,
+            plan.brand_code,
+            `ESB-OUT-${Date.now().toString().slice(-6)}`,
+            plan.plan_no,
+            `方案 ${plan.plan_no} 已选定，分配 ${stampedContainers.length} 个虚拟柜`,
+          ],
+        );
+
+        await recordAuditLog(client, {
+          organizationId: auth.organizationId,
+          actorUserId: auth.userId,
+          actorUsername: auth.username,
+          action: 'SELECT_PLAN',
+          resourceType: 'LOADING_PLAN',
+          resourceId: plan.id,
+          summary: `选定并锁定方案 ${plan.plan_no}`,
+        });
+
+        return mapPlanRow(updRes.rows[0]);
+      });
+
+      return reply.status(200).send({ plan: selectedPlan });
+    },
+  );
+
+  app.post<{ Params: { id: string } }>(
+    '/api/v1/orders/:id/void-plans',
+    { preHandler: planWriteGuard },
+    async (req, reply) => {
+      const auth = req.auth!;
+      await withTenantTx(pool, auth.organizationId, async (client) => {
+        const oRes = await client.query<{ id: string; order_no: string; brand_code: ConcreteBrandCode }>(
+          'SELECT id, order_no, brand_code FROM kd_orders WHERE id = $1 AND organization_id = $2',
+          [req.params.id, auth.organizationId],
+        );
+        const order = oRes.rows[0];
+        if (!order) throw new AppHttpError(404, 'ORDER_NOT_FOUND', '未找到目标 KD 订单');
+        assertBrandAllowed(auth, order.brand_code);
+
+        await client.query(
+          `UPDATE loading_plans
+           SET plan_status = 'VOIDED', version = version + 1, updated_by = $1, updated_at = NOW()
+           WHERE organization_id = $2 AND $3 = ANY(order_ids) AND plan_status <> 'VOIDED'`,
+          [auth.userId, auth.organizationId, order.id],
+        );
+        await client.query(
+          `UPDATE kd_orders
+           SET plan_status = 'VOIDED', version = version + 1, updated_by = $1, updated_at = NOW()
+           WHERE organization_id = $2 AND id = $3`,
+          [auth.userId, auth.organizationId, order.id],
+        );
+        await client.query(
+          `UPDATE loading_units
+           SET plan_status = 'UNPLANNED', current_plan_id = NULL, current_container_id = NULL,
+               version = version + 1, updated_by = $1, updated_at = NOW()
+           WHERE organization_id = $2 AND order_id = $3`,
+          [auth.userId, auth.organizationId, order.id],
+        );
+
+        await client.query(
+          `INSERT INTO esb_outbound_logs (
+             id, organization_id, brand_code, trace_id, biz_type, biz_ref_no, send_status, summary
+           ) VALUES ($1,$2,$3,$4,'PLAN_VOIDED',$5,'SUCCESS',$6)`,
+          [
+            `${auth.organizationId}:out-${crypto.randomUUID().slice(0, 8)}`,
+            auth.organizationId,
+            order.brand_code,
+            `ESB-VOID-${Date.now().toString().slice(-6)}`,
+            order.order_no,
+            `订单 ${order.order_no} 关联装柜方案已整单作废`,
+          ],
+        );
+
+        await recordAuditLog(client, {
+          organizationId: auth.organizationId,
+          actorUserId: auth.userId,
+          actorUsername: auth.username,
+          action: 'VOID_ORDER_PLANS',
+          resourceType: 'KD_ORDER',
+          resourceId: order.id,
+          summary: `整单作废订单 ${order.order_no} 的装柜方案`,
+        });
+      });
+
+      return reply.status(200).send({ ok: true });
+    },
+  );
+
+  app.post<{ Params: { id: string } }>(
+    '/api/v1/plans/:id/void-containers',
+    { preHandler: planWriteGuard },
+    async (req, reply) => {
+      const auth = req.auth!;
+      const body = voidContainersSchema.parse(req.body);
+      const voidSet = new Set(body.containerIds);
+
+      const updatedPlan = await withTenantTx(pool, auth.organizationId, async (client) => {
+        const pRes = await client.query<PlanRow>(
+          `SELECT ${PLAN_SELECT_COLS} FROM loading_plans WHERE id = $1 AND organization_id = $2`,
+          [req.params.id, auth.organizationId],
+        );
+        const plan = pRes.rows[0];
+        if (!plan) throw new AppHttpError(404, 'PLAN_NOT_FOUND', '未找到目标装柜方案');
+        assertBrandAllowed(auth, plan.brand_code);
+        if (plan.version !== body.expectedVersion) {
+          throw new AppHttpError(409, 'OPTIMISTIC_LOCK_CONFLICT', '方案已被他人更新，请刷新后重试');
+        }
+
+        const releasedUnitIds: string[] = [];
+        const nextContainers = plan.containers_json.map((c) => {
+          if (!voidSet.has(c.id)) return c;
+          for (const p of c.placements) releasedUnitIds.push(p.unitId);
+          return { ...c, status: 'VOIDED' as const };
+        });
+
+        const allVoided = nextContainers.every((c) => c.status === 'VOIDED');
+        const nextStatus: PlanStatus = allVoided ? 'VOIDED' : 'PARTIAL_VOID';
+        const master = await loadMasterContext(client, auth.organizationId);
+        const planUnitIds = Array.from(
+          new Set([
+            ...plan.containers_json.flatMap((c) => c.placements.map((p) => p.unitId)),
+            ...plan.unplaced_unit_ids,
+          ]),
+        );
+        const metrics = computePlanMetrics(nextContainers, master.containerSpecs, planUnitIds);
+        const nextVersionNo = plan.current_version_no + 1;
+
+        const updRes = await client.query<PlanRow>(
+          `UPDATE loading_plans
+           SET plan_status = $1, containers_json = $2::jsonb,
+               total_containers = $3, total_teu = $4, weighted_load_pct = $5,
+               min_ctn_load_pct = $6, total_cargo_kg = $7, unplaced_count = $8,
+               unplaced_unit_ids = $9::text[], current_version_no = $10,
+               version = version + 1, updated_by = $11, updated_at = NOW()
+           WHERE id = $12 AND organization_id = $13 AND version = $14
+           RETURNING ${PLAN_SELECT_COLS}`,
+          [
+            nextStatus,
+            JSON.stringify(nextContainers),
+            metrics.totalContainers,
+            metrics.totalTeu,
+            metrics.weightedLoadPct,
+            metrics.minCtnLoadPct,
+            metrics.totalCargoKg,
+            metrics.unplacedCount,
+            metrics.unplacedUnitIds,
+            nextVersionNo,
+            auth.userId,
+            plan.id,
+            auth.organizationId,
+            body.expectedVersion,
+          ],
+        );
+        if (updRes.rows.length === 0) {
+          throw new AppHttpError(409, 'OPTIMISTIC_LOCK_CONFLICT', '方案已被他人更新，请刷新后重试');
+        }
+
+        if (releasedUnitIds.length > 0) {
+          await client.query(
+            `UPDATE loading_units
+             SET plan_status = 'UNPLANNED', current_plan_id = NULL, current_container_id = NULL,
+                 version = version + 1, updated_by = $1, updated_at = NOW()
+             WHERE organization_id = $2 AND id = ANY($3::text[])`,
+            [auth.userId, auth.organizationId, releasedUnitIds],
+          );
+        }
+
+        await appendPlanVersionAndTrim(client, {
+          auth,
+          plan,
+          nextVersionNo,
+          changeType: 'VOID',
+          changeSummary: `部分作废 ${body.containerIds.length} 个集装箱并释放 ${releasedUnitIds.length} 托`,
+          containers: nextContainers,
+          metrics,
+          maxVersions: master.thresholds.max_plan_versions,
+        });
+
+        await client.query(
+          `INSERT INTO esb_outbound_logs (
+             id, organization_id, brand_code, trace_id, biz_type, biz_ref_no, send_status, summary
+           ) VALUES ($1,$2,$3,$4,'PLAN_VOIDED',$5,'SUCCESS',$6)`,
+          [
+            `${auth.organizationId}:out-${crypto.randomUUID().slice(0, 8)}`,
+            auth.organizationId,
+            plan.brand_code,
+            `ESB-PVOID-${Date.now().toString().slice(-6)}`,
+            plan.plan_no,
+            `方案 ${plan.plan_no} 作废 ${body.containerIds.length} 个集装箱`,
+          ],
+        );
+
+        await recordAuditLog(client, {
+          organizationId: auth.organizationId,
+          actorUserId: auth.userId,
+          actorUsername: auth.username,
+          action: 'VOID_CONTAINERS',
+          resourceType: 'LOADING_PLAN',
+          resourceId: plan.id,
+          summary: `方案 ${plan.plan_no} 作废 ${body.containerIds.length} 柜`,
+        });
+
+        return mapPlanRow(updRes.rows[0]);
+      });
+
+      return reply.status(200).send({ plan: updatedPlan });
+    },
+  );
+
+  app.get<{ Params: { id: string; containerId: string } }>(
+    '/api/v1/plans/:id/containers/:containerId/steps.csv',
+    { preHandler: [guards.requireAuth] },
+    async (req, reply) => {
+      const auth = req.auth!;
+      const csv = await withTenantTx(pool, auth.organizationId, async (client) => {
+        const pRes = await client.query<PlanRow>(
+          `SELECT ${PLAN_SELECT_COLS} FROM loading_plans WHERE id = $1 AND organization_id = $2`,
+          [req.params.id, auth.organizationId],
+        );
+        const plan = pRes.rows[0];
+        if (!plan) throw new AppHttpError(404, 'PLAN_NOT_FOUND', '未找到目标装柜方案');
+        assertBrandAllowed(auth, plan.brand_code);
+        if (auth.role === 'OPERATOR' && plan.plan_status !== 'SELECTED') {
+          throw new AppHttpError(403, 'FORBIDDEN', '现场作业仅可导出已选定方案的作业步骤表');
+        }
+        const ctn = plan.containers_json.find((c) => c.id === req.params.containerId);
+        if (!ctn) throw new AppHttpError(404, 'CONTAINER_NOT_FOUND', '未找到目标集装箱');
+        return buildContainerStepsCsv(ctn, plan.order_nos);
+      });
+
+      return reply
+        .header('Content-Type', 'text/csv; charset=utf-8')
+        .header('Content-Disposition', `attachment; filename*=UTF-8''${encodeURIComponent(csv.filename)}`)
+        .status(200)
+        .send(csv.content);
+    },
+  );
+}
