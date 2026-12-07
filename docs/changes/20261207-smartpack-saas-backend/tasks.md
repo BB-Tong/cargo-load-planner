@@ -106,7 +106,7 @@
 ---
 
 ## Slice 6：前端 Store 与业务页全量接通后端（订单/CSV 导入/主数据/复盘）
-- [ ] **状态**：待开始
+- [x] **状态**：已完成
 - **本片目标**：将 `src/smartpack/store.ts` 改造为后端 API 驱动状态树；升级 `OrdersPage` 增加空状态引导卡片（含管理员一键加载演示数据）、手工新建/编辑订单与托盘弹窗、CSV 批量导入弹窗；升级 `MasterDataPage` 与 `IntegrationAndSystemPage` 接入持久化读写与角色只读控制。
 - **允许改动文件**：
   - `src/smartpack/store.ts`

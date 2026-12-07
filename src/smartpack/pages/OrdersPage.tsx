@@ -1,10 +1,28 @@
-import { AlertTriangle, Ban, Box, CheckSquare, Layers, Play, ShieldAlert, SlidersHorizontal, Truck, X } from 'lucide-react';
+import {
+  AlertTriangle,
+  Ban,
+  Box,
+  CheckSquare,
+  DatabaseZap,
+  Edit3,
+  FileSpreadsheet,
+  Layers,
+  Play,
+  Plus,
+  ShieldAlert,
+  SlidersHorizontal,
+  Truck,
+  X,
+} from 'lucide-react';
 import { useState } from 'react';
 import { Button } from '../../ui/common/Button';
 import { Card } from '../../ui/common/Card';
 import { SegmentedControl } from '../../ui/common/fields';
+import { CsvImportModal } from '../components/CsvImportModal';
+import { OrderFormModal } from '../components/OrderFormModal';
+import { UnitFormModal } from '../components/UnitFormModal';
 import { DEFAULT_STRATEGY, useSmartPackStore } from '../store';
-import type { BearingLevel, LoadingStrategy, LoadingUnit } from '../types';
+import type { BearingLevel, KdOrder, LoadingStrategy, LoadingUnit } from '../types';
 
 export function OrdersPage({ initialTab = 'orders' }: { initialTab?: 'orders' | 'items' }) {
   const {
@@ -13,18 +31,24 @@ export function OrdersPage({ initialTab = 'orders' }: { initialTab?: 'orders' | 
     units,
     plans,
     actualRecords,
+    activeRole,
     brandFilter,
+    loadingData,
     lastPrecheckIssues,
     solveOrders,
     clearPrecheckIssues,
     openEditorForPlan,
     voidOrderPlans,
     overrideUnitAttr,
+    seedDemoData,
     showToast,
   } = useSmartPackStore();
 
+  const canWriteOrders = activeRole === 'BIZ_ADMIN' || activeRole === 'LOAD_PLANNER';
+  const isAdmin = activeRole === 'BIZ_ADMIN';
+
   const [tab, setTab] = useState<'orders' | 'items'>(initialTab);
-  const [selectedOrderIds, setSelectedOrderIds] = useState<string[]>(['ord-aion-002']);
+  const [selectedOrderIds, setSelectedOrderIds] = useState<string[]>([]);
   const [selectedUnitIds, setSelectedUnitIds] = useState<string[]>([]);
   const [strategyModalOpen, setStrategyModalOpen] = useState(false);
   const [strategy, setStrategy] = useState<LoadingStrategy>(DEFAULT_STRATEGY);
@@ -33,6 +57,10 @@ export function OrdersPage({ initialTab = 'orders' }: { initialTab?: 'orders' | 
   const [overrideBearing, setOverrideBearing] = useState<BearingLevel>('C');
   const [overrideHaz, setOverrideHaz] = useState(false);
   const [overrideHazCls, setOverrideHazCls] = useState('9');
+  const [orderModalOpen, setOrderModalOpen] = useState(false);
+  const [editingOrder, setEditingOrder] = useState<KdOrder | null>(null);
+  const [unitModalOpen, setUnitModalOpen] = useState(false);
+  const [csvModalOpen, setCsvModalOpen] = useState(false);
 
   const visibleOrders = orders.filter((o) => brandFilter === 'ALL' || o.brandCode === brandFilter);
   const visibleOrderSet = new Set(visibleOrders.map((o) => o.id));
@@ -60,21 +88,20 @@ export function OrdersPage({ initialTab = 'orders' }: { initialTab?: 'orders' | 
     setStrategyModalOpen(true);
   };
 
-  const handleRunSolve = () => {
+  const handleRunSolve = async () => {
     setStrategyModalOpen(false);
-    setSolvingProgress(20);
+    setSolvingProgress(35);
 
     const targetOrders =
       tab === 'orders'
         ? selectedOrderIds
         : Array.from(new Set(units.filter((u) => selectedUnitIds.includes(u.id)).map((u) => u.orderId)));
 
-    setTimeout(() => setSolvingProgress(60), 160);
-    setTimeout(() => {
-      setSolvingProgress(95);
-      solveOrders(targetOrders, tab === 'items' ? selectedUnitIds : null, strategy);
+    try {
+      await solveOrders(targetOrders, tab === 'items' ? selectedUnitIds : null, strategy);
+    } finally {
       setSolvingProgress(null);
-    }, 340);
+    }
   };
 
   const openOverrideModal = (u: LoadingUnit) => {
@@ -131,12 +158,88 @@ export function OrdersPage({ initialTab = 'orders' }: { initialTab?: 'orders' | 
             { value: 'items', label: `零件明细与打托 (${visibleItems.length})` },
           ]}
         />
-        <Button variant="primary" icon={<Play className="h-4 w-4" />} onClick={handleOpenStrategy}>
-          创建装柜方案
-        </Button>
+        {canWriteOrders && (
+          <div className="flex flex-wrap items-center gap-2">
+            <Button
+              size="sm"
+              variant="secondary"
+              icon={<Plus className="h-3.5 w-3.5" />}
+              onClick={() => {
+                setEditingOrder(null);
+                setOrderModalOpen(true);
+              }}
+            >
+              新建订单
+            </Button>
+            <Button
+              size="sm"
+              variant="secondary"
+              disabled={visibleOrders.length === 0}
+              icon={<Box className="h-3.5 w-3.5" />}
+              onClick={() => setUnitModalOpen(true)}
+            >
+              新增托盘
+            </Button>
+            <Button
+              size="sm"
+              variant="secondary"
+              icon={<FileSpreadsheet className="h-3.5 w-3.5" />}
+              onClick={() => setCsvModalOpen(true)}
+            >
+              CSV 批量导入
+            </Button>
+            <Button variant="primary" icon={<Play className="h-4 w-4" />} onClick={handleOpenStrategy}>
+              创建装柜方案
+            </Button>
+          </div>
+        )}
       </Card>
 
-      {tab === 'orders' && (
+      {tab === 'orders' && visibleOrders.length === 0 && !loadingData && (
+        <Card className="p-8 text-center">
+          <div className="text-sm font-semibold text-ink">暂无 KD 业务订单</div>
+          <p className="mt-1 text-xs text-muted">
+            当前数据库尚未录入 KD 批次订单。您可以通过手工建单、CSV 批量导入快速创建，或由管理员一键加载演示数据。
+          </p>
+          <div className="mt-4 flex flex-wrap justify-center gap-2">
+            {canWriteOrders && (
+              <>
+                <Button
+                  size="sm"
+                  variant="primary"
+                  icon={<Plus className="h-3.5 w-3.5" />}
+                  onClick={() => {
+                    setEditingOrder(null);
+                    setOrderModalOpen(true);
+                  }}
+                >
+                  手工新建订单
+                </Button>
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  icon={<FileSpreadsheet className="h-3.5 w-3.5" />}
+                  onClick={() => setCsvModalOpen(true)}
+                >
+                  CSV 批量导入
+                </Button>
+              </>
+            )}
+            {isAdmin && (
+              <Button
+                size="sm"
+                variant="secondary"
+                icon={<DatabaseZap className="h-3.5 w-3.5" />}
+                onClick={() => void seedDemoData()}
+              >
+                一键加载演示数据
+              </Button>
+            )}
+          </div>
+        </Card>
+      )}
+
+      {tab === 'orders' && visibleOrders.length > 0 && (
         <Card className="overflow-hidden">
           <div className="overflow-x-auto">
             <table className="w-full text-left text-xs">
@@ -204,6 +307,19 @@ export function OrdersPage({ initialTab = 'orders' }: { initialTab?: 'orders' | 
                       </td>
                       <td className="px-4 py-3 text-right">
                         <div className="flex justify-end gap-1.5">
+                          {canWriteOrders && (
+                            <Button
+                              size="sm"
+                              variant="secondary"
+                              icon={<Edit3 className="h-3 w-3" />}
+                              onClick={() => {
+                                setEditingOrder(o);
+                                setOrderModalOpen(true);
+                              }}
+                            >
+                              编辑
+                            </Button>
+                          )}
                           {(() => {
                             const orderPlan =
                               plans.find((p) => p.orderIds.includes(o.id) && p.planStatus === 'SELECTED') ??
@@ -215,12 +331,12 @@ export function OrdersPage({ initialTab = 'orders' }: { initialTab?: 'orders' | 
                               </Button>
                             ) : null;
                           })()}
-                          {o.planStatus !== 'UNPLANNED' && o.planStatus !== 'VOIDED' && (
+                          {canWriteOrders && o.planStatus !== 'UNPLANNED' && o.planStatus !== 'VOIDED' && (
                             <Button
                               size="sm"
                               variant="danger"
                               icon={<Ban className="h-3 w-3" />}
-                              onClick={() => voidOrderPlans(o.id)}
+                              onClick={() => void voidOrderPlans(o.id)}
                             >
                               取消方案
                             </Button>
@@ -321,7 +437,7 @@ export function OrdersPage({ initialTab = 'orders' }: { initialTab?: 'orders' | 
                         </span>
                       </td>
                       <td className="px-4 py-2.5 text-right">
-                        {unit && (
+                        {unit && canWriteOrders && (
                           <Button
                             size="sm"
                             variant="secondary"
@@ -459,7 +575,7 @@ export function OrdersPage({ initialTab = 'orders' }: { initialTab?: 'orders' | 
               <Button variant="secondary" onClick={() => setStrategyModalOpen(false)}>
                 取消
               </Button>
-              <Button variant="primary" icon={<CheckSquare className="h-4 w-4" />} onClick={handleRunSolve}>
+              <Button variant="primary" icon={<CheckSquare className="h-4 w-4" />} onClick={() => void handleRunSolve()}>
                 确认并启动 3 策略求解
               </Button>
             </div>
@@ -551,7 +667,7 @@ export function OrdersPage({ initialTab = 'orders' }: { initialTab?: 'orders' | 
                 size="sm"
                 variant="primary"
                 onClick={() => {
-                  overrideUnitAttr(overrideTarget.id, overrideBearing, overrideHaz, overrideHazCls);
+                  void overrideUnitAttr(overrideTarget.id, overrideBearing, overrideHaz, overrideHazCls);
                   setOverrideTarget(null);
                 }}
               >
@@ -561,6 +677,22 @@ export function OrdersPage({ initialTab = 'orders' }: { initialTab?: 'orders' | 
           </Card>
         </div>
       )}
+
+      <OrderFormModal
+        open={orderModalOpen}
+        initialOrder={editingOrder}
+        onClose={() => {
+          setOrderModalOpen(false);
+          setEditingOrder(null);
+        }}
+      />
+      <UnitFormModal
+        open={unitModalOpen}
+        orders={visibleOrders}
+        defaultOrderId={selectedOrderIds[0]}
+        onClose={() => setUnitModalOpen(false)}
+      />
+      <CsvImportModal open={csvModalOpen} onClose={() => setCsvModalOpen(false)} />
     </div>
   );
 }

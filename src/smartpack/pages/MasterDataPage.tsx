@@ -68,17 +68,23 @@ export function MasterDataPage() {
     loadingRule,
     repackConfig,
     oceanRules,
+    activeRole,
     updateContainerSpec,
     updateLoadingRule,
     updateRepackConfig,
-    showToast,
   } = useSmartPackStore();
 
+  const canEditMaster = activeRole === 'BIZ_ADMIN' || activeRole === 'PACK_ENG';
   const [tab, setTab] = useState<'containers' | 'parts' | 'rules' | 'repack' | 'ocean' | 'p2-rack' | 'packaging'>('containers');
   const [allowAboveRack, setAllowAboveRack] = useState(true);
 
   return (
     <div className="space-y-3">
+      {!canEditMaster && (
+        <Card className="border-info/30 bg-info-soft/40 px-4 py-2 text-xs text-ink">
+          当前角色为只读权限，仅业务管理员（BIZ_ADMIN）与包装工程师（PACK_ENG）可修改主数据与规则配置。
+        </Card>
+      )}
       <Card className="flex flex-wrap items-center justify-between gap-2 p-3.5">
         <SegmentedControl<'containers' | 'parts' | 'rules' | 'repack' | 'ocean' | 'p2-rack' | 'packaging'>
           size="md"
@@ -129,20 +135,31 @@ export function MasterDataPage() {
                   <td className="px-3 py-3">
                     <input
                       type="number"
-                      value={c.targetLoadMinPct}
-                      onChange={(e) => {
-                        updateContainerSpec(c.code, { targetLoadMinPct: Number(e.target.value) });
-                        showToast(`已更新 ${c.code} 目标装载率下限`, 'ok');
+                      disabled={!canEditMaster}
+                      key={`${c.code}-min-${c.targetLoadMinPct}`}
+                      defaultValue={c.targetLoadMinPct}
+                      onBlur={(e) => {
+                        const next = Number(e.target.value);
+                        if (Number.isFinite(next) && next !== c.targetLoadMinPct) {
+                          void updateContainerSpec(c.code, { targetLoadMinPct: next });
+                        }
                       }}
-                      className="num h-8 w-20 rounded-lg border border-line bg-card px-2 font-mono"
+                      className="num h-8 w-20 rounded-lg border border-line bg-card px-2 font-mono disabled:opacity-60"
                     />
                   </td>
                   <td className="px-3 py-3">
                     <input
                       type="number"
-                      value={c.endMaxSharePct}
-                      onChange={(e) => updateContainerSpec(c.code, { endMaxSharePct: Number(e.target.value) })}
-                      className="num h-8 w-20 rounded-lg border border-line bg-card px-2 font-mono"
+                      disabled={!canEditMaster}
+                      key={`${c.code}-end-${c.endMaxSharePct}`}
+                      defaultValue={c.endMaxSharePct}
+                      onBlur={(e) => {
+                        const next = Number(e.target.value);
+                        if (Number.isFinite(next) && next !== c.endMaxSharePct) {
+                          void updateContainerSpec(c.code, { endMaxSharePct: next });
+                        }
+                      }}
+                      className="num h-8 w-20 rounded-lg border border-line bg-card px-2 font-mono disabled:opacity-60"
                     />
                   </td>
                   <td className="num px-3 py-3 font-mono">{c.unitLengthLoadKgPerM}</td>
@@ -207,47 +224,61 @@ export function MasterDataPage() {
               <span>空间富余时优先平铺 (flatFirst)</span>
               <input
                 type="checkbox"
+                disabled={!canEditMaster}
                 checked={loadingRule.flatFirst}
-                onChange={(e) => {
-                  updateLoadingRule({ flatFirst: e.target.checked });
-                  showToast('已更新平铺规则', 'ok');
-                }}
-                className="accent-accent"
+                onChange={(e) => void updateLoadingRule({ flatFirst: e.target.checked })}
+                className="accent-accent disabled:opacity-60"
               />
             </label>
             <label className="flex items-center justify-between rounded-lg border border-line bg-canvas/40 p-3">
               <span>大不压小限制 (noBigOnSmall)</span>
               <input
                 type="checkbox"
+                disabled={!canEditMaster}
                 checked={loadingRule.noBigOnSmall}
-                onChange={(e) => updateLoadingRule({ noBigOnSmall: e.target.checked })}
-                className="accent-accent"
+                onChange={(e) => void updateLoadingRule({ noBigOnSmall: e.target.checked })}
+                className="accent-accent disabled:opacity-60"
               />
             </label>
             <div className="flex items-center justify-between rounded-lg border border-line bg-canvas/40 p-3">
               <span>货物默认摆放空隙 (mm)</span>
               <input
                 type="number"
-                value={loadingRule.defaultGapMm}
-                onChange={(e) => updateLoadingRule({ defaultGapMm: Number(e.target.value) })}
-                className="num h-8 w-24 rounded-lg border border-line bg-card px-2 font-mono"
+                disabled={!canEditMaster}
+                key={`gap-${loadingRule.defaultGapMm}`}
+                defaultValue={loadingRule.defaultGapMm}
+                onBlur={(e) => {
+                  const next = Number(e.target.value);
+                  if (Number.isFinite(next) && next !== loadingRule.defaultGapMm) {
+                    void updateLoadingRule({ defaultGapMm: next });
+                  }
+                }}
+                className="num h-8 w-24 rounded-lg border border-line bg-card px-2 font-mono disabled:opacity-60"
               />
             </div>
             <div className="flex items-center justify-between rounded-lg border border-line bg-canvas/40 p-3">
               <span>海运防晃动空隙预警阈值 (mm)</span>
               <input
                 type="number"
-                value={loadingRule.voidBraceWarnMm}
-                onChange={(e) => updateLoadingRule({ voidBraceWarnMm: Number(e.target.value) })}
-                className="num h-8 w-24 rounded-lg border border-line bg-card px-2 font-mono"
+                disabled={!canEditMaster}
+                key={`brace-${loadingRule.voidBraceWarnMm}`}
+                defaultValue={loadingRule.voidBraceWarnMm}
+                onBlur={(e) => {
+                  const next = Number(e.target.value);
+                  if (Number.isFinite(next) && next !== loadingRule.voidBraceWarnMm) {
+                    void updateLoadingRule({ voidBraceWarnMm: next });
+                  }
+                }}
+                className="num h-8 w-24 rounded-lg border border-line bg-card px-2 font-mono disabled:opacity-60"
               />
             </div>
             <div className="flex items-center justify-between rounded-lg border border-line bg-canvas/40 p-3">
               <span>标准骨架车公路轴重校验级别</span>
               <select
+                disabled={!canEditMaster}
                 value={loadingRule.highwayAxleMode}
-                onChange={(e) => updateLoadingRule({ highwayAxleMode: e.target.value as 'WARN' | 'HARD' })}
-                className="h-8 rounded-lg border border-line bg-card px-2"
+                onChange={(e) => void updateLoadingRule({ highwayAxleMode: e.target.value as 'WARN' | 'HARD' })}
+                className="h-8 rounded-lg border border-line bg-card px-2 disabled:opacity-60"
               >
                 <option value="WARN">WARN · 预警展示</option>
                 <option value="HARD">HARD · 硬约束阻断</option>
@@ -284,12 +315,16 @@ export function MasterDataPage() {
               <div className="font-semibold text-ink-soft">{f.label}</div>
               <input
                 type="number"
-                value={repackConfig[f.key as keyof typeof repackConfig]}
-                onChange={(e) => {
-                  updateRepackConfig({ [f.key]: Number(e.target.value) });
-                  showToast('重排阈值已保存生效', 'ok');
+                disabled={!canEditMaster}
+                key={`${f.key}-${repackConfig[f.key as keyof typeof repackConfig]}`}
+                defaultValue={repackConfig[f.key as keyof typeof repackConfig]}
+                onBlur={(e) => {
+                  const next = Number(e.target.value);
+                  if (Number.isFinite(next) && next !== repackConfig[f.key as keyof typeof repackConfig]) {
+                    void updateRepackConfig({ [f.key]: next });
+                  }
                 }}
-                className="num mt-1.5 h-8 w-full rounded-lg border border-line bg-card px-2.5 font-mono"
+                className="num mt-1.5 h-8 w-full rounded-lg border border-line bg-card px-2.5 font-mono disabled:opacity-60"
               />
             </div>
           ))}

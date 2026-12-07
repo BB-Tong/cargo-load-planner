@@ -28,12 +28,19 @@ function LogoMark() {
 export function SmartPackApp() {
   const { t, locale, setLocale } = useI18n();
   const { status, user, checkSession, logout } = useAuthStore();
-  const { activePage, brandFilter, toast, setPage, setBrandFilter, clearToast } = useSmartPackStore();
+  const { activePage, brandFilter, toast, setPage, setBrandFilter, clearToast, hydrateAll } =
+    useSmartPackStore();
   const [changePwOpen, setChangePwOpen] = useState(false);
 
   useEffect(() => {
     void checkSession();
   }, [checkSession]);
+
+  useEffect(() => {
+    if (status === 'authenticated' && user) {
+      void hydrateAll();
+    }
+  }, [status, user?.userId, brandFilter, hydrateAll]);
 
   useEffect(() => {
     if (!toast) return;

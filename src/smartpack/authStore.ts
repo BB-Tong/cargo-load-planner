@@ -65,6 +65,7 @@ export const useAuthStore = create<AuthState>((set) => ({
     } catch {
       // ignore network error on logout
     }
+    useSmartPackStore.getState().resetBusinessData();
     set({ status: 'unauthenticated', user: null, error: null });
   },
 

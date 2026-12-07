@@ -1,21 +1,29 @@
 import { create } from 'zustand';
-import { evaluateContainer, repackSingleContainer, runPrecheck, solveBatch3Candidates } from './engine';
 import {
-  createInitialSeedState,
+  ApiError,
+  adminApi,
+  integrationApi,
+  masterApi,
+  ordersApi,
+  plansApi,
+} from './api/client';
+import { evaluateContainer, repackSingleContainer, solveBatch3Candidates } from './engine';
+import {
   DEFAULT_STRATEGY,
   SEED_CONTAINERS,
   SEED_LOADING_RULE,
   SEED_OCEAN_RULES,
-  SEED_PARTS,
   SEED_REPACK_CONFIG,
 } from './seedData';
 import type {
   ActualLoadingRecord,
   BearingLevel,
   BrandCode,
+  ConcreteBrandCode,
   ContainerTypeSpec,
   EsbOutboundLog,
   InboundLog,
+  KdMode,
   KdOrder,
   KdOrderItem,
   LoadingPlanCandidate,
@@ -29,6 +37,7 @@ import type {
   RepackConfig,
   RoleCode,
   SolvedContainer,
+  SystemThresholds,
 } from './types';
 
 export interface Editor3DDraft {
@@ -45,6 +54,11 @@ export interface SmartPackState {
   activeRole: RoleCode;
   brandFilter: BrandCode;
   toast: { id: number; text: string; kind: 'ok' | 'warn' | 'err' } | null;
+
+  hydrated: boolean;
+  loadingData: boolean;
+  ruleConfigVersion: number;
+  thresholds: SystemThresholds | null;
 
   // Master Data
   containers: ContainerTypeSpec[];
@@ -77,20 +91,67 @@ export interface SmartPackState {
   showToast: (text: string, kind?: 'ok' | 'warn' | 'err') => void;
   clearToast: () => void;
 
-  overrideUnitAttr: (unitId: string, bearingLevel: BearingLevel, isHazmat: boolean, hazmatClass?: string) => void;
-  solveOrders: (orderIds: string[], unitIds: string[] | null, strategy: LoadingStrategy) => { ok: boolean; issues?: PrecheckIssue[]; taskNo?: string };
+  hydrateAll: () => Promise<void>;
+  resetBusinessData: () => void;
+
+  createOrder: (payload: {
+    orderNo: string;
+    orderBatchNo?: string;
+    prodBatchNo?: string;
+    shipBatchNo?: string;
+    brandCode: ConcreteBrandCode;
+    kdMode: KdMode;
+    destCountry: string;
+    destCountryName?: string;
+    shippingLine?: string;
+    vehicleModel: string;
+    setQty: number;
+    etdDate: string;
+  }) => Promise<boolean>;
+  updateOrder: (id: string, payload: Partial<KdOrder> & { expectedVersion: number }) => Promise<boolean>;
+  createUnit: (
+    orderId: string,
+    payload: Omit<
+      LoadingUnit,
+      'id' | 'orderId' | 'orderNo' | 'planStatus' | 'version' | 'currentPlanId' | 'currentContainerId'
+    >,
+  ) => Promise<boolean>;
+  importOrdersCsv: (
+    file: File,
+  ) => Promise<{ ok: boolean; error?: string; rowErrors?: string[] }>;
+  seedDemoData: () => Promise<void>;
+
+  overrideUnitAttr: (
+    unitId: string,
+    bearingLevel: BearingLevel,
+    isHazmat: boolean,
+    hazmatClass?: string,
+  ) => Promise<void>;
+  solveOrders: (
+    orderIds: string[],
+    unitIds: string[] | null,
+    strategy: LoadingStrategy,
+  ) => Promise<{ ok: boolean; issues?: PrecheckIssue[]; taskNo?: string }>;
   clearPrecheckIssues: () => void;
   setActivePlan: (planId: string) => void;
   selectPlan: (planId: string) => void;
-  voidOrderPlans: (orderId: string) => void;
+  voidOrderPlans: (orderId: string) => Promise<void>;
   voidContainers: (planId: string, containerIds: string[]) => void;
 
   // 3D Editor actions
   openEditorForPlan: (planId: string, containerId?: string) => void;
   setEditorActiveContainer: (containerId: string) => void;
   setEditorSelectedUnit: (unitId: string | null) => void;
-  syncDraftFromPlanner: (nextContainers: SolvedContainer[], nextRemovedUnits: LoadingUnit[] | null, selectedUnitId: string | null) => void;
-  updatePlacementInDraft: (containerId: string, unitId: string, nextPos: { x: number; y: number; z: number; rotated90?: boolean }) => void;
+  syncDraftFromPlanner: (
+    nextContainers: SolvedContainer[],
+    nextRemovedUnits: LoadingUnit[] | null,
+    selectedUnitId: string | null,
+  ) => void;
+  updatePlacementInDraft: (
+    containerId: string,
+    unitId: string,
+    nextPos: { x: number; y: number; z: number; rotated90?: boolean },
+  ) => void;
   removeUnitFromDraft: (containerId: string, unitId: string) => void;
   addUnitToDraft: (containerId: string, unitId: string) => void;
   changeDraftContainerType: (containerId: string, nextCode: string) => void;
@@ -98,15 +159,23 @@ export interface SmartPackState {
   repackDraftOrder: () => void;
   saveEditorDraft: () => void;
 
-  // Master data & Integration Mock actions
-  updateContainerSpec: (code: string, patch: Partial<ContainerTypeSpec>) => void;
-  updateLoadingRule: (patch: Partial<LoadingRuleConfig>) => void;
-  updateRepackConfig: (patch: Partial<RepackConfig>) => void;
-  injectMockOrder: () => void;
-  runActualRecalcMock: () => void;
+  // Master data & Integration actions
+  updateContainerSpec: (code: string, patch: Partial<ContainerTypeSpec>) => Promise<void>;
+  updateLoadingRule: (patch: Partial<LoadingRuleConfig>) => Promise<void>;
+  updateRepackConfig: (patch: Partial<RepackConfig>) => Promise<void>;
+  injectMockOrder: () => Promise<void>;
+  runActualRecalcMock: () => Promise<void>;
+  createActualRecord: (payload: {
+    brandCode: ConcreteBrandCode;
+    virtualCtnNo: string;
+    realCtnNo: string;
+    containerCode: string;
+    plannedLoadPct: number;
+    actualLoadPct: number;
+    diffReasonCode: ActualLoadingRecord['diffReasonCode'];
+    diffNote: string;
+  }) => Promise<boolean>;
 }
-
-const seed = createInitialSeedState();
 
 function buildDraftForPlan(plan: LoadingPlanCandidate | undefined): Editor3DDraft | null {
   if (!plan) return null;
@@ -123,104 +192,240 @@ function buildDraftForPlan(plan: LoadingPlanCandidate | undefined): Editor3DDraf
   };
 }
 
-const initialActivePlan = seed.plans.find((p) => p.isRecommended) ?? seed.plans[0];
-
 export const useSmartPackStore = create<SmartPackState>((set, get) => ({
-  activePage: 'workbench',
+  activePage: 'orders',
   activeRole: 'LOAD_PLANNER',
   brandFilter: 'ALL',
   toast: null,
 
+  hydrated: false,
+  loadingData: false,
+  ruleConfigVersion: 1,
+  thresholds: null,
+
   containers: SEED_CONTAINERS,
-  parts: SEED_PARTS,
+  parts: [],
   loadingRule: SEED_LOADING_RULE,
   repackConfig: SEED_REPACK_CONFIG,
   oceanRules: SEED_OCEAN_RULES,
 
-  orders: seed.orders,
-  items: seed.items,
-  units: seed.units,
-  plans: seed.plans,
-  activeTaskNo: seed.plans[0]?.taskNo ?? '',
-  activePlanId: initialActivePlan?.id ?? '',
+  orders: [],
+  items: [],
+  units: [],
+  plans: [],
+  activeTaskNo: '',
+  activePlanId: '',
   lastPrecheckIssues: [],
-  editorDraft: buildDraftForPlan(initialActivePlan),
+  editorDraft: null,
 
-  inboundLogs: seed.inboundLogs,
-  outboundLogs: seed.outboundLogs,
-  actualRecords: seed.actualRecords,
+  inboundLogs: [],
+  outboundLogs: [],
+  actualRecords: [],
 
   setPage: (page) => set({ activePage: page }),
-  setRole: (role) => {
-    set({ activeRole: role });
-    get().showToast(`已切换体验角色为：${role}`, 'ok');
-  },
+  setRole: (role) => set({ activeRole: role }),
   setBrandFilter: (brand) => set({ brandFilter: brand }),
   showToast: (text, kind = 'ok') => set({ toast: { id: Date.now(), text, kind } }),
   clearToast: () => set({ toast: null }),
 
-  overrideUnitAttr: (unitId, bearingLevel, isHazmat, hazmatClass) => {
-    set((s) => ({
-      units: s.units.map((u) =>
-        u.id === unitId
-          ? {
-              ...u,
-              bearingLevel,
-              bearingSource: 'MANUAL',
-              isHazmat,
-              hazmatClass: isHazmat ? hazmatClass || '9' : undefined,
-            }
-          : u,
-      ),
-    }));
-    get().showToast('已更新托盘承重等级与危险品手工覆写', 'ok');
+  resetBusinessData: () =>
+    set({
+      hydrated: false,
+      loadingData: false,
+      orders: [],
+      items: [],
+      units: [],
+      plans: [],
+      activeTaskNo: '',
+      activePlanId: '',
+      lastPrecheckIssues: [],
+      editorDraft: null,
+      inboundLogs: [],
+      outboundLogs: [],
+      actualRecords: [],
+    }),
+
+  hydrateAll: async () => {
+    const brand = get().brandFilter;
+    set({ loadingData: true });
+    try {
+      const [masterRes, ordersRes, plansRes, intRes] = await Promise.all([
+        masterApi.getAll(),
+        ordersApi.list(brand),
+        plansApi.list(brand),
+        integrationApi.overview(brand),
+      ]);
+
+      set((s) => {
+        const nextPlans = plansRes.plans;
+        const stillHasActive = nextPlans.some((p) => p.id === s.activePlanId);
+        const preferredPlan = stillHasActive
+          ? nextPlans.find((p) => p.id === s.activePlanId)
+          : nextPlans.find((p) => p.planStatus === 'SELECTED') ??
+            nextPlans.find((p) => p.isRecommended) ??
+            nextPlans[0];
+
+        const keepDirtyDraft = s.editorDraft?.dirty && s.editorDraft.planId === preferredPlan?.id;
+
+        return {
+          hydrated: true,
+          loadingData: false,
+          containers: masterRes.containers.length > 0 ? masterRes.containers : SEED_CONTAINERS,
+          parts: masterRes.parts,
+          oceanRules: masterRes.oceanRules,
+          loadingRule: masterRes.loadingRule ?? SEED_LOADING_RULE,
+          repackConfig: masterRes.repackConfig ?? SEED_REPACK_CONFIG,
+          ruleConfigVersion: masterRes.ruleConfigVersion ?? 1,
+          thresholds: masterRes.thresholds,
+          orders: ordersRes.orders,
+          items: ordersRes.items,
+          units: ordersRes.units,
+          plans: nextPlans,
+          activePlanId: preferredPlan?.id ?? '',
+          activeTaskNo: preferredPlan?.taskNo ?? '',
+          editorDraft: keepDirtyDraft ? s.editorDraft : buildDraftForPlan(preferredPlan),
+          inboundLogs: intRes.inboundLogs,
+          outboundLogs: intRes.outboundLogs,
+          actualRecords: intRes.actualRecords,
+        };
+      });
+    } catch (err) {
+      set({ loadingData: false });
+      if (err instanceof ApiError && err.status !== 401) {
+        get().showToast(err.message, 'err');
+      }
+    }
+  },
+
+  createOrder: async (payload) => {
+    try {
+      const res = await ordersApi.create(payload);
+      await get().hydrateAll();
+      get().showToast(`已新建订单 ${res.order.orderNo}`, 'ok');
+      return true;
+    } catch (err) {
+      get().showToast(err instanceof ApiError ? err.message : '新建订单失败', 'err');
+      return false;
+    }
+  },
+
+  updateOrder: async (id, payload) => {
+    try {
+      const res = await ordersApi.update(id, payload);
+      await get().hydrateAll();
+      get().showToast(`已更新订单 ${res.order.orderNo}`, 'ok');
+      return true;
+    } catch (err) {
+      get().showToast(err instanceof ApiError ? err.message : '更新订单失败', 'err');
+      if (err instanceof ApiError && err.status === 409) {
+        await get().hydrateAll();
+      }
+      return false;
+    }
+  },
+
+  createUnit: async (orderId, payload) => {
+    try {
+      const res = await ordersApi.createUnit(orderId, payload);
+      await get().hydrateAll();
+      get().showToast(`已新增托盘 ${res.unit.unitCode}`, 'ok');
+      return true;
+    } catch (err) {
+      get().showToast(err instanceof ApiError ? err.message : '新增托盘失败', 'err');
+      return false;
+    }
+  },
+
+  importOrdersCsv: async (file) => {
+    try {
+      const res = await ordersApi.importCsv(file);
+      await get().hydrateAll();
+      get().showToast(
+        `CSV 导入成功：新增 ${res.importedOrders} 笔订单，共 ${res.importedUnits} 个托盘`,
+        'ok',
+      );
+      return { ok: true };
+    } catch (err) {
+      if (err instanceof ApiError) {
+        const details = err.details as { rowErrors?: string[] } | undefined;
+        return {
+          ok: false,
+          error: err.message,
+          rowErrors: details?.rowErrors,
+        };
+      }
+      return { ok: false, error: 'CSV 导入失败' };
+    }
+  },
+
+  seedDemoData: async () => {
+    try {
+      const res = await adminApi.seedDemo();
+      await get().hydrateAll();
+      get().showToast(
+        `演示数据加载成功：新增订单 ${res.summary.insertedOrders}、托盘 ${res.summary.insertedUnits}、方案 ${res.summary.insertedPlans}`,
+        'ok',
+      );
+    } catch (err) {
+      get().showToast(err instanceof ApiError ? err.message : '加载演示数据失败', 'err');
+    }
+  },
+
+  overrideUnitAttr: async (unitId, bearingLevel, isHazmat, hazmatClass) => {
+    const unit = get().units.find((u) => u.id === unitId);
+    if (!unit) return;
+    try {
+      const res = await ordersApi.updateUnit(unitId, {
+        bearingLevel,
+        bearingSource: 'MANUAL',
+        isHazmat,
+        hazmatClass: isHazmat ? hazmatClass || '9' : undefined,
+        expectedVersion: unit.version ?? 1,
+      });
+      set((s) => ({
+        units: s.units.map((u) => (u.id === unitId ? res.unit : u)),
+      }));
+      get().showToast('已保存托盘承重等级与危险品手工覆写', 'ok');
+    } catch (err) {
+      get().showToast(err instanceof ApiError ? err.message : '更新托盘属性失败', 'err');
+      if (err instanceof ApiError && err.status === 409) {
+        await get().hydrateAll();
+      }
+    }
   },
 
   clearPrecheckIssues: () => set({ lastPrecheckIssues: [] }),
 
-  solveOrders: (orderIds, unitIds, strategy) => {
-    const state = get();
-    const targetOrders = state.orders.filter((o) => orderIds.includes(o.id));
-    if (targetOrders.length === 0) return { ok: false };
-
-    const targetUnits = state.units.filter((u) => {
-      if (unitIds && unitIds.length > 0) return unitIds.includes(u.id);
-      return orderIds.includes(u.orderId) && u.planStatus === 'UNPLANNED';
-    });
-
-    const unitsForCalc =
-      targetUnits.length > 0 ? targetUnits : state.units.filter((u) => orderIds.includes(u.orderId));
-
-    const pre = runPrecheck(targetOrders, state.items, unitsForCalc, state.containers, strategy);
-    if (!pre.ok) {
-      set({ lastPrecheckIssues: pre.issues });
-      return { ok: false, issues: pre.issues };
+  solveOrders: async (orderIds, unitIds, strategy) => {
+    try {
+      const res = await plansApi.solve({
+        orderIds,
+        unitIds: unitIds && unitIds.length > 0 ? unitIds : undefined,
+        strategy,
+      });
+      const recommended = res.plans.find((p) => p.isRecommended) ?? res.plans[0];
+      await get().hydrateAll();
+      if (recommended) {
+        set({
+          activeTaskNo: res.taskNo,
+          activePlanId: recommended.id,
+          editorDraft: buildDraftForPlan(recommended),
+          lastPrecheckIssues: [],
+          activePage: 'workbench',
+        });
+        get().showToast(`服务端算柜完成，已生成 ${res.plans.length} 套候选方案并推荐 ${recommended.planNo}`, 'ok');
+      }
+      return { ok: true, taskNo: res.taskNo };
+    } catch (err) {
+      if (err instanceof ApiError && err.code === 'PRECHECK_FAILED') {
+        const details = err.details as { issues?: PrecheckIssue[] } | undefined;
+        const issues = details?.issues ?? [];
+        set({ lastPrecheckIssues: issues });
+        return { ok: false, issues };
+      }
+      get().showToast(err instanceof ApiError ? err.message : '算柜求解失败', 'err');
+      return { ok: false };
     }
-
-    const taskNo = `TASK-${Date.now().toString().slice(-6)}`;
-    const newPlans = solveBatch3Candidates({
-      taskNo,
-      orders: targetOrders,
-      units: unitsForCalc,
-      containers: state.containers,
-      strategy,
-      rule: state.loadingRule,
-      repack: state.repackConfig,
-      destRules: state.oceanRules,
-    });
-
-    const recommended = newPlans.find((p) => p.isRecommended) ?? newPlans[0];
-    set((s) => ({
-      plans: [...newPlans, ...s.plans],
-      activeTaskNo: taskNo,
-      activePlanId: recommended.id,
-      editorDraft: buildDraftForPlan(recommended),
-      lastPrecheckIssues: [],
-      orders: s.orders.map((o) => (orderIds.includes(o.id) ? { ...o, planStatus: 'CANDIDATE' } : o)),
-      activePage: 'workbench',
-    }));
-    get().showToast(`10 步引擎求解完成，已生成 3 套候选方案并推荐 ${recommended.planNo}`, 'ok');
-    return { ok: true, taskNo };
   },
 
   setActivePlan: (planId) => {
@@ -245,16 +450,6 @@ export const useSmartPackStore = create<SmartPackState>((set, get) => ({
     }));
 
     const plannedUnitIds = new Set(updatedContainers.flatMap((c) => c.placements.map((p) => p.unitId)));
-    const newEsb: EsbOutboundLog = {
-      id: `out-${Date.now()}`,
-      traceId: `ESB-OUT-${Date.now().toString().slice(-6)}`,
-      bizType: 'PLAN_SELECTED',
-      bizRefNo: target.planNo,
-      sendStatus: 'SUCCESS',
-      summary: `选定方案 ${target.planNo}，生成 ${updatedContainers.length} 个虚拟柜并推送至 KDMS`,
-      createTime: new Date().toISOString().slice(0, 19).replace('T', ' '),
-    };
-
     const updatedPlan: LoadingPlanCandidate = { ...target, planStatus: 'SELECTED', containers: updatedContainers };
 
     set((s) => ({
@@ -268,38 +463,21 @@ export const useSmartPackStore = create<SmartPackState>((set, get) => ({
       items: s.items.map((it) =>
         it.loadingUnitId && plannedUnitIds.has(it.loadingUnitId) ? { ...it, planStatus: 'PLANNED' } : it,
       ),
-      outboundLogs: [newEsb, ...s.outboundLogs],
       activePlanId: planId,
       editorDraft: buildDraftForPlan(updatedPlan),
       activePage: 'workbench',
     }));
-    get().showToast(`方案 ${target.planNo} 已中选，虚拟柜号已生成并推送 ESB`, 'ok');
+    get().showToast(`方案 ${target.planNo} 已中选`, 'ok');
   },
 
-  voidOrderPlans: (orderId) => {
-    const state = get();
-    const orderPlans = state.plans.filter((p) => p.orderIds.includes(orderId) && p.planStatus !== 'VOIDED');
-    const hasOperated = orderPlans.some((p) => p.containers.some((c) => c.status === 'OPERATED'));
-    if (hasOperated) {
-      get().showToast('该订单存在已作业柜，禁止整单废止', 'err');
-      return;
+  voidOrderPlans: async (orderId) => {
+    try {
+      await plansApi.voidOrderPlans(orderId);
+      await get().hydrateAll();
+      get().showToast('订单装柜方案已作废，关联托盘已释放回未计划池', 'warn');
+    } catch (err) {
+      get().showToast(err instanceof ApiError ? err.message : '作废方案失败', 'err');
     }
-
-    set((s) => ({
-      plans: s.plans.map((p) =>
-        p.orderIds.includes(orderId)
-          ? {
-              ...p,
-              planStatus: 'VOIDED',
-              containers: p.containers.map((c) => ({ ...c, status: 'VOIDED' })),
-            }
-          : p,
-      ),
-      orders: s.orders.map((o) => (o.id === orderId ? { ...o, planStatus: 'VOIDED' } : o)),
-      units: s.units.map((u) => (u.orderId === orderId ? { ...u, planStatus: 'UNPLANNED', currentPlanId: undefined } : u)),
-      items: s.items.map((it) => (it.orderId === orderId ? { ...it, planStatus: 'UNPLANNED' } : it)),
-    }));
-    get().showToast('订单装柜方案已废止，关联托盘已释放回未计划池', 'warn');
   },
 
   voidContainers: (planId, containerIds) => {
@@ -313,15 +491,18 @@ export const useSmartPackStore = create<SmartPackState>((set, get) => ({
     }
 
     const releasedUnitIds = new Set(toVoid.flatMap((c) => c.placements.map((p) => p.unitId)));
-    const nextContainers = plan.containers.map((c) => (containerIds.includes(c.id) ? { ...c, status: 'VOIDED' as const } : c));
+    const nextContainers = plan.containers.map((c) =>
+      containerIds.includes(c.id) ? { ...c, status: 'VOIDED' as const } : c,
+    );
     const allVoided = nextContainers.every((c) => c.status === 'VOIDED');
 
-    const updatedPlan = state.plans.find((p) => p.id === planId);
-    const syncedPlan = updatedPlan ? { ...updatedPlan, planStatus: allVoided ? ('VOIDED' as const) : ('PARTIAL_VOID' as const), containers: nextContainers } : undefined;
+    const syncedPlan = {
+      ...plan,
+      planStatus: allVoided ? ('VOIDED' as const) : ('PARTIAL_VOID' as const),
+      containers: nextContainers,
+    };
     set((s) => ({
-      plans: s.plans.map((p) =>
-        p.id === planId ? { ...p, planStatus: allVoided ? 'VOIDED' : 'PARTIAL_VOID', containers: nextContainers } : p,
-      ),
+      plans: s.plans.map((p) => (p.id === planId ? syncedPlan : p)),
       orders: s.orders.map((o) =>
         plan.orderIds.includes(o.id) ? { ...o, planStatus: allVoided ? 'VOIDED' : 'PARTIAL_VOID' } : o,
       ),
@@ -331,7 +512,7 @@ export const useSmartPackStore = create<SmartPackState>((set, get) => ({
       items: s.items.map((it) =>
         it.loadingUnitId && releasedUnitIds.has(it.loadingUnitId) ? { ...it, planStatus: 'UNPLANNED' } : it,
       ),
-      editorDraft: s.editorDraft?.planId === planId && syncedPlan ? buildDraftForPlan(syncedPlan) : s.editorDraft,
+      editorDraft: s.editorDraft?.planId === planId ? buildDraftForPlan(syncedPlan) : s.editorDraft,
     }));
     get().showToast(`已取消 ${toVoid.length} 个柜并释放 ${releasedUnitIds.size} 个托盘回待排池`, 'warn');
   },
@@ -437,7 +618,10 @@ export const useSmartPackStore = create<SmartPackState>((set, get) => ({
       editorDraft: {
         ...draft,
         containers: nextContainers,
-        removedUnits: unitObj && !draft.removedUnits.some((r) => r.id === unitObj.id) ? [unitObj, ...draft.removedUnits] : draft.removedUnits,
+        removedUnits:
+          unitObj && !draft.removedUnits.some((r) => r.id === unitObj.id)
+            ? [unitObj, ...draft.removedUnits]
+            : draft.removedUnits,
         selectedUnitId: null,
         dirty: true,
       },
@@ -457,7 +641,6 @@ export const useSmartPackStore = create<SmartPackState>((set, get) => ({
     const plan = state.plans.find((p) => p.id === draft.planId);
     const destRule = plan ? state.oceanRules.find((r) => r.destCountry === plan.destCountry) : undefined;
 
-    // Combine current container units + new unit and repack cleanly
     const currentUnitIds = new Set(ctn.placements.map((p) => p.unitId));
     const currentUnits = state.units.filter((x) => currentUnitIds.has(x.id));
     const res = repackSingleContainer(
@@ -627,125 +810,106 @@ export const useSmartPackStore = create<SmartPackState>((set, get) => ({
     get().showToast('已保存 3D 修改后的装柜方案与步骤序号', 'ok');
   },
 
-  updateContainerSpec: (code, patch) =>
-    set((s) => ({ containers: s.containers.map((c) => (c.code === code ? { ...c, ...patch } : c)) })),
-  updateLoadingRule: (patch) => set((s) => ({ loadingRule: { ...s.loadingRule, ...patch } })),
-  updateRepackConfig: (patch) => set((s) => ({ repackConfig: { ...s.repackConfig, ...patch } })),
-
-  injectMockOrder: () => {
-    const suffix = String(get().orders.length + 1).padStart(3, '0');
-    const orderId = `ord-mock-${Date.now()}`;
-    const orderNo = `KD-202611-MOCK-${suffix}`;
-    const newOrder: KdOrder = {
-      id: orderId,
-      orderNo,
-      orderBatchNo: `OB-202611-MY${suffix}`,
-      prodBatchNo: `PB-MOCK-${suffix}`,
-      shipBatchNo: `SB-MY-${suffix}`,
-      brandCode: 'GAC_AION',
-      kdMode: 'SKD',
-      destCountry: 'TH',
-      destCountryName: '泰国',
-      shippingLine: 'COSCO',
-      vehicleModel: 'AION ES',
-      setQty: 30,
-      etdDate: '2026-12-28',
-      planStatus: 'UNPLANNED',
-    };
-    const newUnits: LoadingUnit[] = Array.from({ length: 10 }, (_, i) => ({
-      id: `u-${orderId}-${i + 1}`,
-      orderId,
-      orderNo,
-      unitCode: `PLT-M${suffix}-${String(i + 1).padStart(2, '0')}`,
-      unitName: i < 4 ? 'AION ES 电驱与底盘托' : i < 8 ? 'AION ES 四门冲压件箱' : 'AION ES 内饰顶层箱',
-      partSummary: `Mock 同步零件 ×10套`,
-      lengthMm: 1450,
-      widthMm: 1100,
-      heightMm: 1000,
-      grossWeightKg: i < 4 ? 1080 : i < 8 ? 610 : 280,
-      bearingLevel: i < 4 ? 'A' : i < 8 ? 'C' : 'D',
-      bearingSource: 'DERIVED',
-      allowYaw90: true,
-      allowSideLying: false,
-      loadPriority: (i + 1) * 10,
-      isHazmat: false,
-      isIrregular: false,
-      planStatus: 'UNPLANNED',
-    }));
-    const newItems: KdOrderItem[] = newUnits.map((u, i) => ({
-      id: `it-${orderId}-${i + 1}`,
-      orderId,
-      lineNo: String((i + 1) * 10),
-      partNo: `ES-PT-${100 + i}`,
-      partName: u.unitName,
-      reqQty: 10,
-      packedQty: 10,
-      palletNo: u.unitCode,
-      loadingUnitId: u.id,
-      withRackFlag: false,
-      bearingLevel: u.bearingLevel,
-      isHazmat: false,
-      planStatus: 'UNPLANNED',
-    }));
-
-    const log: InboundLog = {
-      id: `in-${Date.now()}`,
-      traceId: `MOCK-ESB-${Date.now().toString().slice(-6)}`,
-      sourceSys: 'MOCK',
-      bizType: 'KD_ORDER',
-      orderNo,
-      processStatus: 'PARSED',
-      summary: `Mock 注入新订单 ${orderNo}（AION ES 30台 · 10 托齐套）`,
-      receivedTime: new Date().toISOString().slice(0, 19).replace('T', ' '),
-    };
-
-    set((s) => ({
-      orders: [newOrder, ...s.orders],
-      units: [...newUnits, ...s.units],
-      items: [...newItems, ...s.items],
-      inboundLogs: [log, ...s.inboundLogs],
-    }));
-    get().showToast(`已通过 Mock 报文注入新订单 ${orderNo}（10 托已齐套）`, 'ok');
+  updateContainerSpec: async (code, patch) => {
+    const cur = get().containers.find((c) => c.code === code);
+    if (!cur) return;
+    try {
+      const res = await masterApi.updateContainer(code, {
+        ...patch,
+        expectedVersion: cur.version ?? 1,
+      });
+      set((s) => ({
+        containers: s.containers.map((c) => (c.code === code ? res.container : c)),
+      }));
+      get().showToast(`已保存柜型 ${code} 参数`, 'ok');
+    } catch (err) {
+      get().showToast(err instanceof ApiError ? err.message : '更新柜型失败', 'err');
+      if (err instanceof ApiError && err.status === 409) {
+        await get().hydrateAll();
+      }
+    }
   },
 
-  runActualRecalcMock: () => {
-    const state = get();
-    const targetPlan = state.plans.find((p) => p.planStatus === 'SELECTED') ?? state.plans[0];
-    const targetCtn = targetPlan?.containers[0];
-    if (!targetCtn) return;
-    const spec = state.containers.find((c) => c.code === targetCtn.containerCode) ?? state.containers[0];
-    // Simulate 1 unit short-loaded in field scan
-    const scannedPlacements = targetCtn.placements.slice(0, Math.max(1, targetCtn.placements.length - 1));
-    const recalc = evaluateContainer(scannedPlacements, spec, state.loadingRule, state.repackConfig);
+  updateLoadingRule: async (patch) => {
+    try {
+      const res = await masterApi.updateRules({
+        loadingRule: patch,
+        expectedVersion: get().ruleConfigVersion,
+      });
+      set({
+        loadingRule: res.loadingRule,
+        repackConfig: res.repackConfig,
+        ruleConfigVersion: res.ruleConfigVersion,
+      });
+      get().showToast('装柜约束规则已持久化生效', 'ok');
+    } catch (err) {
+      get().showToast(err instanceof ApiError ? err.message : '更新装柜规则失败', 'err');
+      if (err instanceof ApiError && err.status === 409) {
+        await get().hydrateAll();
+      }
+    }
+  },
 
-    const rec: ActualLoadingRecord = {
-      id: `act-${Date.now()}`,
-      virtualCtnNo: targetCtn.virtualCtnNo ?? `VCTN-MOCK-${Date.now().toString().slice(-3)}`,
-      realCtnNo: `CSLU${Math.floor(1000000 + Math.random() * 8999999)}`,
-      containerCode: targetCtn.containerCode,
-      plannedLoadPct: targetCtn.volumeLoadPct,
-      actualLoadPct: recalc.volumeLoadPct,
-      diffReasonCode: 'SHORT_LOAD',
-      diffNote: `XXL-JOB 同口径重算：实扫 ${scannedPlacements.length}/${targetCtn.placements.length} 托，少装 1 托`,
-      recalcTime: new Date().toISOString().slice(0, 19).replace('T', ' '),
-    };
+  updateRepackConfig: async (patch) => {
+    try {
+      const res = await masterApi.updateRules({
+        repackConfig: patch,
+        expectedVersion: get().ruleConfigVersion,
+      });
+      set({
+        loadingRule: res.loadingRule,
+        repackConfig: res.repackConfig,
+        ruleConfigVersion: res.ruleConfigVersion,
+      });
+      get().showToast('重排阈值已持久化生效', 'ok');
+    } catch (err) {
+      get().showToast(err instanceof ApiError ? err.message : '更新重排阈值失败', 'err');
+      if (err instanceof ApiError && err.status === 409) {
+        await get().hydrateAll();
+      }
+    }
+  },
 
-    set((s) => ({
-      actualRecords: [rec, ...s.actualRecords],
-      outboundLogs: [
-        {
-          id: `out-${Date.now()}`,
-          traceId: `ESB-ACT-${Date.now().toString().slice(-5)}`,
-          bizType: 'ACTUAL_RECALC',
-          bizRefNo: rec.virtualCtnNo,
-          sendStatus: 'SUCCESS',
-          summary: `实绩满载率重算 ${rec.actualLoadPct}% (计划 ${rec.plannedLoadPct}%) 已回推`,
-          createTime: rec.recalcTime,
-        },
-        ...s.outboundLogs,
-      ],
-    }));
-    get().showToast(`XXL-JOB 同口径实绩重算完成：计划 ${rec.plannedLoadPct}% → 实绩 ${rec.actualLoadPct}%`, 'ok');
+  injectMockOrder: async () => {
+    const brand = get().brandFilter;
+    const concreteBrand = brand === 'ALL' ? undefined : brand;
+    try {
+      const res = await integrationApi.mockOrder(concreteBrand);
+      await get().hydrateAll();
+      get().showToast(`已通过 Mock 报文注入新订单 ${res.orderNo}（${res.unitCount} 托齐套）`, 'ok');
+    } catch (err) {
+      get().showToast(err instanceof ApiError ? err.message : 'Mock 注入订单失败', 'err');
+    }
+  },
+
+  runActualRecalcMock: async () => {
+    const brand = get().brandFilter;
+    const concreteBrand = brand === 'ALL' ? undefined : brand;
+    try {
+      const res = await integrationApi.createActualRecord({
+        mode: 'mock_recalc',
+        brandCode: concreteBrand,
+      });
+      await get().hydrateAll();
+      get().showToast(
+        `实绩重算完成：计划 ${res.record.plannedLoadPct}% → 实绩 ${res.record.actualLoadPct}%`,
+        'ok',
+      );
+    } catch (err) {
+      get().showToast(err instanceof ApiError ? err.message : '实绩重算失败', 'err');
+    }
+  },
+
+  createActualRecord: async (payload) => {
+    try {
+      const res = await integrationApi.createActualRecord({ mode: 'manual', ...payload });
+      await get().hydrateAll();
+      get().showToast(`已录入实绩复盘记录 ${res.record.realCtnNo}`, 'ok');
+      return true;
+    } catch (err) {
+      get().showToast(err instanceof ApiError ? err.message : '录入实绩记录失败', 'err');
+      return false;
+    }
   },
 }));
 
