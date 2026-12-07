@@ -31,6 +31,7 @@ export interface ContainerTypeSpec {
   endMaxSharePct: number;
   cornerCastingMm: number;
   chassisAxleLimitPctWarn: number;
+  version?: number;
 }
 
 export interface PartLoadingAttr {
@@ -50,6 +51,7 @@ export interface PartLoadingAttr {
   isHazmat: boolean;
   hazmatClass?: string;
   unNumber?: string;
+  version?: number;
 }
 
 export interface LoadingUnit {
@@ -76,6 +78,7 @@ export interface LoadingUnit {
   planStatus: 'UNPLANNED' | 'PLANNED';
   currentPlanId?: string;
   currentContainerId?: string;
+  version?: number;
 }
 
 export interface KdOrderItem {
@@ -110,6 +113,7 @@ export interface KdOrder {
   setQty: number;
   etdDate: string;
   planStatus: OrderPlanStatus;
+  version?: number;
 }
 
 export interface OceanDestRule {
@@ -123,6 +127,7 @@ export interface OceanDestRule {
   allowCoLoad: boolean;
   allowAboveRack: boolean;
   ippcWoodNotice: string;
+  version?: number;
 }
 
 export interface LoadingRuleConfig {
@@ -278,6 +283,8 @@ export interface LoadingPlanCandidate {
   ruleHits: RuleTraceEvent[];
   strategySnapshot: LoadingStrategy;
   createdAt: string;
+  currentVersionNo?: number;
+  version?: number;
 }
 
 export interface InboundLog {

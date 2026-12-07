@@ -50,7 +50,7 @@
 ---
 
 ## Slice 3：主数据、KD 订单与托盘 API（含手工建单与 CSV 批量导入）
-- [ ] **状态**：待开始
+- [x] **状态**：已完成
 - **本片目标**：实现主数据与装柜规则持久化接口（`PACK_ENG`/`BIZ_ADMIN` 可写）、订单与托盘 CRUD 接口（按授权品牌强隔离 + `version` 乐观锁），以及受动态系统阈值（`maxCsvFileMb`、`maxCsvRows`）约束的 CSV 模板下载与批量导入接口。
 - **允许改动文件**：
   - `server/services/csvImport.ts`、`server/routes/{masterData.ts,orders.ts}`、`server/app.ts`

@@ -1,0 +1,567 @@
+import crypto from 'node:crypto';
+import { describe, expect, it } from 'vitest';
+import {
+  SEED_CONTAINERS,
+  SEED_LOADING_RULE,
+  SEED_OCEAN_RULES,
+  SEED_PARTS,
+  SEED_REPACK_CONFIG,
+} from '../../src/smartpack/seedData';
+import { buildApp } from '../app';
+import { signAccessToken, type AppRoleCode } from '../auth/jwt';
+import { loadEnv } from '../config/env';
+import type { DbClient, DbPool, QueryResultLike } from '../db/pool';
+
+interface MockUser {
+  id: string;
+  organization_id: string;
+  username: string;
+  display_name: string;
+  role_code: AppRoleCode;
+  allowed_brands: string[];
+  status: 'ACTIVE' | 'DISABLED';
+  must_change_password: boolean;
+}
+
+function createOrderMasterPool(orgId: string, users: MockUser[]) {
+  const containers = SEED_CONTAINERS.map((c) => ({ code: c.code, spec_json: c, version: 1 }));
+  const parts = SEED_PARTS.map((p) => ({
+    part_no: p.partNo,
+    brand_code: p.brandCode,
+    attr_json: p,
+    version: 1,
+  }));
+  const oceanRules = SEED_OCEAN_RULES.map((r) => ({ id: r.id, rule_json: r, version: 1 }));
+  const ruleConfig = {
+    organization_id: orgId,
+    loading_rule_json: SEED_LOADING_RULE,
+    repack_config_json: SEED_REPACK_CONFIG,
+    version: 1,
+  };
+  const thresholds = {
+    max_pallets_per_solve: 300,
+    solve_timeout_sec: 30,
+    max_csv_file_mb: 5,
+    max_csv_rows: 1000,
+    max_plan_versions: 20,
+    version: 1,
+    updated_at: new Date().toISOString(),
+  };
+
+  const orders: Array<Record<string, unknown>> = [];
+  const items: Array<Record<string, unknown>> = [];
+  const units: Array<Record<string, unknown>> = [];
+
+  const runQuery = async <T = Record<string, unknown>>(
+    sql: string,
+    values: unknown[] = [],
+  ): Promise<QueryResultLike<T>> => {
+    const q = sql.replace(/\s+/g, ' ').trim();
+    if (q === 'BEGIN' || q === 'COMMIT' || q === 'ROLLBACK' || q.startsWith("SELECT set_config('app.current_org_id'")) {
+      return { rows: [], rowCount: 0 };
+    }
+    if (q.includes('FROM users WHERE id = $1 AND organization_id = $2')) {
+      const found = users.filter((u) => u.id === values[0] && u.organization_id === values[1]);
+      return { rows: found as unknown as T[], rowCount: found.length };
+    }
+    if (q.startsWith('SELECT code, spec_json, version FROM container_type_specs')) {
+      return { rows: containers as unknown as T[], rowCount: containers.length };
+    }
+    if (q.startsWith('SELECT spec_json, version FROM container_type_specs WHERE organization_id = $1 AND code = $2')) {
+      const found = containers.filter((c) => c.code === values[1]);
+      return { rows: found as unknown as T[], rowCount: found.length };
+    }
+    if (q.startsWith('UPDATE container_type_specs')) {
+      const c = containers.find((x) => x.code === values[3] && x.version === values[4]);
+      if (!c) return { rows: [], rowCount: 0 };
+      c.spec_json = JSON.parse(String(values[0]));
+      c.version += 1;
+      return { rows: [{ spec_json: c.spec_json, version: c.version }] as unknown as T[], rowCount: 1 };
+    }
+    if (q.startsWith('SELECT attr_json, version FROM part_loading_attrs WHERE organization_id = $1 ORDER BY')) {
+      return { rows: parts as unknown as T[], rowCount: parts.length };
+    }
+    if (q.startsWith('SELECT rule_json, version FROM ocean_dest_rules')) {
+      return { rows: oceanRules as unknown as T[], rowCount: oceanRules.length };
+    }
+    if (q.startsWith('SELECT loading_rule_json, repack_config_json, version FROM org_rule_configs')) {
+      return { rows: [ruleConfig] as unknown as T[], rowCount: 1 };
+    }
+    if (q.startsWith('UPDATE org_rule_configs')) {
+      if (ruleConfig.version !== values[4]) return { rows: [], rowCount: 0 };
+      ruleConfig.loading_rule_json = JSON.parse(String(values[0]));
+      ruleConfig.repack_config_json = JSON.parse(String(values[1]));
+      ruleConfig.version += 1;
+      return { rows: [ruleConfig] as unknown as T[], rowCount: 1 };
+    }
+    if (q.includes('FROM system_thresholds WHERE organization_id = $1')) {
+      return { rows: [thresholds] as unknown as T[], rowCount: 1 };
+    }
+    if (q.includes('FROM kd_orders WHERE organization_id = $1 AND brand_code = ANY($2::text[])')) {
+      const brands = values[1] as string[];
+      const rows = orders.filter((o) => brands.includes(String(o.brand_code)));
+      return { rows: rows as T[], rowCount: rows.length };
+    }
+    if (q.includes('FROM kd_order_items WHERE organization_id = $1 AND brand_code = ANY($2::text[])')) {
+      const brands = values[1] as string[];
+      const rows = items.filter((i) => brands.includes(String(i.brand_code)));
+      return { rows: rows as T[], rowCount: rows.length };
+    }
+    if (q.includes('FROM loading_units WHERE organization_id = $1 AND brand_code = ANY($2::text[])')) {
+      const brands = values[1] as string[];
+      const rows = units.filter((u) => brands.includes(String(u.brand_code)));
+      return { rows: rows as T[], rowCount: rows.length };
+    }
+    if (q.startsWith('SELECT id, brand_code FROM kd_orders WHERE organization_id = $1 AND order_no = $2')) {
+      const found = orders.filter((o) => o.order_no === values[1]);
+      return { rows: found as T[], rowCount: found.length };
+    }
+    if (q.includes('FROM kd_orders WHERE id = $1 AND organization_id = $2')) {
+      const found = orders.filter((o) => o.id === values[0]);
+      return { rows: found as T[], rowCount: found.length };
+    }
+    if (q.startsWith('INSERT INTO kd_orders')) {
+      const orderNo = String(values[2]);
+      if (orders.some((o) => o.order_no === orderNo)) {
+        throw Object.assign(new Error('dup order'), { code: '23505' });
+      }
+      const row: Record<string, unknown> = {
+        id: values[0],
+        organization_id: values[1],
+        order_no: orderNo,
+        order_batch_no: values[3],
+        prod_batch_no: values[4],
+        ship_batch_no: values[5],
+        brand_code: values[6],
+        kd_mode: values[7],
+        dest_country: values[8],
+        dest_country_name: values[9],
+        shipping_line: values[10],
+        vehicle_model: values[11],
+        set_qty: values[12],
+        etd_date: values[13],
+        plan_status: 'UNPLANNED',
+        version: 1,
+      };
+      orders.push(row);
+      return { rows: [row] as T[], rowCount: 1 };
+    }
+    if (q.startsWith('UPDATE kd_orders SET order_batch_no = $1')) {
+      const o = orders.find((x) => x.id === values[12] && x.version === values[14]);
+      if (!o) return { rows: [], rowCount: 0 };
+      o.order_batch_no = values[0];
+      o.prod_batch_no = values[1];
+      o.ship_batch_no = values[2];
+      o.brand_code = values[3];
+      o.kd_mode = values[4];
+      o.dest_country = values[5];
+      o.dest_country_name = values[6];
+      o.shipping_line = values[7];
+      o.vehicle_model = values[8];
+      o.set_qty = values[9];
+      o.etd_date = values[10];
+      o.version = Number(o.version) + 1;
+      return { rows: [o] as T[], rowCount: 1 };
+    }
+    if (q.startsWith('INSERT INTO loading_units')) {
+      const row: Record<string, unknown> = {
+        id: values[0],
+        organization_id: values[1],
+        order_id: values[2],
+        order_no: values[3],
+        brand_code: values[4],
+        unit_code: values[5],
+        unit_name: values[6],
+        part_summary: values[7],
+        length_mm: values[8],
+        width_mm: values[9],
+        height_mm: values[10],
+        gross_weight_kg: values[11],
+        bearing_level: values[12],
+        bearing_source: values[13],
+        max_load_on_top_kg: values.length > 20 ? values[14] : null,
+        allow_yaw_90: values.length > 20 ? values[15] : values[13],
+        allow_side_lying: values.length > 20 ? values[16] : values[14],
+        load_priority: 1,
+        is_hazmat: values.length > 20 ? values[18] : values[15],
+        hazmat_class: values.length > 20 ? values[19] : values[16],
+        un_number: null,
+        is_irregular: false,
+        plan_status: 'UNPLANNED',
+        current_plan_id: null,
+        current_container_id: null,
+        version: 1,
+      };
+      units.push(row);
+      return { rows: [row] as T[], rowCount: 1 };
+    }
+    if (q.includes('FROM loading_units WHERE id = $1 AND organization_id = $2')) {
+      const found = units.filter((u) => u.id === values[0]);
+      return { rows: found as T[], rowCount: found.length };
+    }
+    if (q.startsWith('UPDATE loading_units SET unit_code = $1')) {
+      const u = units.find((x) => x.id === values[18] && x.version === values[20]);
+      if (!u) return { rows: [], rowCount: 0 };
+      u.bearing_level = values[7];
+      u.is_hazmat = values[13];
+      u.hazmat_class = values[14];
+      u.version = Number(u.version) + 1;
+      return { rows: [u] as T[], rowCount: 1 };
+    }
+    if (q.startsWith('SELECT COUNT(*) AS cnt FROM kd_order_items')) {
+      const cnt = items.filter((i) => i.order_id === values[0]).length;
+      return { rows: [{ cnt }] as unknown as T[], rowCount: 1 };
+    }
+    if (q.startsWith('INSERT INTO kd_order_items')) {
+      const row: Record<string, unknown> = {
+        id: values[0],
+        organization_id: values[1],
+        order_id: values[2],
+        brand_code: values[3],
+        line_no: values[4],
+        part_no: values[5],
+        part_name: values[6],
+        req_qty: 1,
+        packed_qty: 1,
+        pallet_no: values[7],
+        loading_unit_id: values[8],
+        with_rack_flag: false,
+        bearing_level: values[9],
+        is_hazmat: values[10],
+        hazmat_class: values[11],
+        plan_status: 'UNPLANNED',
+      };
+      items.push(row);
+      return { rows: [row] as T[], rowCount: 1 };
+    }
+    if (q.startsWith('UPDATE kd_order_items SET bearing_level = $1')) {
+      return { rows: [], rowCount: 1 };
+    }
+    if (q.startsWith('INSERT INTO audit_logs')) {
+      return { rows: [], rowCount: 1 };
+    }
+    throw new Error(`Unhandled query in orders test mock: ${q}`);
+  };
+
+  const pool: DbPool = {
+    query: runQuery,
+    async connect(): Promise<DbClient> {
+      return { query: runQuery, release() {} };
+    },
+  };
+
+  return { pool, thresholds };
+}
+
+function buildMultipartCsv(filename: string, csvText: string) {
+  const boundary = `----SmartPackBoundary${crypto.randomBytes(6).toString('hex')}`;
+  const payload =
+    `--${boundary}\r\n` +
+    `Content-Disposition: form-data; name="file"; filename="${filename}"\r\n` +
+    `Content-Type: text/csv\r\n\r\n` +
+    `${csvText}\r\n` +
+    `--${boundary}--\r\n`;
+  return {
+    payload,
+    headers: {
+      'content-type': `multipart/form-data; boundary=${boundary}`,
+    },
+  };
+}
+
+describe('masterData & orders routes (RBAC, brand isolation, optimistic lock, CSV upload)', () => {
+  const orgId = '11111111-1111-4111-8111-111111111111';
+  const adminId = '22222222-2222-4222-8222-222222222222';
+  const aionPlannerId = '33333333-3333-4333-8333-333333333333';
+  const packEngId = '44444444-4444-4444-8444-444444444444';
+  const operatorId = '55555555-5555-4555-8555-555555555555';
+
+  const users: MockUser[] = [
+    {
+      id: adminId,
+      organization_id: orgId,
+      username: 'admin',
+      display_name: '管理员',
+      role_code: 'BIZ_ADMIN',
+      allowed_brands: ['GAC_AION', 'GAC_TRUMPCHI'],
+      status: 'ACTIVE',
+      must_change_password: false,
+    },
+    {
+      id: aionPlannerId,
+      organization_id: orgId,
+      username: 'planner_aion',
+      display_name: '埃安计划员',
+      role_code: 'LOAD_PLANNER',
+      allowed_brands: ['GAC_AION'],
+      status: 'ACTIVE',
+      must_change_password: false,
+    },
+    {
+      id: packEngId,
+      organization_id: orgId,
+      username: 'pack_eng',
+      display_name: '包装工程师',
+      role_code: 'PACK_ENG',
+      allowed_brands: ['GAC_AION', 'GAC_TRUMPCHI'],
+      status: 'ACTIVE',
+      must_change_password: false,
+    },
+    {
+      id: operatorId,
+      organization_id: orgId,
+      username: 'operator',
+      display_name: '现场作业',
+      role_code: 'OPERATOR',
+      allowed_brands: ['GAC_AION'],
+      status: 'ACTIVE',
+      must_change_password: false,
+    },
+  ];
+
+  it('enforces role & brand isolation across orders, units, and master data', async () => {
+    const env = loadEnv({ NODE_ENV: 'test' });
+    const { pool } = createOrderMasterPool(orgId, users);
+    const app = await buildApp({ env, pool, logger: false });
+
+    try {
+      const adminToken = await signAccessToken({ sub: adminId, orgId, role: 'BIZ_ADMIN', username: 'admin' }, env.JWT_SECRET);
+      const aionToken = await signAccessToken({ sub: aionPlannerId, orgId, role: 'LOAD_PLANNER', username: 'planner_aion' }, env.JWT_SECRET);
+      const packToken = await signAccessToken({ sub: packEngId, orgId, role: 'PACK_ENG', username: 'pack_eng' }, env.JWT_SECRET);
+      const opToken = await signAccessToken({ sub: operatorId, orgId, role: 'OPERATOR', username: 'operator' }, env.JWT_SECRET);
+
+      // Admin creates a Trumpchi order
+      const createTrumpchi = await app.inject({
+        method: 'POST',
+        url: '/api/v1/orders',
+        headers: { authorization: `Bearer ${adminToken}` },
+        payload: {
+          orderNo: 'KD-TRUMPCHI-01',
+          brandCode: 'GAC_TRUMPCHI',
+          kdMode: 'CKD',
+          destCountry: 'SA',
+          vehicleModel: 'GS3',
+          setQty: 30,
+          etdDate: '2026-12-30',
+        },
+      });
+      expect(createTrumpchi.statusCode).toBe(201);
+      const trumpchiOrderId = createTrumpchi.json().order.id;
+
+      // Aion-only planner cannot query, create, or edit Trumpchi orders
+      expect(
+        (
+          await app.inject({
+            method: 'GET',
+            url: '/api/v1/orders?brandCode=GAC_TRUMPCHI',
+            headers: { authorization: `Bearer ${aionToken}` },
+          })
+        ).statusCode,
+      ).toBe(403);
+
+      expect(
+        (
+          await app.inject({
+            method: 'POST',
+            url: '/api/v1/orders',
+            headers: { authorization: `Bearer ${aionToken}` },
+            payload: {
+              orderNo: 'KD-TRUMPCHI-02',
+              brandCode: 'GAC_TRUMPCHI',
+              kdMode: 'SKD',
+              destCountry: 'TH',
+              vehicleModel: 'GS8',
+              setQty: 30,
+              etdDate: '2026-12-30',
+            },
+          })
+        ).statusCode,
+      ).toBe(403);
+
+      expect(
+        (
+          await app.inject({
+            method: 'PUT',
+            url: `/api/v1/orders/${trumpchiOrderId}`,
+            headers: { authorization: `Bearer ${aionToken}` },
+            payload: { setQty: 60, expectedVersion: 1 },
+          })
+        ).statusCode,
+      ).toBe(403);
+
+      // Aion planner creates Aion order + unit, then tests optimistic lock 409
+      const createAion = await app.inject({
+        method: 'POST',
+        url: '/api/v1/orders',
+        headers: { authorization: `Bearer ${aionToken}` },
+        payload: {
+          orderNo: 'KD-AION-01',
+          brandCode: 'GAC_AION',
+          kdMode: 'SKD',
+          destCountry: 'TH',
+          vehicleModel: 'AION Y Plus',
+          setQty: 60,
+          etdDate: '2026-12-28',
+          units: [
+            {
+              unitCode: 'PLT-A1',
+              unitName: '电驱托盘',
+              lengthMm: 1200,
+              widthMm: 1000,
+              heightMm: 900,
+              grossWeightKg: 750,
+              bearingLevel: 'A',
+            },
+          ],
+        },
+      });
+      expect(createAion.statusCode).toBe(201);
+      const aionOrderId = createAion.json().order.id;
+      const aionUnitId = createAion.json().units[0].id;
+
+      const updOrder = await app.inject({
+        method: 'PUT',
+        url: `/api/v1/orders/${aionOrderId}`,
+        headers: { authorization: `Bearer ${aionToken}` },
+        payload: { setQty: 30, expectedVersion: 1 },
+      });
+      expect(updOrder.statusCode).toBe(200);
+      expect(updOrder.json().order.version).toBe(2);
+
+      const staleOrder = await app.inject({
+        method: 'PUT',
+        url: `/api/v1/orders/${aionOrderId}`,
+        headers: { authorization: `Bearer ${aionToken}` },
+        payload: { setQty: 45, expectedVersion: 1 },
+      });
+      expect(staleOrder.statusCode).toBe(409);
+
+      const updUnit = await app.inject({
+        method: 'PUT',
+        url: `/api/v1/units/${aionUnitId}`,
+        headers: { authorization: `Bearer ${aionToken}` },
+        payload: { bearingLevel: 'B', bearingSource: 'MANUAL', isHazmat: true, expectedVersion: 1 },
+      });
+      expect(updUnit.statusCode).toBe(200);
+      expect(updUnit.json().unit.version).toBe(2);
+
+      // PACK_ENG can edit master data & rules, cannot create orders
+      expect(
+        (
+          await app.inject({
+            method: 'PUT',
+            url: '/api/v1/master-data/rules',
+            headers: { authorization: `Bearer ${packToken}` },
+            payload: { loadingRule: { defaultGapMm: 25 }, expectedVersion: 1 },
+          })
+        ).statusCode,
+      ).toBe(200);
+      expect(
+        (
+          await app.inject({
+            method: 'POST',
+            url: '/api/v1/orders',
+            headers: { authorization: `Bearer ${packToken}` },
+            payload: {
+              orderNo: 'KD-PACK-FORBID',
+              brandCode: 'GAC_AION',
+              kdMode: 'SKD',
+              destCountry: 'TH',
+              vehicleModel: 'AION Y',
+              setQty: 30,
+              etdDate: '2026-12-30',
+            },
+          })
+        ).statusCode,
+      ).toBe(403);
+
+      // OPERATOR can read authorized orders & master data, blocked from all writes
+      expect(
+        (
+          await app.inject({
+            method: 'GET',
+            url: '/api/v1/orders',
+            headers: { authorization: `Bearer ${opToken}` },
+          })
+        ).json().orders.every((o: { brandCode: string }) => o.brandCode === 'GAC_AION'),
+      ).toBe(true);
+      expect(
+        (
+          await app.inject({
+            method: 'PUT',
+            url: '/api/v1/master-data/rules',
+            headers: { authorization: `Bearer ${opToken}` },
+            payload: { loadingRule: { defaultGapMm: 30 }, expectedVersion: 2 },
+          })
+        ).statusCode,
+      ).toBe(403);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('imports CSV via multipart and enforces dynamic maxCsvRows and maxCsvFileMb thresholds', async () => {
+    const env = loadEnv({ NODE_ENV: 'test' });
+    const { pool, thresholds } = createOrderMasterPool(orgId, users);
+    const app = await buildApp({ env, pool, logger: false });
+
+    try {
+      const aionToken = await signAccessToken(
+        { sub: aionPlannerId, orgId, role: 'LOAD_PLANNER', username: 'planner_aion' },
+        env.JWT_SECRET,
+      );
+
+      const tplRes = await app.inject({
+        method: 'GET',
+        url: '/api/v1/orders/import-template',
+        headers: { authorization: `Bearer ${aionToken}` },
+      });
+      expect(tplRes.statusCode).toBe(200);
+      expect(tplRes.headers['content-type']).toContain('text/csv');
+
+      const validCsv = [
+        'order_no,brand_code,kd_mode,dest_country,dest_country_name,shipping_line,vehicle_model,set_qty,etd_date,unit_code,unit_name,part_summary,length_mm,width_mm,height_mm,gross_weight_kg,bearing_level',
+        'KD-IMP-01,GAC_AION,SKD,TH,泰国,东南亚线,AION Y,30,2026-12-29,PLT-01,电驱托盘,电驱×30,1200,1000,900,800,A',
+        'KD-IMP-01,GAC_AION,SKD,TH,泰国,东南亚线,AION Y,30,2026-12-29,PLT-02,电池箱,电池×30,1100,900,800,600,B',
+      ].join('\n');
+
+      const okMultipart = buildMultipartCsv('orders.csv', validCsv);
+      const okRes = await app.inject({
+        method: 'POST',
+        url: '/api/v1/orders/import-csv',
+        headers: { authorization: `Bearer ${aionToken}`, ...okMultipart.headers },
+        payload: okMultipart.payload,
+      });
+      expect(okRes.statusCode).toBe(201);
+      expect(okRes.json()).toMatchObject({ importedOrders: 1, importedUnits: 2 });
+
+      // Lower maxCsvRows dynamically -> blocked with 400
+      thresholds.max_csv_rows = 1;
+      const rowsErrMultipart = buildMultipartCsv('orders.csv', validCsv);
+      const rowsErrRes = await app.inject({
+        method: 'POST',
+        url: '/api/v1/orders/import-csv',
+        headers: { authorization: `Bearer ${aionToken}`, ...rowsErrMultipart.headers },
+        payload: rowsErrMultipart.payload,
+      });
+      expect(rowsErrRes.statusCode).toBe(400);
+      expect(rowsErrRes.json().error.code).toBe('CSV_ROWS_EXCEEDED');
+
+      // Lower maxCsvFileMb & upload >1MB -> blocked with 413
+      thresholds.max_csv_rows = 1000;
+      thresholds.max_csv_file_mb = 1;
+      const bigCsv = validCsv + '\n' + 'KD-IMP-01,GAC_AION,SKD,TH,泰国,东南亚线,AION Y,30,2026-12-29,PLT-03,大托盘,' + 'X'.repeat(1_100_000) + ',1200,1000,900,800,A';
+      const bigMultipart = buildMultipartCsv('big.csv', bigCsv);
+      const bigRes = await app.inject({
+        method: 'POST',
+        url: '/api/v1/orders/import-csv',
+        headers: { authorization: `Bearer ${aionToken}`, ...bigMultipart.headers },
+        payload: bigMultipart.payload,
+      });
+      expect(bigRes.statusCode).toBe(413);
+      expect(bigRes.json().error.code).toBe('CSV_FILE_TOO_LARGE');
+    } finally {
+      await app.close();
+    }
+  });
+});
