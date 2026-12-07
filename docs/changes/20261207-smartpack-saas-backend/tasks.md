@@ -146,7 +146,7 @@
 ---
 
 ## Slice 8：Docker Compose 一键私有化部署套件与端到端实库 RLS 验收
-- [ ] **状态**：待开始
+- [x] **状态**：已完成
 - **本片目标**：升级 `deploy/` 套件支持 `docker compose up -d` 一键拉起前端 Nginx（含 `/api/` 反向代理）+ TS 后端 + PostgreSQL（含非超级用户 `smartpack_app` RLS 初始化），并执行针对真实 PostgreSQL 的 RLS 跨租户拦截与 5 大提案验收场景端到端回归。
 - **允许改动文件**：
   - `deploy/{Dockerfile.web,Dockerfile.api,docker-compose.yml,nginx.conf,postgres-init.sql,.env.example,deploy.sh}`

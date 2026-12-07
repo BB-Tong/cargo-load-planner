@@ -1,98 +1,87 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-PORT="${PORT:-8080}"
-CONTAINER_NAME="${CONTAINER_NAME:-smartpack-demo}"
-NGINX_IMAGE="${NGINX_IMAGE:-nginx:alpine}"
-
 APP_DIR="$(cd "$(dirname "$0")" && pwd)"
-
-if [[ ! -f "${APP_DIR}/dist/index.html" ]]; then
-  echo "Error: ${APP_DIR}/dist/index.html not found." >&2
-  exit 1
-fi
-
-if [[ ! -f "${APP_DIR}/nginx.conf" ]]; then
-  echo "Error: ${APP_DIR}/nginx.conf not found." >&2
-  exit 1
-fi
-
-chmod -R a+rX "${APP_DIR}/dist"
-chmod a+r "${APP_DIR}/nginx.conf"
-
-MOUNT_OPT="ro"
-if command -v getenforce >/dev/null 2>&1; then
-  if [[ "$(getenforce 2>/dev/null || true)" == "Enforcing" ]]; then
-    MOUNT_OPT="ro,Z"
-  fi
-fi
+ENV_FILE="${APP_DIR}/.env"
+ENV_EXAMPLE="${APP_DIR}/.env.example"
+COMPOSE_FILE="${APP_DIR}/docker-compose.yml"
 
 if ! command -v docker >/dev/null 2>&1; then
   echo "Error: docker command not found on this host." >&2
-  echo "Fallback (zero-Docker): cd \"${APP_DIR}/dist\" && nohup python3 -m http.server ${PORT} --bind 0.0.0.0 >/tmp/smartpack-demo.log 2>&1 &" >&2
+  exit 1
+fi
+
+if ! docker compose version >/dev/null 2>&1; then
+  echo "Error: docker compose plugin is required." >&2
   exit 1
 fi
 
 if ! docker info >/dev/null 2>&1; then
-  echo "Error: cannot access Docker daemon. Try running with sudo: sudo ./deploy.sh" >&2
+  echo "Error: cannot access Docker daemon. Try running with sudo or check docker service." >&2
   exit 1
 fi
 
-if ! docker image inspect "$NGINX_IMAGE" >/dev/null 2>&1; then
-  echo "Image ${NGINX_IMAGE} not found locally, pulling..."
-  if ! docker pull "$NGINX_IMAGE"; then
-    echo "" >&2
-    echo "Error: failed to pull ${NGINX_IMAGE}." >&2
-    echo "Available local nginx images:" >&2
-    docker images --format '{{.Repository}}:{{.Tag}}' | grep -i nginx || echo "  (none)" >&2
-    echo "" >&2
-    echo "Retry with a local image: NGINX_IMAGE=<local_image> ./deploy.sh" >&2
-    echo "Or zero-Docker fallback: cd \"${APP_DIR}/dist\" && nohup python3 -m http.server ${PORT} --bind 0.0.0.0 >/tmp/smartpack-demo.log 2>&1 &" >&2
+if [[ ! -f "${ENV_FILE}" ]]; then
+  if [[ ! -f "${ENV_EXAMPLE}" ]]; then
+    echo "Error: ${ENV_EXAMPLE} not found." >&2
     exit 1
   fi
-fi
+  cp "${ENV_EXAMPLE}" "${ENV_FILE}"
 
-docker rm -f "$CONTAINER_NAME" >/dev/null 2>&1 || true
-
-if command -v ss >/dev/null 2>&1; then
-  if ss -ltn | awk '{print $4}' | grep -qE "(^|:)${PORT}$"; then
-    echo "Error: port ${PORT} is already in use on this host." >&2
-    echo "Run with another port: PORT=8088 ./deploy.sh" >&2
-    exit 1
-  fi
-fi
-
-docker run -d \
-  --name "$CONTAINER_NAME" \
-  --restart unless-stopped \
-  -p "${PORT}:80" \
-  -v "${APP_DIR}/dist:/usr/share/nginx/html:${MOUNT_OPT}" \
-  -v "${APP_DIR}/nginx.conf:/etc/nginx/conf.d/default.conf:${MOUNT_OPT}" \
-  "$NGINX_IMAGE" >/dev/null
-
-sleep 1
-
-echo "Container status:"
-docker ps --filter "name=^/${CONTAINER_NAME}$" --format "table {{.Names}}\t{{.Image}}\t{{.Status}}\t{{.Ports}}"
-
-if command -v curl >/dev/null 2>&1; then
-  if curl -fsS "http://127.0.0.1:${PORT}/healthz" >/dev/null; then
-    STATUS_CODE="$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:${PORT}/")"
-    echo "Health check: /healthz ok, / HTTP ${STATUS_CODE}"
+  if command -v openssl >/dev/null 2>&1; then
+    GENERATED_SECRET="$(openssl rand -hex 24)"
   else
-    echo "Warning: local health check failed; inspect logs with: docker logs ${CONTAINER_NAME}" >&2
+    GENERATED_SECRET="$(LC_ALL=C tr -dc 'a-f0-9' </dev/urandom | head -c 48)"
   fi
+
+  TMP_ENV="${ENV_FILE}.tmp"
+  sed "s|^JWT_SECRET=.*|JWT_SECRET=${GENERATED_SECRET}|" "${ENV_FILE}" > "${TMP_ENV}"
+  mv "${TMP_ENV}" "${ENV_FILE}"
+  chmod 600 "${ENV_FILE}"
+  echo "Created ${ENV_FILE} from .env.example with a generated JWT_SECRET."
+  echo "Please review passwords in ${ENV_FILE} before exposing to production."
 fi
+
+# Read WEB_PORT & DEFAULT_ADMIN_USERNAME safely for summary output
+WEB_PORT="$(grep -E '^WEB_PORT=' "${ENV_FILE}" | tail -n 1 | cut -d '=' -f2- || echo "8080")"
+WEB_PORT="${WEB_PORT:-8080}"
+DEFAULT_ADMIN_USERNAME="$(grep -E '^DEFAULT_ADMIN_USERNAME=' "${ENV_FILE}" | tail -n 1 | cut -d '=' -f2- || echo "admin")"
+DEFAULT_ADMIN_USERNAME="${DEFAULT_ADMIN_USERNAME:-admin}"
+
+echo "Building and starting SmartPack KD full-stack containers..."
+docker compose --env-file "${ENV_FILE}" -f "${COMPOSE_FILE}" up -d --build
+
+echo "Waiting for web & api health checks on http://127.0.0.1:${WEB_PORT}..."
+READY=0
+if command -v curl >/dev/null 2>&1; then
+  for _ in $(seq 1 30); do
+    if curl -fsS "http://127.0.0.1:${WEB_PORT}/healthz" >/dev/null 2>&1 &&
+       curl -fsS "http://127.0.0.1:${WEB_PORT}/api/v1/health" >/dev/null 2>&1; then
+      READY=1
+      break
+    fi
+    sleep 2
+  done
+fi
+
+echo ""
+docker compose --env-file "${ENV_FILE}" -f "${COMPOSE_FILE}" ps
 
 HOST_IP="$(hostname -I 2>/dev/null | awk '{print $1}' || true)"
-HOST_IP="${HOST_IP:-<SERVER_IP>}"
+HOST_IP="${HOST_IP:-localhost}"
 
 echo ""
-echo "SmartPack KD Demo is live:"
-echo "  Main URL:   http://${HOST_IP}:${PORT}/"
-echo "  Legacy URL: http://${HOST_IP}:${PORT}/?mode=legacy"
+if [[ "${READY}" -eq 1 ]]; then
+  echo "SmartPack KD is live and healthy:"
+else
+  echo "SmartPack KD containers started (health check still warming up or curl unavailable):"
+fi
+echo "  URL:            http://${HOST_IP}:${WEB_PORT}/"
+echo "  API Health:     http://${HOST_IP}:${WEB_PORT}/api/v1/health"
+echo "  Initial Admin:  ${DEFAULT_ADMIN_USERNAME} (update default password on first login)"
 echo ""
 echo "Useful commands:"
-echo "  Logs:       docker logs -f ${CONTAINER_NAME}"
-echo "  Stop:       docker rm -f ${CONTAINER_NAME}"
-echo "  Other port: PORT=8088 ./deploy.sh"
+echo "  Status:         docker compose --env-file \"${ENV_FILE}\" -f \"${COMPOSE_FILE}\" ps"
+echo "  Logs:           docker compose --env-file \"${ENV_FILE}\" -f \"${COMPOSE_FILE}\" logs -f api web"
+echo "  Stop:           docker compose --env-file \"${ENV_FILE}\" -f \"${COMPOSE_FILE}\" down"
+echo "  DB Backup:      docker compose --env-file \"${ENV_FILE}\" -f \"${COMPOSE_FILE}\" exec -T postgres pg_dump -U smartpack_admin smartpack > smartpack-backup.sql"
