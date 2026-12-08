@@ -798,3 +798,704 @@ describe('masterData & orders routes (RBAC, brand isolation, optimistic lock, CS
     }
   });
 });
+
+interface Deferred<T = void> {
+  promise: Promise<T>;
+  resolve: (value: T) => void;
+  reject: (err: unknown) => void;
+}
+
+function createDeferred<T = void>(): Deferred<T> {
+  let resolve!: (value: T) => void;
+  let reject!: (err: unknown) => void;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+interface QueryHookContext {
+  connId: number;
+  sql: string;
+  values: unknown[];
+}
+
+interface TransactionalPoolHooks {
+  beforeQuery?: (ctx: QueryHookContext) => Promise<void> | void;
+  afterQuery?: (ctx: QueryHookContext) => Promise<void> | void;
+  onLockWait?: (connId: number, orderId: string) => void;
+}
+
+function createTransactionalOrdersPool(orgId: string, users: MockUser[]) {
+  const thresholds = {
+    max_pallets_per_solve: 300,
+    solve_timeout_sec: 30,
+    max_csv_file_mb: 5,
+    max_csv_rows: 1000,
+    max_plan_versions: 20,
+    version: 1,
+  };
+
+  const orders: Array<Record<string, unknown>> = [];
+  const items: Array<Record<string, unknown>> = [];
+  const units: Array<Record<string, unknown>> = [];
+  const plans: Array<{ id: string; organization_id: string; order_ids: string[] }> = [];
+
+  const hooks: TransactionalPoolHooks = {};
+  let nextConnId = 0;
+
+  interface LockEntry {
+    owner: number;
+    waiters: Array<() => void>;
+  }
+  const orderLocks = new Map<string, LockEntry>();
+
+  const acquireOrderLock = async (connId: number, orderId: string): Promise<void> => {
+    while (true) {
+      const entry = orderLocks.get(orderId);
+      if (!entry) {
+        orderLocks.set(orderId, { owner: connId, waiters: [] });
+        return;
+      }
+      if (entry.owner === connId) {
+        return;
+      }
+      hooks.onLockWait?.(connId, orderId);
+      await new Promise<void>((resolve) => {
+        entry.waiters.push(resolve);
+      });
+    }
+  };
+
+  const releaseAllLocks = (connId: number) => {
+    for (const [orderId, entry] of orderLocks.entries()) {
+      if (entry.owner === connId) {
+        const nextWaiter = entry.waiters.shift();
+        if (nextWaiter) {
+          // Clear current owner temporarily; woken waiter re-checks loop and acquires.
+          orderLocks.delete(orderId);
+          nextWaiter();
+          for (const w of entry.waiters) w();
+        } else {
+          orderLocks.delete(orderId);
+        }
+      }
+    }
+  };
+
+  const readOnlyQuery = async <T = Record<string, unknown>>(
+    sql: string,
+    values: unknown[] = [],
+  ): Promise<QueryResultLike<T>> => {
+    const q = sql.replace(/\s+/g, ' ').trim();
+    if (q.includes('FROM users WHERE id = $1 AND organization_id = $2')) {
+      const found = users.filter((u) => u.id === values[0] && u.organization_id === values[1]);
+      return { rows: found as unknown as T[], rowCount: found.length };
+    }
+    if (q.includes('FROM system_thresholds WHERE organization_id = $1')) {
+      return { rows: [thresholds] as unknown as T[], rowCount: 1 };
+    }
+    throw new Error(`Unhandled pool.query in transactional mock: ${q}`);
+  };
+
+  const pool: DbPool = {
+    query: readOnlyQuery,
+    async connect(): Promise<DbClient> {
+      const connId = ++nextConnId;
+      let stagedOrders: Array<Record<string, unknown>> = [];
+      let stagedItems: Array<Record<string, unknown>> = [];
+      let stagedUnits: Array<Record<string, unknown>> = [];
+      const stagedOrderUpdates = new Map<string, Record<string, unknown>>();
+
+      const resetTx = () => {
+        stagedOrders = [];
+        stagedItems = [];
+        stagedUnits = [];
+        stagedOrderUpdates.clear();
+        releaseAllLocks(connId);
+      };
+
+      const visibleOrders = () =>
+        orders
+          .map((o) => stagedOrderUpdates.get(String(o.id)) ?? o)
+          .concat(stagedOrders);
+
+      return {
+        async query<T = Record<string, unknown>>(
+          sql: string,
+          values: unknown[] = [],
+        ): Promise<QueryResultLike<T>> {
+          const q = sql.replace(/\s+/g, ' ').trim();
+          await hooks.beforeQuery?.({ connId, sql: q, values });
+
+          let result: QueryResultLike<T>;
+
+          if (q === 'BEGIN' || q.startsWith("SELECT set_config('app.current_org_id'")) {
+            result = { rows: [], rowCount: 0 };
+          } else if (q === 'COMMIT') {
+            for (const [id, updatedRow] of stagedOrderUpdates.entries()) {
+              const idx = orders.findIndex((o) => o.id === id);
+              if (idx !== -1) orders[idx] = updatedRow;
+            }
+            orders.push(...stagedOrders);
+            units.push(...stagedUnits);
+            items.push(...stagedItems);
+            resetTx();
+            result = { rows: [], rowCount: 0 };
+          } else if (q === 'ROLLBACK') {
+            resetTx();
+            result = { rows: [], rowCount: 0 };
+          } else if (q.includes('FROM users WHERE id = $1 AND organization_id = $2')) {
+            const found = users.filter((u) => u.id === values[0] && u.organization_id === values[1]);
+            result = { rows: found as unknown as T[], rowCount: found.length };
+          } else if (q.includes('FROM system_thresholds WHERE organization_id = $1')) {
+            result = { rows: [thresholds] as unknown as T[], rowCount: 1 };
+          } else if (q.includes('FROM kd_orders WHERE id = $1 AND organization_id = $2')) {
+            const targetId = String(values[0]);
+            if (/\bFOR UPDATE\b/i.test(q)) {
+              if (orders.some((o) => o.id === targetId)) {
+                await acquireOrderLock(connId, targetId);
+              }
+            }
+            const found = visibleOrders()
+              .filter((o) => o.id === targetId && o.organization_id === orgId)
+              .map((o) => ({ ...o }));
+            result = { rows: found as T[], rowCount: found.length };
+          } else if (q.startsWith('SELECT id, brand_code FROM kd_orders WHERE organization_id = $1 AND order_no = $2')) {
+            const targetOrderNo = String(values[1]);
+            if (/\bFOR UPDATE\b/i.test(q)) {
+              const committed = orders.find((o) => o.order_no === targetOrderNo);
+              if (committed) {
+                await acquireOrderLock(connId, String(committed.id));
+              }
+            }
+            const found = visibleOrders()
+              .filter((o) => o.order_no === targetOrderNo)
+              .map((o) => ({ ...o }));
+            result = { rows: found as T[], rowCount: found.length };
+          } else if (q.includes('SELECT EXISTS (SELECT 1 FROM kd_order_items WHERE organization_id = $1 AND order_id = $2)')) {
+            const exists = items.concat(stagedItems).some((i) => i.order_id === values[1]);
+            result = { rows: [{ exists }] as unknown as T[], rowCount: 1 };
+          } else if (q.includes('SELECT EXISTS (SELECT 1 FROM loading_units WHERE organization_id = $1 AND order_id = $2)')) {
+            const exists = units.concat(stagedUnits).some((u) => u.order_id === values[1]);
+            result = { rows: [{ exists }] as unknown as T[], rowCount: 1 };
+          } else if (q.includes('SELECT EXISTS (SELECT 1 FROM loading_plans WHERE organization_id = $1 AND $2 = ANY(order_ids))')) {
+            const exists = plans.some((p) => p.order_ids.includes(String(values[1])));
+            result = { rows: [{ exists }] as unknown as T[], rowCount: 1 };
+          } else if (q.startsWith('INSERT INTO kd_orders')) {
+            const orderNo = String(values[2]);
+            if (visibleOrders().some((o) => o.order_no === orderNo)) {
+              throw Object.assign(new Error('dup order'), { code: '23505' });
+            }
+            const row: Record<string, unknown> = {
+              id: values[0],
+              organization_id: values[1],
+              order_no: orderNo,
+              order_batch_no: values[3],
+              prod_batch_no: values[4],
+              ship_batch_no: values[5],
+              brand_code: values[6],
+              kd_mode: values[7],
+              dest_country: values[8],
+              dest_country_name: values[9],
+              shipping_line: values[10],
+              vehicle_model: values[11],
+              set_qty: values[12],
+              etd_date: values[13],
+              plan_status: 'UNPLANNED',
+              version: 1,
+            };
+            stagedOrders.push(row);
+            result = { rows: [{ ...row }] as T[], rowCount: 1 };
+          } else if (q.startsWith('UPDATE kd_orders SET order_batch_no = $1')) {
+            const targetId = String(values[12]);
+            const expectedVer = values[14];
+            await acquireOrderLock(connId, targetId);
+            const cur = visibleOrders().find((x) => x.id === targetId && x.version === expectedVer);
+            if (!cur) {
+              result = { rows: [], rowCount: 0 };
+            } else {
+              const updatedRow: Record<string, unknown> = {
+                ...cur,
+                order_batch_no: values[0],
+                prod_batch_no: values[1],
+                ship_batch_no: values[2],
+                brand_code: values[3],
+                kd_mode: values[4],
+                dest_country: values[5],
+                dest_country_name: values[6],
+                shipping_line: values[7],
+                vehicle_model: values[8],
+                set_qty: values[9],
+                etd_date: values[10],
+                version: Number(cur.version) + 1,
+              };
+              stagedOrderUpdates.set(targetId, updatedRow);
+              result = { rows: [{ ...updatedRow }] as T[], rowCount: 1 };
+            }
+          } else if (q.startsWith('INSERT INTO loading_units')) {
+            const row: Record<string, unknown> = {
+              id: values[0],
+              organization_id: values[1],
+              order_id: values[2],
+              order_no: values[3],
+              brand_code: values[4],
+              unit_code: values[5],
+              unit_name: values[6],
+              part_summary: values[7],
+              length_mm: values[8],
+              width_mm: values[9],
+              height_mm: values[10],
+              gross_weight_kg: values[11],
+              bearing_level: values[12],
+              bearing_source: values[13],
+              max_load_on_top_kg: values.length > 20 ? values[14] : null,
+              allow_yaw_90: values.length > 20 ? values[15] : values[13],
+              allow_side_lying: values.length > 20 ? values[16] : values[14],
+              load_priority: 1,
+              is_hazmat: values.length > 20 ? values[18] : values[15],
+              hazmat_class: values.length > 20 ? values[19] : values[16],
+              un_number: null,
+              is_irregular: false,
+              plan_status: 'UNPLANNED',
+              current_plan_id: null,
+              current_container_id: null,
+              version: 1,
+            };
+            stagedUnits.push(row);
+            result = { rows: [{ ...row }] as T[], rowCount: 1 };
+          } else if (q.startsWith('SELECT COUNT(*) AS cnt FROM kd_order_items')) {
+            const cnt = items.concat(stagedItems).filter((i) => i.order_id === values[0]).length;
+            result = { rows: [{ cnt }] as unknown as T[], rowCount: 1 };
+          } else if (q.startsWith('INSERT INTO kd_order_items')) {
+            const row: Record<string, unknown> = {
+              id: values[0],
+              organization_id: values[1],
+              order_id: values[2],
+              brand_code: values[3],
+              line_no: values[4],
+              part_no: values[5],
+              part_name: values[6],
+              req_qty: 1,
+              packed_qty: 1,
+              pallet_no: values[7],
+              loading_unit_id: values[8],
+              with_rack_flag: false,
+              bearing_level: values[9],
+              is_hazmat: values[10],
+              hazmat_class: values[11],
+              plan_status: 'UNPLANNED',
+            };
+            stagedItems.push(row);
+            result = { rows: [{ ...row }] as T[], rowCount: 1 };
+          } else if (q.startsWith('INSERT INTO audit_logs')) {
+            result = { rows: [], rowCount: 1 };
+          } else {
+            throw new Error(`Unhandled query in transactional orders test mock: ${q}`);
+          }
+
+          await hooks.afterQuery?.({ connId, sql: q, values });
+          return result;
+        },
+        release() {
+          resetTx();
+        },
+      };
+    },
+  };
+
+  return { pool, orders, items, units, hooks };
+}
+
+describe('concurrent order brand change vs child writes (P0 #3)', () => {
+  const orgId = '11111111-1111-4111-8111-111111111111';
+  const adminId = '22222222-2222-4222-8222-222222222222';
+  const aionPlannerId = '33333333-3333-4333-8333-333333333333';
+
+  const users: MockUser[] = [
+    {
+      id: adminId,
+      organization_id: orgId,
+      username: 'admin',
+      display_name: '管理员',
+      role_code: 'BIZ_ADMIN',
+      allowed_brands: ['GAC_AION', 'GAC_TRUMPCHI'],
+      status: 'ACTIVE',
+      must_change_password: false,
+    },
+    {
+      id: aionPlannerId,
+      organization_id: orgId,
+      username: 'planner_aion',
+      display_name: '埃安计划员',
+      role_code: 'LOAD_PLANNER',
+      allowed_brands: ['GAC_AION'],
+      status: 'ACTIVE',
+      must_change_password: false,
+    },
+  ];
+
+  async function seedEmptyAionOrder(
+    app: Awaited<ReturnType<typeof buildApp>>,
+    adminToken: string,
+    orderNo: string,
+  ): Promise<string> {
+    const res = await app.inject({
+      method: 'POST',
+      url: '/api/v1/orders',
+      headers: { authorization: `Bearer ${adminToken}` },
+      payload: {
+        orderNo,
+        brandCode: 'GAC_AION',
+        kdMode: 'SKD',
+        destCountry: 'TH',
+        vehicleModel: 'AION Y',
+        setQty: 20,
+        etdDate: '2026-12-30',
+      },
+    });
+    expect(res.statusCode).toBe(201);
+    return res.json().order.id as string;
+  }
+
+  it('rejects brand change with 409 when manual unit append commits first', async () => {
+    const env = loadEnv({ NODE_ENV: 'test' });
+    const { pool, orders, units, items, hooks } = createTransactionalOrdersPool(orgId, users);
+    const app = await buildApp({ env, pool, logger: false });
+
+    const appendReadDone = createDeferred();
+    const allowAppendContinue = createDeferred();
+    const brandBlockedOnLock = createDeferred();
+    const brandBeforeUpdate = createDeferred();
+    const allowBrandUpdate = createDeferred();
+
+    try {
+      const adminToken = await signAccessToken({ sub: adminId, orgId, role: 'BIZ_ADMIN', username: 'admin' }, env.JWT_SECRET);
+      const aionToken = await signAccessToken({ sub: aionPlannerId, orgId, role: 'LOAD_PLANNER', username: 'planner_aion' }, env.JWT_SECRET);
+      const orderId = await seedEmptyAionOrder(app, adminToken, 'KD-CONC-UNIT-01');
+
+      let appendConnId: number | null = null;
+      hooks.afterQuery = async ({ connId, sql }) => {
+        if (appendConnId === null && sql.startsWith('SELECT id, order_no, brand_code FROM kd_orders WHERE id = $1 AND organization_id = $2')) {
+          appendConnId = connId;
+          appendReadDone.resolve();
+          await allowAppendContinue.promise;
+        }
+      };
+      hooks.beforeQuery = async ({ connId, sql }) => {
+        if (appendConnId !== null && connId !== appendConnId && sql.startsWith('UPDATE kd_orders SET')) {
+          brandBeforeUpdate.resolve();
+          await allowBrandUpdate.promise;
+        }
+      };
+      hooks.onLockWait = (connId, lockedOrderId) => {
+        if (appendConnId !== null && connId !== appendConnId && lockedOrderId === orderId) {
+          brandBlockedOnLock.resolve();
+        }
+      };
+
+      const appendPromise = app.inject({
+        method: 'POST',
+        url: `/api/v1/orders/${encodeURIComponent(orderId)}/units`,
+        headers: { authorization: `Bearer ${aionToken}` },
+        payload: {
+          unitCode: 'PLT-CONC-1',
+          unitName: '并发新增托盘',
+          lengthMm: 1200,
+          widthMm: 1000,
+          heightMm: 900,
+          grossWeightKg: 650,
+          bearingLevel: 'A',
+        },
+      });
+
+      await appendReadDone.promise;
+
+      const brandChangePromise = app.inject({
+        method: 'PUT',
+        url: `/api/v1/orders/${encodeURIComponent(orderId)}`,
+        headers: { authorization: `Bearer ${adminToken}` },
+        payload: { brandCode: 'GAC_TRUMPCHI', expectedVersion: 1 },
+      });
+
+      await Promise.race([brandBlockedOnLock.promise, brandBeforeUpdate.promise]);
+      allowAppendContinue.resolve();
+      const appendRes = await appendPromise;
+      allowBrandUpdate.resolve();
+      const brandRes = await brandChangePromise;
+
+      expect(appendRes.statusCode).toBe(201);
+      expect(brandRes.statusCode).toBe(409);
+      expect(brandRes.json().error.code).toBe('ORDER_BRAND_CHANGE_FORBIDDEN');
+
+      expect(orders).toHaveLength(1);
+      expect(orders[0].brand_code).toBe('GAC_AION');
+      expect(orders[0].version).toBe(1);
+      expect(units).toHaveLength(1);
+      expect(units[0].brand_code).toBe('GAC_AION');
+      expect(items).toHaveLength(1);
+      expect(items[0].brand_code).toBe('GAC_AION');
+    } finally {
+      allowAppendContinue.resolve();
+      allowBrandUpdate.resolve();
+      await app.close();
+    }
+  });
+
+  it('rejects manual unit append from old-brand planner with 403 when brand change commits first', async () => {
+    const env = loadEnv({ NODE_ENV: 'test' });
+    const { pool, orders, units, items, hooks } = createTransactionalOrdersPool(orgId, users);
+    const app = await buildApp({ env, pool, logger: false });
+
+    const brandReadDone = createDeferred();
+    const allowBrandContinue = createDeferred();
+    const appendBlockedOnLock = createDeferred();
+    const appendBeforeInsert = createDeferred();
+    const allowAppendInsert = createDeferred();
+
+    try {
+      const adminToken = await signAccessToken({ sub: adminId, orgId, role: 'BIZ_ADMIN', username: 'admin' }, env.JWT_SECRET);
+      const aionToken = await signAccessToken({ sub: aionPlannerId, orgId, role: 'LOAD_PLANNER', username: 'planner_aion' }, env.JWT_SECRET);
+      const orderId = await seedEmptyAionOrder(app, adminToken, 'KD-CONC-UNIT-02');
+
+      let brandConnId: number | null = null;
+      hooks.afterQuery = async ({ connId, sql }) => {
+        if (brandConnId === null && sql.includes('order_batch_no') && sql.includes('FROM kd_orders WHERE id = $1 AND organization_id = $2')) {
+          brandConnId = connId;
+          brandReadDone.resolve();
+          await allowBrandContinue.promise;
+        }
+      };
+      hooks.beforeQuery = async ({ connId, sql }) => {
+        if (brandConnId !== null && connId !== brandConnId && sql.startsWith('INSERT INTO loading_units')) {
+          appendBeforeInsert.resolve();
+          await allowAppendInsert.promise;
+        }
+      };
+      hooks.onLockWait = (connId, lockedOrderId) => {
+        if (brandConnId !== null && connId !== brandConnId && lockedOrderId === orderId) {
+          appendBlockedOnLock.resolve();
+        }
+      };
+
+      const brandChangePromise = app.inject({
+        method: 'PUT',
+        url: `/api/v1/orders/${encodeURIComponent(orderId)}`,
+        headers: { authorization: `Bearer ${adminToken}` },
+        payload: { brandCode: 'GAC_TRUMPCHI', expectedVersion: 1 },
+      });
+
+      await brandReadDone.promise;
+
+      const appendPromise = app.inject({
+        method: 'POST',
+        url: `/api/v1/orders/${encodeURIComponent(orderId)}/units`,
+        headers: { authorization: `Bearer ${aionToken}` },
+        payload: {
+          unitCode: 'PLT-CONC-2',
+          unitName: '旧品牌越权托盘',
+          lengthMm: 1200,
+          widthMm: 1000,
+          heightMm: 900,
+          grossWeightKg: 650,
+          bearingLevel: 'A',
+        },
+      });
+
+      await Promise.race([appendBlockedOnLock.promise, appendBeforeInsert.promise]);
+      allowBrandContinue.resolve();
+      const brandRes = await brandChangePromise;
+      allowAppendInsert.resolve();
+      const appendRes = await appendPromise;
+
+      expect(brandRes.statusCode).toBe(200);
+      expect(brandRes.json().order.brandCode).toBe('GAC_TRUMPCHI');
+      expect(appendRes.statusCode).toBe(403);
+      expect(appendRes.json().error.code).toBe('FORBIDDEN_BRAND');
+
+      expect(orders).toHaveLength(1);
+      expect(orders[0].brand_code).toBe('GAC_TRUMPCHI');
+      expect(orders[0].version).toBe(2);
+      expect(units).toHaveLength(0);
+      expect(items).toHaveLength(0);
+    } finally {
+      allowBrandContinue.resolve();
+      allowAppendInsert.resolve();
+      await app.close();
+    }
+  });
+
+  it('rejects brand change with 409 when CSV append to existing order commits first', async () => {
+    const env = loadEnv({ NODE_ENV: 'test' });
+    const { pool, orders, units, items, hooks } = createTransactionalOrdersPool(orgId, users);
+    const app = await buildApp({ env, pool, logger: false });
+
+    const csvReadDone = createDeferred();
+    const allowCsvContinue = createDeferred();
+    const brandBlockedOnLock = createDeferred();
+    const brandBeforeUpdate = createDeferred();
+    const allowBrandUpdate = createDeferred();
+
+    try {
+      const adminToken = await signAccessToken({ sub: adminId, orgId, role: 'BIZ_ADMIN', username: 'admin' }, env.JWT_SECRET);
+      const aionToken = await signAccessToken({ sub: aionPlannerId, orgId, role: 'LOAD_PLANNER', username: 'planner_aion' }, env.JWT_SECRET);
+      const orderId = await seedEmptyAionOrder(app, adminToken, 'KD-CONC-CSV-01');
+
+      let csvConnId: number | null = null;
+      hooks.afterQuery = async ({ connId, sql }) => {
+        if (csvConnId === null && sql.startsWith('SELECT id, brand_code FROM kd_orders WHERE organization_id = $1 AND order_no = $2')) {
+          csvConnId = connId;
+          csvReadDone.resolve();
+          await allowCsvContinue.promise;
+        }
+      };
+      hooks.beforeQuery = async ({ connId, sql }) => {
+        if (csvConnId !== null && connId !== csvConnId && sql.startsWith('UPDATE kd_orders SET')) {
+          brandBeforeUpdate.resolve();
+          await allowBrandUpdate.promise;
+        }
+      };
+      hooks.onLockWait = (connId, lockedOrderId) => {
+        if (csvConnId !== null && connId !== csvConnId && lockedOrderId === orderId) {
+          brandBlockedOnLock.resolve();
+        }
+      };
+
+      const csvText = [
+        'order_no,brand_code,kd_mode,dest_country,dest_country_name,shipping_line,vehicle_model,set_qty,etd_date,unit_code,unit_name,part_summary,length_mm,width_mm,height_mm,gross_weight_kg,bearing_level',
+        'KD-CONC-CSV-01,GAC_AION,SKD,TH,泰国,东南亚线,AION Y,20,2026-12-30,PLT-CSV-1,电驱托盘,电驱×20,1200,1000,900,700,A',
+        'KD-CONC-CSV-01,GAC_AION,SKD,TH,泰国,东南亚线,AION Y,20,2026-12-30,PLT-CSV-2,电池托盘,电池×20,1100,900,800,550,B',
+      ].join('\n');
+      const mp = buildMultipartCsv('append.csv', csvText);
+
+      const csvPromise = app.inject({
+        method: 'POST',
+        url: '/api/v1/orders/import-csv',
+        headers: { authorization: `Bearer ${aionToken}`, ...mp.headers },
+        payload: mp.payload,
+      });
+
+      await csvReadDone.promise;
+
+      const brandChangePromise = app.inject({
+        method: 'PUT',
+        url: `/api/v1/orders/${encodeURIComponent(orderId)}`,
+        headers: { authorization: `Bearer ${adminToken}` },
+        payload: { brandCode: 'GAC_TRUMPCHI', expectedVersion: 1 },
+      });
+
+      await Promise.race([brandBlockedOnLock.promise, brandBeforeUpdate.promise]);
+      allowCsvContinue.resolve();
+      const csvRes = await csvPromise;
+      allowBrandUpdate.resolve();
+      const brandRes = await brandChangePromise;
+
+      expect(csvRes.statusCode).toBe(201);
+      expect(csvRes.json()).toMatchObject({ importedOrders: 0, importedUnits: 2 });
+      expect(brandRes.statusCode).toBe(409);
+      expect(brandRes.json().error.code).toBe('ORDER_BRAND_CHANGE_FORBIDDEN');
+
+      expect(orders).toHaveLength(1);
+      expect(orders[0].brand_code).toBe('GAC_AION');
+      expect(orders[0].version).toBe(1);
+      expect(units).toHaveLength(2);
+      expect(units.every((u) => u.brand_code === 'GAC_AION')).toBe(true);
+      expect(items).toHaveLength(2);
+      expect(items.every((i) => i.brand_code === 'GAC_AION')).toBe(true);
+    } finally {
+      allowCsvContinue.resolve();
+      allowBrandUpdate.resolve();
+      await app.close();
+    }
+  });
+
+  it('rejects CSV append from old-brand planner with 403 and rolls back entire batch when brand change commits first', async () => {
+    const env = loadEnv({ NODE_ENV: 'test' });
+    const { pool, orders, units, items, hooks } = createTransactionalOrdersPool(orgId, users);
+    const app = await buildApp({ env, pool, logger: false });
+
+    const brandReadDone = createDeferred();
+    const allowBrandContinue = createDeferred();
+    const csvBlockedOnLock = createDeferred();
+    const csvBeforeTargetInsert = createDeferred();
+    const allowCsvTargetInsert = createDeferred();
+
+    try {
+      const adminToken = await signAccessToken({ sub: adminId, orgId, role: 'BIZ_ADMIN', username: 'admin' }, env.JWT_SECRET);
+      const aionToken = await signAccessToken({ sub: aionPlannerId, orgId, role: 'LOAD_PLANNER', username: 'planner_aion' }, env.JWT_SECRET);
+      const targetOrderId = await seedEmptyAionOrder(app, adminToken, 'KD-CSV-B-TARGET');
+
+      let brandConnId: number | null = null;
+      hooks.afterQuery = async ({ connId, sql }) => {
+        if (brandConnId === null && sql.includes('order_batch_no') && sql.includes('FROM kd_orders WHERE id = $1 AND organization_id = $2')) {
+          brandConnId = connId;
+          brandReadDone.resolve();
+          await allowBrandContinue.promise;
+        }
+      };
+      hooks.beforeQuery = async ({ connId, sql, values }) => {
+        if (
+          brandConnId !== null &&
+          connId !== brandConnId &&
+          sql.startsWith('INSERT INTO loading_units') &&
+          values[3] === 'KD-CSV-B-TARGET'
+        ) {
+          csvBeforeTargetInsert.resolve();
+          await allowCsvTargetInsert.promise;
+        }
+      };
+      hooks.onLockWait = (connId, lockedOrderId) => {
+        if (brandConnId !== null && connId !== brandConnId && lockedOrderId === targetOrderId) {
+          csvBlockedOnLock.resolve();
+        }
+      };
+
+      const brandChangePromise = app.inject({
+        method: 'PUT',
+        url: `/api/v1/orders/${encodeURIComponent(targetOrderId)}`,
+        headers: { authorization: `Bearer ${adminToken}` },
+        payload: { brandCode: 'GAC_TRUMPCHI', expectedVersion: 1 },
+      });
+
+      await brandReadDone.promise;
+
+      const csvText = [
+        'order_no,brand_code,kd_mode,dest_country,dest_country_name,shipping_line,vehicle_model,set_qty,etd_date,unit_code,unit_name,part_summary,length_mm,width_mm,height_mm,gross_weight_kg,bearing_level',
+        'KD-CSV-A-NEW,GAC_AION,SKD,TH,泰国,东南亚线,AION Y,10,2026-12-30,PLT-NEW-1,新订单托盘,新订单×10,1200,1000,900,600,A',
+        'KD-CSV-B-TARGET,GAC_AION,SKD,TH,泰国,东南亚线,AION Y,20,2026-12-30,PLT-TGT-1,目标订单托盘,目标×20,1200,1000,900,700,A',
+      ].join('\n');
+      const mp = buildMultipartCsv('multi.csv', csvText);
+
+      const csvPromise = app.inject({
+        method: 'POST',
+        url: '/api/v1/orders/import-csv',
+        headers: { authorization: `Bearer ${aionToken}`, ...mp.headers },
+        payload: mp.payload,
+      });
+
+      await Promise.race([csvBlockedOnLock.promise, csvBeforeTargetInsert.promise]);
+      allowBrandContinue.resolve();
+      const brandRes = await brandChangePromise;
+      allowCsvTargetInsert.resolve();
+      const csvRes = await csvPromise;
+
+      expect(brandRes.statusCode).toBe(200);
+      expect(brandRes.json().order.brandCode).toBe('GAC_TRUMPCHI');
+      expect(csvRes.statusCode).toBe(403);
+      expect(csvRes.json().error.code).toBe('FORBIDDEN_BRAND');
+
+      // Target order keeps GAC_TRUMPCHI & version 2; full CSV batch rolled back (no KD-CSV-A-NEW or units/items)
+      expect(orders).toHaveLength(1);
+      expect(orders[0].order_no).toBe('KD-CSV-B-TARGET');
+      expect(orders[0].brand_code).toBe('GAC_TRUMPCHI');
+      expect(orders[0].version).toBe(2);
+      expect(units).toHaveLength(0);
+      expect(items).toHaveLength(0);
+    } finally {
+      allowBrandContinue.resolve();
+      allowCsvTargetInsert.resolve();
+      await app.close();
+    }
+  });
+});

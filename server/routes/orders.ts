@@ -451,7 +451,7 @@ export function registerOrderRoutes(
           `SELECT id, order_no, order_batch_no, prod_batch_no, ship_batch_no,
                   brand_code, kd_mode, dest_country, dest_country_name, shipping_line,
                   vehicle_model, set_qty, etd_date, plan_status, version
-           FROM kd_orders WHERE id = $1 AND organization_id = $2`,
+           FROM kd_orders WHERE id = $1 AND organization_id = $2 FOR UPDATE`,
           [req.params.id, auth.organizationId],
         );
         const cur = curRes.rows[0];
@@ -467,20 +467,18 @@ export function registerOrderRoutes(
         }
 
         if (patch.brandCode && patch.brandCode !== cur.brand_code) {
-          const [hasItems, hasUnits, hasPlans] = await Promise.all([
-            client.query<{ exists: boolean }>(
-              'SELECT EXISTS (SELECT 1 FROM kd_order_items WHERE organization_id = $1 AND order_id = $2) AS exists',
-              [auth.organizationId, req.params.id],
-            ),
-            client.query<{ exists: boolean }>(
-              'SELECT EXISTS (SELECT 1 FROM loading_units WHERE organization_id = $1 AND order_id = $2) AS exists',
-              [auth.organizationId, req.params.id],
-            ),
-            client.query<{ exists: boolean }>(
-              'SELECT EXISTS (SELECT 1 FROM loading_plans WHERE organization_id = $1 AND $2 = ANY(order_ids)) AS exists',
-              [auth.organizationId, req.params.id],
-            ),
-          ]);
+          const hasItems = await client.query<{ exists: boolean }>(
+            'SELECT EXISTS (SELECT 1 FROM kd_order_items WHERE organization_id = $1 AND order_id = $2) AS exists',
+            [auth.organizationId, req.params.id],
+          );
+          const hasUnits = await client.query<{ exists: boolean }>(
+            'SELECT EXISTS (SELECT 1 FROM loading_units WHERE organization_id = $1 AND order_id = $2) AS exists',
+            [auth.organizationId, req.params.id],
+          );
+          const hasPlans = await client.query<{ exists: boolean }>(
+            'SELECT EXISTS (SELECT 1 FROM loading_plans WHERE organization_id = $1 AND $2 = ANY(order_ids)) AS exists',
+            [auth.organizationId, req.params.id],
+          );
           if (hasItems.rows[0]?.exists || hasUnits.rows[0]?.exists || hasPlans.rows[0]?.exists) {
             throw new AppHttpError(
               409,
@@ -549,7 +547,7 @@ export function registerOrderRoutes(
 
       const created = await withTenantTx(pool, auth.organizationId, async (client) => {
         const orderRes = await client.query<OrderRow>(
-          `SELECT id, order_no, brand_code FROM kd_orders WHERE id = $1 AND organization_id = $2`,
+          `SELECT id, order_no, brand_code FROM kd_orders WHERE id = $1 AND organization_id = $2 FOR UPDATE`,
           [req.params.id, auth.organizationId],
         );
         const order = orderRes.rows[0];
@@ -669,7 +667,8 @@ export function registerOrderRoutes(
            FROM loading_units u
            INNER JOIN kd_orders o
              ON o.id = u.order_id AND o.organization_id = u.organization_id
-           WHERE u.id = $1 AND u.organization_id = $2`,
+           WHERE u.id = $1 AND u.organization_id = $2
+           FOR UPDATE OF o`,
           [req.params.id, auth.organizationId],
         );
         const cur = curRes.rows[0];
@@ -789,26 +788,33 @@ export function registerOrderRoutes(
       let importedUnits = 0;
       const orderNos: string[] = [];
 
-      for (const ord of parsedOrders) {
+      const orderedParsedOrders = [...parsedOrders].sort((a, b) =>
+        a.orderNo < b.orderNo ? -1 : a.orderNo > b.orderNo ? 1 : 0,
+      );
+
+      for (const ord of orderedParsedOrders) {
         assertBrandAllowed(auth, ord.brandCode);
 
         const existingRes = await client.query<{ id: string; brand_code: ConcreteBrandCode }>(
-          'SELECT id, brand_code FROM kd_orders WHERE organization_id = $1 AND order_no = $2',
+          'SELECT id, brand_code FROM kd_orders WHERE organization_id = $1 AND order_no = $2 FOR UPDATE',
           [auth.organizationId, ord.orderNo],
         );
 
         let orderId: string;
+        let effectiveBrandCode: ConcreteBrandCode;
         if (existingRes.rows[0]) {
-          assertBrandAllowed(auth, existingRes.rows[0].brand_code);
-          if (existingRes.rows[0].brand_code !== ord.brandCode) {
+          effectiveBrandCode = existingRes.rows[0].brand_code;
+          assertBrandAllowed(auth, effectiveBrandCode);
+          if (effectiveBrandCode !== ord.brandCode) {
             throw new AppHttpError(
               400,
               'ORDER_BRAND_MISMATCH',
-              `订单 ${ord.orderNo} 已存在且品牌为 ${existingRes.rows[0].brand_code}，不能导入为 ${ord.brandCode}`,
+              `订单 ${ord.orderNo} 已存在且品牌为 ${effectiveBrandCode}，不能导入为 ${ord.brandCode}`,
             );
           }
           orderId = existingRes.rows[0].id;
         } else {
+          effectiveBrandCode = ord.brandCode;
           orderId = `${auth.organizationId}:ord-${crypto.randomUUID().slice(0, 8)}`;
           await client.query(
             `INSERT INTO kd_orders (
@@ -823,7 +829,7 @@ export function registerOrderRoutes(
               `OB-${ord.orderNo}`,
               `PB-${ord.orderNo}`,
               `SB-${ord.orderNo}`,
-              ord.brandCode,
+              effectiveBrandCode,
               ord.kdMode,
               ord.destCountry,
               ord.destCountryName,
@@ -856,7 +862,7 @@ export function registerOrderRoutes(
               auth.organizationId,
               orderId,
               ord.orderNo,
-              ord.brandCode,
+              effectiveBrandCode,
               u.unitCode,
               u.unitName,
               u.partSummary,
@@ -883,7 +889,7 @@ export function registerOrderRoutes(
               itemId,
               auth.organizationId,
               orderId,
-              ord.brandCode,
+              effectiveBrandCode,
               String((idx + 1) * 10),
               u.unitCode,
               u.unitName,
