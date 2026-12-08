@@ -1256,15 +1256,18 @@ describe('plans solver worker, 3D revalidation, versioning, rollback & RBAC', ()
       expect(dupRes.json().error.code).toBe('DUPLICATE_UNIT');
 
       // 3. Transfer a unit from c2 into c1 via repack-container -> must remove from c2 atomically
+      const c1BeforeIds = c1.placements.slice(0, Math.min(3, c1.placements.length)).map((p) => p.unitId);
+      const c2BeforeIds = c2.placements.map((p) => p.unitId);
       const transferredUnitId = c2.placements[0].unitId;
-      const c1BaseUnitIds = c1.placements.slice(0, Math.min(3, c1.placements.length)).map((p) => p.unitId);
+      const expectedC1Ids = new Set([...c1BeforeIds, transferredUnitId]);
+      const expectedC2Ids = new Set(c2BeforeIds.filter((id) => id !== transferredUnitId));
       const transferRes = await app.inject({
         method: 'POST',
         url: `/api/v1/plans/${plan.id}/repack-container`,
         headers: { authorization: `Bearer ${plannerToken}` },
         payload: {
           containerId: c1.id,
-          unitIds: [...c1BaseUnitIds, transferredUnitId],
+          unitIds: [...c1BeforeIds, transferredUnitId],
           expectedVersion: plan.version,
         },
       });
@@ -1272,6 +1275,8 @@ describe('plans solver worker, 3D revalidation, versioning, rollback & RBAC', ()
       const updatedPlan = transferRes.json().plan as LoadingPlanCandidate;
       const allPlacedIds = updatedPlan.containers.flatMap((c) => c.placements.map((p) => p.unitId));
       expect(new Set(allPlacedIds).size).toBe(allPlacedIds.length);
+      expect(new Set(updatedPlan.containers[0].placements.map((p) => p.unitId))).toEqual(expectedC1Ids);
+      expect(new Set(updatedPlan.containers[1].placements.map((p) => p.unitId))).toEqual(expectedC2Ids);
       expect(updatedPlan.containers[0].placements.some((p) => p.unitId === transferredUnitId)).toBe(true);
       expect(updatedPlan.containers[1].placements.some((p) => p.unitId === transferredUnitId)).toBe(false);
 
@@ -2028,6 +2033,129 @@ describe('plans solver worker, 3D revalidation, versioning, rollback & RBAC', ()
       });
       expect(activeCsvRes.statusCode).toBe(200);
       expect(activeCsvRes.headers['content-type']).toContain('text/csv');
+    } finally {
+      await app.close();
+    }
+  }, 20_000);
+
+  it('rejects cross-container repack with 422 when removing a support pallet drops remaining pallets from source container (R2-P0-5)', async () => {
+    const env = loadEnv({ NODE_ENV: 'test' });
+    const { pool, plans, units, readyOrder } = createPlansTestPool(users);
+    const runner: PackingRunner = createWorkerPackingRunner();
+    const app = await buildApp({ env, pool, logger: false, packingRunner: runner });
+
+    try {
+      const plannerToken = await signAccessToken(
+        { sub: plannerId, orgId, role: 'LOAD_PLANNER', username: 'planner_aion' },
+        env.JWT_SECRET,
+      );
+
+      const solveRes = await app.inject({
+        method: 'POST',
+        url: '/api/v1/plans/solve',
+        headers: { authorization: `Bearer ${plannerToken}` },
+        payload: {
+          orderIds: [readyOrder.id],
+          strategy: { ...DEFAULT_STRATEGY, crossPalletSupport: true },
+        },
+      });
+      expect(solveRes.statusCode).toBe(201);
+      const plan = (solveRes.json().plans as LoadingPlanCandidate[])[0];
+      expect(plan.containers.length).toBeGreaterThanOrEqual(2);
+
+      // Configure 7 non-hazmat units: 1 in container 1 (40HQ), 6 in container 2 (20GP) with a cross-pallet bridge on sup1+sup2
+      const orderUnits = units.filter((u) => u.order_id === readyOrder.id);
+      expect(orderUnits.length).toBeGreaterThanOrEqual(7);
+      const [c1Unit, sup1, sup2, block1, block2, block3, bridgeTop] = orderUnits;
+      const specs = [
+        { u: c1Unit, l: 1200, w: 1000, h: 900, kg: 500, b: 'A' as const, x: 5400, y: 676, z: 0 },
+        { u: sup1, l: 1400, w: 1150, h: 900, kg: 500, b: 'A' as const, x: 0, y: 0, z: 0 },
+        { u: sup2, l: 1400, w: 1150, h: 900, kg: 500, b: 'A' as const, x: 1420, y: 0, z: 0 },
+        { u: block1, l: 2900, w: 1150, h: 1600, kg: 500, b: 'D' as const, x: 2840, y: 0, z: 0 },
+        { u: block2, l: 2850, w: 1150, h: 1600, kg: 500, b: 'D' as const, x: 0, y: 1170, z: 0 },
+        { u: block3, l: 2850, w: 1150, h: 1600, kg: 500, b: 'D' as const, x: 2870, y: 1170, z: 0 },
+        { u: bridgeTop, l: 2600, w: 1150, h: 900, kg: 400, b: 'D' as const, x: 100, y: 0, z: 900 },
+      ];
+      for (const s of specs) {
+        s.u.length_mm = s.l;
+        s.u.width_mm = s.w;
+        s.u.height_mm = s.h;
+        s.u.gross_weight_kg = s.kg;
+        s.u.bearing_level = s.b;
+        s.u.allow_yaw_90 = false;
+        s.u.is_hazmat = false;
+      }
+
+      const toPlacement = (s: (typeof specs)[number], step: number): SolvedContainer['placements'][number] => ({
+        unitId: s.u.id,
+        unitCode: s.u.unit_code,
+        unitName: s.u.unit_name,
+        partSummary: s.u.part_summary,
+        orderId: s.u.order_id,
+        orderNo: s.u.order_no,
+        loadStepNo: step,
+        posXMm: s.x,
+        posYMm: s.y,
+        posZMm: s.z,
+        sizeXMm: s.l,
+        sizeYMm: s.w,
+        sizeZMm: s.h,
+        rotated90: false,
+        layerNo: s.z > 0 ? 2 : 1,
+        grossWeightKg: s.kg,
+        bearingLevel: s.b,
+        isHazmat: false,
+      });
+
+      const draftContainers: SolvedContainer[] = [
+        {
+          ...plan.containers[0],
+          containerSeq: 1,
+          containerCode: '40HQ',
+          status: 'WAIT_OP',
+          orderId: readyOrder.id,
+          orderNo: readyOrder.orderNo,
+          placements: [toPlacement(specs[0], 1)],
+        },
+        {
+          ...plan.containers[1],
+          containerSeq: 2,
+          containerCode: '20GP',
+          status: 'WAIT_OP',
+          orderId: readyOrder.id,
+          orderNo: readyOrder.orderNo,
+          placements: specs.slice(1).map((s, idx) => toPlacement(s, idx + 1)),
+        },
+      ];
+
+      const saveRes = await app.inject({
+        method: 'PUT',
+        url: `/api/v1/plans/${plan.id}/draft`,
+        headers: { authorization: `Bearer ${plannerToken}` },
+        payload: { containers: draftContainers, expectedVersion: plan.version },
+      });
+      expect(saveRes.statusCode).toBe(200);
+      const savedPlan = saveRes.json().plan as LoadingPlanCandidate;
+      const beforeSnapshot = JSON.stringify(savedPlan.containers);
+
+      // Transfer sup1 from container 2 into container 1 -> bridgeTop loses support and cannot fit in container 2 -> must reject 422 and keep both containers + version intact
+      const repackRes = await app.inject({
+        method: 'POST',
+        url: `/api/v1/plans/${plan.id}/repack-container`,
+        headers: { authorization: `Bearer ${plannerToken}` },
+        payload: {
+          containerId: savedPlan.containers[0].id,
+          unitIds: [c1Unit.id, sup1.id],
+          expectedVersion: savedPlan.version,
+        },
+      });
+      expect(repackRes.statusCode).toBe(422);
+      expect(repackRes.json().error.code).toBe('SOURCE_CONTAINER_REPACK_DROPPED_UNITS');
+      expect(repackRes.json().error.details.droppedUnitIds).toContain(bridgeTop.id);
+
+      const storedPlan = plans.find((p) => p.id === plan.id)!;
+      expect(storedPlan.version).toBe(savedPlan.version);
+      expect(JSON.stringify(storedPlan.containers_json)).toBe(beforeSnapshot);
     } finally {
       await app.close();
     }

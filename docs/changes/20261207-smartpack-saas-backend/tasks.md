@@ -314,7 +314,7 @@
 ---
 
 #### `R2-P0-5`：跨柜转移后的托盘集合（原 P0 #5）
-- [ ] **状态**：待执行
+- [x] **状态**：已完成
 - **允许改动文件**：`server/routes/{plans.ts,plans.test.ts}`、`server/services/packingWorker.ts`
 - **禁止触碰**：`server/routes/orders.ts`、`src/scene/`、`src/smartpack/store.ts`、`deploy/`
 - **完成标准**：单柜重排取走支撑件时，核对来源柜重排前后其余托盘的集合。若发生非预期脱落，整次操作返回 `422`，两柜布局、方案版本均保持原值。成功转移时逐托核对来源、去向与唯一性。

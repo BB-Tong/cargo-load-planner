@@ -1108,6 +1108,30 @@ export function registerPlanRoutes(
             },
             prep.master.thresholds.solve_timeout_sec * 1000,
           );
+          const repackedIds = new Set(otherRepack.placements.map((p) => p.unitId));
+          const droppedPlacements = remainingPlacements.filter((p) => !repackedIds.has(p.unitId));
+          const droppedUnitIds = Array.from(
+            new Set([
+              ...droppedPlacements.map((p) => p.unitId),
+              ...otherRepack.unplaced.map((u) => u.id),
+            ]),
+          );
+          if (droppedUnitIds.length > 0) {
+            const droppedUnitCodes = droppedUnitIds.map(
+              (uid) => unitById.get(uid)?.unitCode ?? uid,
+            );
+            throw new AppHttpError(
+              422,
+              'SOURCE_CONTAINER_REPACK_DROPPED_UNITS',
+              `移出支撑托盘后，来源第 ${c.containerSeq} 柜剩余托盘（${droppedUnitCodes.join('、')}）无法在柜内重新摆放，已中止跨柜重排`,
+              {
+                sourceContainerId: c.id,
+                sourceContainerSeq: c.containerSeq,
+                droppedUnitIds,
+                droppedUnitCodes,
+              },
+            );
+          }
           candidateContainers.push({
             ...c,
             unitCount: otherRepack.placements.length,
@@ -1128,6 +1152,8 @@ export function registerPlanRoutes(
 
       const validated = revalidateDraftContainers({
         draftContainers: candidateContainers,
+        existingContainers: prep.plan.containers_json,
+        planId: prep.plan.id,
         planUnitIds: prep.planUnitIds,
         units: prep.units,
         containerSpecs: prep.master.containerSpecs,
