@@ -351,15 +351,34 @@ function createPlansTestPool(users: MockUser[]) {
       plans.push(row);
       return { rows: [row] as T[], rowCount: 1 };
     }
-    if (q.includes("FROM loading_plans WHERE organization_id = $1 AND plan_status = 'SELECTED'")) {
+    if (
+      q.includes("FROM loading_plans WHERE organization_id = $1 AND plan_status = 'SELECTED'") ||
+      q.includes("FROM loading_plans WHERE organization_id = $1 AND plan_status IN ('SELECTED', 'PARTIAL_VOID')")
+    ) {
       const targetOrderIds = values[1] as string[];
       const excludePlanId = values.length >= 3 ? String(values[2]) : null;
       const rows = plans.filter(
         (p) =>
-          p.plan_status === 'SELECTED' &&
+          (p.plan_status === 'SELECTED' || p.plan_status === 'PARTIAL_VOID') &&
           (!excludePlanId || p.id !== excludePlanId) &&
           (p.order_ids as string[]).some((id) => targetOrderIds.includes(id)),
       );
+      return { rows: rows as T[], rowCount: rows.length };
+    }
+    if (q.includes('SELECT id, plan_status, order_ids, containers_json FROM loading_plans')) {
+      const targetOrderIds = values[1] as string[];
+      const rows = plans.filter((p) => (p.order_ids as string[]).some((id) => targetOrderIds.includes(id)));
+      return { rows: rows as T[], rowCount: rows.length };
+    }
+    if (q.includes('SELECT id, order_no, brand_code FROM kd_orders WHERE id = $1 AND organization_id = $2')) {
+      const rows = orders.filter((o) => o.id === values[0]);
+      return { rows: rows as unknown as T[], rowCount: rows.length };
+    }
+    if (q.includes('FROM loading_plans WHERE organization_id = $1 AND $2 = ANY(order_ids) AND plan_status <> \'VOIDED\'')) {
+      const targetOrderId = String(values[1]);
+      const rows = plans
+        .filter((p) => (p.order_ids as string[]).includes(targetOrderId) && p.plan_status !== 'VOIDED')
+        .sort((a, b) => String(a.id).localeCompare(String(b.id)));
       return { rows: rows as T[], rowCount: rows.length };
     }
     if (q.includes('FROM loading_plans WHERE organization_id = $1 AND brand_code = ANY($2::text[])')) {
@@ -447,7 +466,7 @@ function createPlansTestPool(users: MockUser[]) {
     if (q.startsWith("UPDATE kd_orders SET plan_status = 'CANDIDATE'")) {
       const targetOrderIds = values[2] as string[];
       for (const o of orders) {
-        if (targetOrderIds.includes(o.id) && o.plan_status === 'UNPLANNED') {
+        if (targetOrderIds.includes(o.id) && (o.plan_status === 'UNPLANNED' || o.plan_status === 'VOIDED')) {
           o.plan_status = 'CANDIDATE';
           o.version += 1;
         }
@@ -464,19 +483,65 @@ function createPlansTestPool(users: MockUser[]) {
       }
       return { rows: [], rowCount: 1 };
     }
+    if (q.startsWith('UPDATE kd_orders SET plan_status = $1')) {
+      const targetStatus = String(values[0]);
+      const targetOrderId = String(values[3]);
+      for (const o of orders) {
+        if (o.id === targetOrderId && o.plan_status !== targetStatus) {
+          o.plan_status = targetStatus;
+          o.version += 1;
+        }
+      }
+      return { rows: [], rowCount: 1 };
+    }
     if (q.startsWith('UPDATE kd_orders SET plan_status =')) {
       return { rows: [], rowCount: 1 };
     }
     if (q.startsWith("UPDATE loading_units SET plan_status = 'PLANNED'")) {
+      const planId = String(values[0]);
+      const containerId = String(values[1]);
+      const unitIds = values[4] as string[];
+      for (const u of units) {
+        if (unitIds.includes(u.id)) {
+          u.plan_status = 'PLANNED';
+          u.current_plan_id = planId;
+          u.current_container_id = containerId;
+        }
+      }
       return { rows: [], rowCount: 1 };
     }
     if (q.startsWith("UPDATE loading_units SET plan_status = 'UNPLANNED'")) {
-      const unitIds = values[2] as string[];
-      for (const u of units) {
-        if (unitIds.includes(u.id)) {
-          u.plan_status = 'UNPLANNED';
-          u.current_plan_id = null;
-          u.current_container_id = null;
+      if (q.includes('current_plan_id = ANY($3::text[])')) {
+        const voidedPlanIds = values[2] as string[];
+        const targetOrderId = String(values[3]);
+        for (const u of units) {
+          if (
+            (u.current_plan_id && voidedPlanIds.includes(u.current_plan_id)) ||
+            (u.order_id === targetOrderId && u.current_plan_id == null && u.plan_status === 'PLANNED')
+          ) {
+            u.plan_status = 'UNPLANNED';
+            u.current_plan_id = null;
+            u.current_container_id = null;
+          }
+        }
+      } else if (q.includes('current_plan_id = $3 AND id = ANY($4::text[])')) {
+        const planId = String(values[2]);
+        const unitIds = values[3] as string[];
+        for (const u of units) {
+          if (u.current_plan_id === planId && unitIds.includes(u.id)) {
+            u.plan_status = 'UNPLANNED';
+            u.current_plan_id = null;
+            u.current_container_id = null;
+          }
+        }
+      } else {
+        const unitIds = values[2] as string[];
+        for (const u of units) {
+          if (unitIds.includes(u.id)) {
+            u.plan_status = 'UNPLANNED';
+            u.current_plan_id = null;
+            u.current_container_id = null;
+          }
         }
       }
       return { rows: [], rowCount: 1 };
@@ -2285,6 +2350,160 @@ describe('plans solver worker, 3D revalidation, versioning, rollback & RBAC', ()
     } finally {
       releaseTask1();
       releaseRepack();
+      await app.close();
+    }
+  }, 20_000);
+
+  it('reconciles multi-order batch void-plans, partial vs full void-containers, and preserves other SELECTED plans on UNSELECTED/repeated void (R2-P0-7)', async () => {
+    const env = loadEnv({ NODE_ENV: 'test' });
+    const { pool, orders, units, readyOrder, aionOrder3 } = createPlansTestPool(users);
+    const runner: PackingRunner = createWorkerPackingRunner();
+    const app = await buildApp({ env, pool, logger: false, packingRunner: runner });
+
+    try {
+      const plannerToken = await signAccessToken(
+        { sub: plannerId, orgId, role: 'LOAD_PLANNER', username: 'planner_aion' },
+        env.JWT_SECRET,
+      );
+      const getOrderStatus = (id: string) => orders.find((o) => o.id === id)?.plan_status;
+
+      // 1. Multi-order batch solve + select -> void-plans on readyOrder releases both readyOrder & aionOrder3
+      const batchSolve = await app.inject({
+        method: 'POST',
+        url: '/api/v1/plans/solve',
+        headers: { authorization: `Bearer ${plannerToken}` },
+        payload: { orderIds: [readyOrder.id, aionOrder3.id], strategy: DEFAULT_STRATEGY },
+      });
+      expect(batchSolve.statusCode).toBe(201);
+      const batchPlans = batchSolve.json().plans as LoadingPlanCandidate[];
+      const multiCtnPlan = batchPlans.find((p) => p.containers.length >= 2) ?? batchPlans[0];
+
+      const selRes = await app.inject({
+        method: 'POST',
+        url: `/api/v1/plans/${multiCtnPlan.id}/select`,
+        headers: { authorization: `Bearer ${plannerToken}` },
+        payload: { expectedVersion: multiCtnPlan.version },
+      });
+      expect(selRes.statusCode).toBe(200);
+      const selectedPlan = selRes.json().plan as LoadingPlanCandidate;
+      expect(getOrderStatus(readyOrder.id)).toBe('SELECTED');
+      expect(getOrderStatus(aionOrder3.id)).toBe('SELECTED');
+      for (const c of selectedPlan.containers) {
+        for (const p of c.placements) {
+          const u = units.find((row) => row.id === p.unitId);
+          expect(u?.plan_status).toBe('PLANNED');
+          expect(u?.current_plan_id).toBe(selectedPlan.id);
+          expect(u?.current_container_id).toBe(c.id);
+        }
+      }
+
+      const voidBatchRes = await app.inject({
+        method: 'POST',
+        url: `/api/v1/orders/${readyOrder.id}/void-plans`,
+        headers: { authorization: `Bearer ${plannerToken}` },
+      });
+      expect(voidBatchRes.statusCode).toBe(200);
+      expect(getOrderStatus(readyOrder.id)).toBe('VOIDED');
+      expect(getOrderStatus(aionOrder3.id)).toBe('VOIDED');
+      expect(
+        units
+          .filter((u) => u.order_id === readyOrder.id || u.order_id === aionOrder3.id)
+          .every((u) => u.plan_status === 'UNPLANNED' && u.current_plan_id === null && u.current_container_id === null),
+      ).toBe(true);
+
+      // Re-solve on second order succeeds immediately
+      const reSolveOrd3 = await app.inject({
+        method: 'POST',
+        url: '/api/v1/plans/solve',
+        headers: { authorization: `Bearer ${plannerToken}` },
+        payload: { orderIds: [aionOrder3.id], strategy: DEFAULT_STRATEGY },
+      });
+      expect(reSolveOrd3.statusCode).toBe(201);
+
+      // 2. Partial void keeps active order locked; voiding last container unlocks; voiding UNSELECTED plan preserves SELECTED units
+      const solve1Res = await app.inject({
+        method: 'POST',
+        url: '/api/v1/plans/solve',
+        headers: { authorization: `Bearer ${plannerToken}` },
+        payload: { orderIds: [readyOrder.id], strategy: DEFAULT_STRATEGY },
+      });
+      expect(solve1Res.statusCode).toBe(201);
+      const singlePlans = solve1Res.json().plans as LoadingPlanCandidate[];
+      const twoCtnSingle = singlePlans.find((p) => p.containers.length >= 2)!;
+      const unselectedSingle = singlePlans.find((p) => p.id !== twoCtnSingle.id)!;
+
+      const selSingleRes = await app.inject({
+        method: 'POST',
+        url: `/api/v1/plans/${twoCtnSingle.id}/select`,
+        headers: { authorization: `Bearer ${plannerToken}` },
+        payload: { expectedVersion: twoCtnSingle.version },
+      });
+      expect(selSingleRes.statusCode).toBe(200);
+      const selSingle = selSingleRes.json().plan as LoadingPlanCandidate;
+
+      // Voiding unknown container returns 404
+      const unknownCtnRes = await app.inject({
+        method: 'POST',
+        url: `/api/v1/plans/${selSingle.id}/void-containers`,
+        headers: { authorization: `Bearer ${plannerToken}` },
+        payload: { containerIds: ['missing-container'], expectedVersion: selSingle.version },
+      });
+      expect(unknownCtnRes.statusCode).toBe(404);
+
+      // Voiding container on UNSELECTED plan must NOT clear units of selSingle
+      const voidUnselectedRes = await app.inject({
+        method: 'POST',
+        url: `/api/v1/plans/${unselectedSingle.id}/void-containers`,
+        headers: { authorization: `Bearer ${plannerToken}` },
+        payload: { containerIds: [unselectedSingle.containers[0].id], expectedVersion: unselectedSingle.version },
+      });
+      expect(voidUnselectedRes.statusCode).toBe(200);
+      const ord1Units = units.filter((u) => u.order_id === readyOrder.id);
+      expect(ord1Units.some((u) => u.plan_status === 'PLANNED' && u.current_plan_id === selSingle.id)).toBe(true);
+
+      // Partial void on selSingle keeps readyOrder locked (409 ORDER_ALREADY_SELECTED)
+      const partialRes = await app.inject({
+        method: 'POST',
+        url: `/api/v1/plans/${selSingle.id}/void-containers`,
+        headers: { authorization: `Bearer ${plannerToken}` },
+        payload: { containerIds: [selSingle.containers[0].id], expectedVersion: selSingle.version },
+      });
+      expect(partialRes.statusCode).toBe(200);
+      const partialPlan = partialRes.json().plan as LoadingPlanCandidate;
+      expect(partialPlan.planStatus).toBe('PARTIAL_VOID');
+
+      const blockedRes = await app.inject({
+        method: 'POST',
+        url: '/api/v1/plans/solve',
+        headers: { authorization: `Bearer ${plannerToken}` },
+        payload: { orderIds: [readyOrder.id], strategy: DEFAULT_STRATEGY },
+      });
+      expect(blockedRes.statusCode).toBe(409);
+      expect(blockedRes.json().error.code).toBe('ORDER_ALREADY_SELECTED');
+
+      // Void remaining containers -> plan/order VOIDED, all units released, re-solve returns 201
+      const lastVoidRes = await app.inject({
+        method: 'POST',
+        url: `/api/v1/plans/${selSingle.id}/void-containers`,
+        headers: { authorization: `Bearer ${plannerToken}` },
+        payload: {
+          containerIds: selSingle.containers.slice(1).map((c) => c.id),
+          expectedVersion: partialPlan.version,
+        },
+      });
+      expect(lastVoidRes.statusCode).toBe(200);
+      expect(lastVoidRes.json().plan.planStatus).toBe('VOIDED');
+      expect(getOrderStatus(readyOrder.id)).toBe('VOIDED');
+      expect(ord1Units.every((u) => u.plan_status === 'UNPLANNED' && u.current_plan_id === null)).toBe(true);
+
+      const reSolveOrd1 = await app.inject({
+        method: 'POST',
+        url: '/api/v1/plans/solve',
+        headers: { authorization: `Bearer ${plannerToken}` },
+        payload: { orderIds: [readyOrder.id], strategy: DEFAULT_STRATEGY },
+      });
+      expect(reSolveOrd1.statusCode).toBe(201);
+    } finally {
       await app.close();
     }
   }, 20_000);

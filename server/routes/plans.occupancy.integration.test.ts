@@ -1,0 +1,459 @@
+import crypto from 'node:crypto';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import {
+  DEFAULT_STRATEGY,
+  SEED_CONTAINERS,
+  SEED_LOADING_RULE,
+  SEED_OCEAN_RULES,
+  SEED_REPACK_CONFIG,
+} from '../../src/smartpack/seedData';
+import type { LoadingPlanCandidate } from '../../src/smartpack/types';
+import { buildApp } from '../app';
+import { signAccessToken } from '../auth/jwt';
+import { loadEnv } from '../config/env';
+import { runMigrations } from '../db/migrate';
+import { createPool, withTenantTx, withTx } from '../db/pool';
+import { createWorkerPackingRunner } from '../services/packingWorker';
+
+const hasLivePg = Boolean(
+  process.env.TEST_DATABASE_ADMIN_URL && process.env.TEST_DATABASE_URL,
+);
+
+describe.skipIf(!hasLivePg)(
+  'Live PostgreSQL order/plan/unit occupancy after select and void (R2-P0-7)',
+  () => {
+    const adminUrl = process.env.TEST_DATABASE_ADMIN_URL ?? '';
+    const appUrl = process.env.TEST_DATABASE_URL ?? '';
+    const adminPool = createPool(adminUrl);
+    const appPool = createPool(appUrl);
+    const env = loadEnv({
+      ...process.env,
+      NODE_ENV: 'test',
+      DATABASE_URL: appUrl,
+      DATABASE_ADMIN_URL: adminUrl,
+    });
+
+    let orgId = '';
+    let plannerId = '';
+    let plannerToken = '';
+    let order1Id = '';
+    let order2Id = '';
+    const order1Units: string[] = [];
+    const order2Units: string[] = [];
+
+    beforeAll(async () => {
+      await runMigrations(adminPool);
+      const suffix = `${Date.now()}-${crypto.randomBytes(3).toString('hex')}`;
+      orgId = await withTx(adminPool, async (client) => {
+        const res = await client.query<{ id: string }>(
+          'INSERT INTO organizations (code, name) VALUES ($1, $2) RETURNING id',
+          [`OCC_ORG_${suffix}`, 'Occupancy Org'],
+        );
+        return res.rows[0].id;
+      });
+
+      await withTenantTx(adminPool, orgId, async (client) => {
+        await client.query(
+          'INSERT INTO system_thresholds (organization_id, solve_timeout_sec) VALUES ($1, 30) ON CONFLICT (organization_id) DO NOTHING',
+          [orgId],
+        );
+        for (const c of SEED_CONTAINERS) {
+          await client.query(
+            `INSERT INTO container_type_specs (organization_id, code, spec_json)
+             VALUES ($1, $2, $3::jsonb) ON CONFLICT (organization_id, code) DO NOTHING`,
+            [orgId, c.code, JSON.stringify(c)],
+          );
+        }
+        for (const r of SEED_OCEAN_RULES) {
+          await client.query(
+            `INSERT INTO ocean_dest_rules (id, organization_id, dest_country, shipping_line, container_code, rule_json)
+             VALUES ($1, $2, $3, $4, $5, $6::jsonb)`,
+            [`${orgId}:${r.id}`, orgId, r.destCountry, r.shippingLine, r.containerCode, JSON.stringify(r)],
+          );
+        }
+        await client.query(
+          `INSERT INTO org_rule_configs (organization_id, loading_rule_json, repack_config_json)
+           VALUES ($1, $2::jsonb, $3::jsonb) ON CONFLICT (organization_id) DO NOTHING`,
+          [orgId, JSON.stringify(SEED_LOADING_RULE), JSON.stringify(SEED_REPACK_CONFIG)],
+        );
+
+        const uRes = await client.query<{ id: string }>(
+          `INSERT INTO users (
+             organization_id, username, display_name, password_hash,
+             role_code, allowed_brands, status, must_change_password
+           ) VALUES ($1, $2, $3, $4, 'LOAD_PLANNER', ARRAY['GAC_AION']::TEXT[], 'ACTIVE', FALSE)
+           RETURNING id`,
+          [orgId, `planner_occ_${suffix}`, '占用测试计划员', 'scrypt$test$00'],
+        );
+        plannerId = uRes.rows[0].id;
+
+        const specs = [
+          { idx: 1, priority: 1, list: order1Units },
+          { idx: 2, priority: 2, list: order2Units },
+        ];
+        for (const { idx, priority, list } of specs) {
+          const oid = `${orgId}:ord-${idx}`;
+          const oNo = `PG-OCC-${suffix}-${idx}`;
+          if (idx === 1) order1Id = oid;
+          else order2Id = oid;
+
+          await client.query(
+            `INSERT INTO kd_orders (
+               id, organization_id, order_no, order_batch_no, prod_batch_no, ship_batch_no,
+               brand_code, kd_mode, dest_country, dest_country_name, shipping_line,
+               vehicle_model, set_qty, etd_date, plan_status
+             ) VALUES ($1,$2,$3,$4,$5,$6,'GAC_AION','SKD','KH','柬埔寨','*','AION Y',20,'2026-12-30','UNPLANNED')`,
+            [oid, orgId, oNo, `OB-${idx}`, `PB-${idx}`, `SB-${idx}`],
+          );
+
+          for (const k of [1, 2, 3]) {
+            const uid = `${orgId}:unit-${idx}-${k}`;
+            const code = `PLT-OCC-${idx}-${k}`;
+            list.push(uid);
+            await client.query(
+              `INSERT INTO loading_units (
+                 id, organization_id, order_id, order_no, brand_code, unit_code, unit_name,
+                 part_summary, length_mm, width_mm, height_mm, gross_weight_kg,
+                 bearing_level, bearing_source, allow_yaw_90, allow_side_lying, load_priority, is_hazmat
+               ) VALUES ($1,$2,$3,$4,'GAC_AION',$5,'大型托盘','部件',3100,1800,1500,4000,'A','MANUAL',FALSE,FALSE,$6,FALSE)`,
+              [uid, orgId, oid, oNo, code, priority],
+            );
+            await client.query(
+              `INSERT INTO kd_order_items (
+                 id, organization_id, order_id, brand_code, line_no, part_no, part_name,
+                 req_qty, packed_qty, pallet_no, loading_unit_id, with_rack_flag, bearing_level, is_hazmat
+               ) VALUES ($1,$2,$3,'GAC_AION','10',$4,'大型托盘',1,1,$4,$5,FALSE,'A',FALSE)`,
+              [`${orgId}:item-${idx}-${k}`, orgId, oid, code, uid],
+            );
+          }
+        }
+      });
+
+      plannerToken = await signAccessToken(
+        { sub: plannerId, orgId, role: 'LOAD_PLANNER', username: `planner_occ_${suffix}` },
+        env.JWT_SECRET,
+      );
+    });
+
+    afterAll(async () => {
+      if (orgId) {
+        await withTenantTx(adminPool, orgId, async (client) => {
+          await client.query('DELETE FROM esb_outbound_logs WHERE organization_id = $1', [orgId]);
+          await client.query('DELETE FROM loading_plan_versions WHERE organization_id = $1', [orgId]);
+          await client.query('DELETE FROM loading_plans WHERE organization_id = $1', [orgId]);
+          await client.query('DELETE FROM solve_tasks WHERE organization_id = $1', [orgId]);
+          await client.query('DELETE FROM kd_order_items WHERE organization_id = $1', [orgId]);
+          await client.query('DELETE FROM loading_units WHERE organization_id = $1', [orgId]);
+          await client.query('DELETE FROM kd_orders WHERE organization_id = $1', [orgId]);
+          await client.query('DELETE FROM ocean_dest_rules WHERE organization_id = $1', [orgId]);
+          await client.query('DELETE FROM container_type_specs WHERE organization_id = $1', [orgId]);
+          await client.query('DELETE FROM org_rule_configs WHERE organization_id = $1', [orgId]);
+          await client.query('DELETE FROM audit_logs WHERE organization_id = $1', [orgId]);
+          await client.query('DELETE FROM system_thresholds WHERE organization_id = $1', [orgId]);
+          await client.query('DELETE FROM users WHERE organization_id = $1', [orgId]);
+        });
+        await withTx(adminPool, async (client) => {
+          await client.query('DELETE FROM organizations WHERE id = $1', [orgId]);
+        });
+      }
+      await appPool.end();
+      await adminPool.end();
+    });
+
+    async function resetState() {
+      await withTenantTx(adminPool, orgId, async (client) => {
+        await client.query('DELETE FROM loading_plans WHERE organization_id = $1', [orgId]);
+        await client.query('DELETE FROM solve_tasks WHERE organization_id = $1', [orgId]);
+        await client.query(
+          `UPDATE kd_orders SET plan_status = 'UNPLANNED', version = 1 WHERE organization_id = $1 AND id = ANY($2::text[])`,
+          [orgId, [order1Id, order2Id]],
+        );
+        await client.query(
+          `UPDATE loading_units SET plan_status = 'UNPLANNED', current_plan_id = NULL, current_container_id = NULL WHERE organization_id = $1 AND order_id = ANY($2::text[])`,
+          [orgId, [order1Id, order2Id]],
+        );
+      });
+    }
+
+    async function fetchOrderStates() {
+      return withTenantTx(adminPool, orgId, async (client) => {
+        const ordRes = await client.query<{ id: string; plan_status: string }>(
+          'SELECT id, plan_status FROM kd_orders WHERE organization_id = $1 ORDER BY id',
+          [orgId],
+        );
+        const unitRes = await client.query<{
+          id: string;
+          order_id: string;
+          plan_status: string;
+          current_plan_id: string | null;
+          current_container_id: string | null;
+        }>(
+          'SELECT id, order_id, plan_status, current_plan_id, current_container_id FROM loading_units WHERE organization_id = $1 ORDER BY id',
+          [orgId],
+        );
+        return { orders: ordRes.rows, units: unitRes.rows };
+      });
+    }
+
+    it('releases all orders and units on multi-order void-plans, handles partial vs full void-containers, and preserves other SELECTED plans on voiding UNSELECTED/repeated ops', async () => {
+      await resetState();
+      const runner = createWorkerPackingRunner();
+      const app = await buildApp({ env, pool: appPool, logger: false, packingRunner: runner });
+
+      try {
+        // 1. Multi-order batch solve + select -> void-plans on order1 must release both order1 & order2
+        const batchSolveRes = await app.inject({
+          method: 'POST',
+          url: '/api/v1/plans/solve',
+          headers: { authorization: `Bearer ${plannerToken}` },
+          payload: { orderIds: [order1Id, order2Id], strategy: DEFAULT_STRATEGY },
+        });
+        expect(batchSolveRes.statusCode).toBe(201);
+        const batchPlans = batchSolveRes.json().plans as LoadingPlanCandidate[];
+        const twoCtnBatchPlan =
+          batchPlans.find((p) => p.containers.length === 2 && p.unplacedCount === 0) ??
+          batchPlans.find((p) => p.containers.length >= 2)!;
+        expect(twoCtnBatchPlan).toBeDefined();
+
+        const selBatchRes = await app.inject({
+          method: 'POST',
+          url: `/api/v1/plans/${twoCtnBatchPlan.id}/select`,
+          headers: { authorization: `Bearer ${plannerToken}` },
+          payload: { expectedVersion: twoCtnBatchPlan.version },
+        });
+        expect(selBatchRes.statusCode).toBe(200);
+        const selectedBatch = selBatchRes.json().plan as LoadingPlanCandidate;
+
+        // Verify current_plan_id and current_container_id persisted per container
+        const afterSelState = await fetchOrderStates();
+        for (const c of selectedBatch.containers) {
+          for (const p of c.placements) {
+            const u = afterSelState.units.find((row) => row.id === p.unitId);
+            expect(u?.plan_status).toBe('PLANNED');
+            expect(u?.current_plan_id).toBe(selectedBatch.id);
+            expect(u?.current_container_id).toBe(c.id);
+          }
+        }
+
+        // Order 2 is locked
+        const blockedOrd2 = await app.inject({
+          method: 'POST',
+          url: '/api/v1/plans/solve',
+          headers: { authorization: `Bearer ${plannerToken}` },
+          payload: { orderIds: [order2Id], strategy: DEFAULT_STRATEGY },
+        });
+        expect(blockedOrd2.statusCode).toBe(409);
+        expect(blockedOrd2.json().error.code).toBe('ORDER_ALREADY_SELECTED');
+
+        // Void-plans on order1 -> releases BOTH order1 and order2 + zeroes plan containers/metrics
+        const voidBatchRes = await app.inject({
+          method: 'POST',
+          url: `/api/v1/orders/${order1Id}/void-plans`,
+          headers: { authorization: `Bearer ${plannerToken}` },
+        });
+        expect(voidBatchRes.statusCode).toBe(200);
+
+        const afterVoidBatch = await fetchOrderStates();
+        expect(afterVoidBatch.orders.every((o) => o.plan_status === 'VOIDED')).toBe(true);
+        expect(
+          afterVoidBatch.units.every(
+            (u) => u.plan_status === 'UNPLANNED' && u.current_plan_id === null && u.current_container_id === null,
+          ),
+        ).toBe(true);
+
+        const voidedPlanRow = await withTenantTx(adminPool, orgId, async (client) => {
+          const r = await client.query<{
+            plan_status: string;
+            total_containers: number;
+            total_cargo_kg: number;
+            containers_json: Array<{ status: string }>;
+          }>(
+            'SELECT plan_status, total_containers, total_cargo_kg, containers_json FROM loading_plans WHERE id = $1',
+            [selectedBatch.id],
+          );
+          return r.rows[0];
+        });
+        expect(voidedPlanRow.plan_status).toBe('VOIDED');
+        expect(voidedPlanRow.total_containers).toBe(0);
+        expect(voidedPlanRow.total_cargo_kg).toBe(0);
+        expect(voidedPlanRow.containers_json.every((c) => c.status === 'VOIDED')).toBe(true);
+
+        // Order 2 can immediately re-solve
+        const reSolveOrd2 = await app.inject({
+          method: 'POST',
+          url: '/api/v1/plans/solve',
+          headers: { authorization: `Bearer ${plannerToken}` },
+          payload: { orderIds: [order2Id], strategy: DEFAULT_STRATEGY },
+        });
+        expect(reSolveOrd2.statusCode).toBe(201);
+
+        // 2. Partial void -> remaining active order stays locked; voiding last container -> releases & allows re-solve
+        await resetState();
+        const batchSolve2Res = await app.inject({
+          method: 'POST',
+          url: '/api/v1/plans/solve',
+          headers: { authorization: `Bearer ${plannerToken}` },
+          payload: { orderIds: [order1Id, order2Id], strategy: DEFAULT_STRATEGY },
+        });
+        expect(batchSolve2Res.statusCode).toBe(201);
+        const batch2Plans = batchSolve2Res.json().plans as LoadingPlanCandidate[];
+        const twoCtnPlan2 =
+          batch2Plans.find((p) => p.containers.length === 2 && p.unplacedCount === 0) ??
+          batch2Plans.find((p) => p.containers.length >= 2)!;
+        const unselectedBatchPlan = batch2Plans.find((p) => p.id !== twoCtnPlan2.id)!;
+
+        const sel2Res = await app.inject({
+          method: 'POST',
+          url: `/api/v1/plans/${twoCtnPlan2.id}/select`,
+          headers: { authorization: `Bearer ${plannerToken}` },
+          payload: { expectedVersion: twoCtnPlan2.version },
+        });
+        expect(sel2Res.statusCode).toBe(200);
+        const sel2 = sel2Res.json().plan as LoadingPlanCandidate;
+
+        // Unknown container ID -> 404
+        const badVoidCtnRes = await app.inject({
+          method: 'POST',
+          url: `/api/v1/plans/${sel2.id}/void-containers`,
+          headers: { authorization: `Bearer ${plannerToken}` },
+          payload: { containerIds: ['nonexistent-ctn'], expectedVersion: sel2.version },
+        });
+        expect(badVoidCtnRes.statusCode).toBe(404);
+
+        // Voiding container on UNSELECTED plan (fetch latest version bumped during select) must NOT clear units owned by sel2!
+        const plansAfterSelectRes = await app.inject({
+          method: 'GET',
+          url: '/api/v1/plans?brand=GAC_AION',
+          headers: { authorization: `Bearer ${plannerToken}` },
+        });
+        expect(plansAfterSelectRes.statusCode).toBe(200);
+        const latestUnselected = (plansAfterSelectRes.json().plans as LoadingPlanCandidate[]).find(
+          (p) => p.id === unselectedBatchPlan.id,
+        )!;
+        expect(latestUnselected.planStatus).toBe('UNSELECTED');
+
+        const voidUnselectedCtnRes = await app.inject({
+          method: 'POST',
+          url: `/api/v1/plans/${unselectedBatchPlan.id}/void-containers`,
+          headers: { authorization: `Bearer ${plannerToken}` },
+          payload: {
+            containerIds: [latestUnselected.containers[0].id],
+            expectedVersion: latestUnselected.version,
+          },
+        });
+        expect(voidUnselectedCtnRes.statusCode).toBe(200);
+
+        const afterUnselectedVoid = await fetchOrderStates();
+        expect(afterUnselectedVoid.units.every((u) => u.current_plan_id === sel2.id && u.plan_status === 'PLANNED')).toBe(true);
+        expect(afterUnselectedVoid.orders.every((o) => o.plan_status === 'SELECTED')).toBe(true);
+
+        // Partial void on sel2 (all containers except last)
+        const ctnToVoidFirst = sel2.containers.slice(0, -1).map((c) => c.id);
+        const lastCtn = sel2.containers[sel2.containers.length - 1];
+        const partialRes = await app.inject({
+          method: 'POST',
+          url: `/api/v1/plans/${sel2.id}/void-containers`,
+          headers: { authorization: `Bearer ${plannerToken}` },
+          payload: { containerIds: ctnToVoidFirst, expectedVersion: sel2.version },
+        });
+        expect(partialRes.statusCode).toBe(200);
+        const partialPlan = partialRes.json().plan as LoadingPlanCandidate;
+        expect(partialPlan.planStatus).toBe('PARTIAL_VOID');
+
+        // Active order(s) in remaining container must still be blocked with 409 ORDER_ALREADY_SELECTED
+        const remainingUnitIds = new Set(lastCtn.placements.map((p) => p.unitId));
+        const activeOrderId = order2Units.some((id) => remainingUnitIds.has(id)) ? order2Id : order1Id;
+        const blockedPartial = await app.inject({
+          method: 'POST',
+          url: '/api/v1/plans/solve',
+          headers: { authorization: `Bearer ${plannerToken}` },
+          payload: { orderIds: [activeOrderId], strategy: DEFAULT_STRATEGY },
+        });
+        expect(blockedPartial.statusCode).toBe(409);
+        expect(blockedPartial.json().error.code).toBe('ORDER_ALREADY_SELECTED');
+
+        // Void the last container -> plan and orders become VOIDED, units released, re-solve returns 201
+        const finalVoidRes = await app.inject({
+          method: 'POST',
+          url: `/api/v1/plans/${sel2.id}/void-containers`,
+          headers: { authorization: `Bearer ${plannerToken}` },
+          payload: { containerIds: [lastCtn.id], expectedVersion: partialPlan.version },
+        });
+        expect(finalVoidRes.statusCode).toBe(200);
+        const finalVoided = finalVoidRes.json().plan as LoadingPlanCandidate;
+        expect(finalVoided.planStatus).toBe('VOIDED');
+
+        const afterFullVoid = await fetchOrderStates();
+        expect(afterFullVoid.orders.every((o) => o.plan_status === 'VOIDED')).toBe(true);
+        expect(
+          afterFullVoid.units.every(
+            (u) => u.plan_status === 'UNPLANNED' && u.current_plan_id === null && u.current_container_id === null,
+          ),
+        ).toBe(true);
+
+        const reSolveActiveRes = await app.inject({
+          method: 'POST',
+          url: '/api/v1/plans/solve',
+          headers: { authorization: `Bearer ${plannerToken}` },
+          payload: { orderIds: [activeOrderId], strategy: DEFAULT_STRATEGY },
+        });
+        expect(reSolveActiveRes.statusCode).toBe(201);
+
+        // 3. Repeated void ops must preserve another SELECTED order's occupancy even when an UNSELECTED/CANDIDATE batch plan referenced both orders
+        await resetState();
+        // Solve [order1, order2] -> batchCandidate (not selected)
+        const overlapSolve = await app.inject({
+          method: 'POST',
+          url: '/api/v1/plans/solve',
+          headers: { authorization: `Bearer ${plannerToken}` },
+          payload: { orderIds: [order1Id, order2Id], strategy: DEFAULT_STRATEGY },
+        });
+        expect(overlapSolve.statusCode).toBe(201);
+
+        // Solve [order2] alone and select planD
+        const ord2Solve = await app.inject({
+          method: 'POST',
+          url: '/api/v1/plans/solve',
+          headers: { authorization: `Bearer ${plannerToken}` },
+          payload: { orderIds: [order2Id], strategy: DEFAULT_STRATEGY },
+        });
+        expect(ord2Solve.statusCode).toBe(201);
+        const ord2Candidate = (ord2Solve.json().plans as LoadingPlanCandidate[])[0];
+        const ord2Select = await app.inject({
+          method: 'POST',
+          url: `/api/v1/plans/${ord2Candidate.id}/select`,
+          headers: { authorization: `Bearer ${plannerToken}` },
+          payload: { expectedVersion: ord2Candidate.version },
+        });
+        expect(ord2Select.statusCode).toBe(200);
+        const planD = ord2Select.json().plan as LoadingPlanCandidate;
+
+        // Void order1's plans twice -> must NEVER release order2's units or unlock order2!
+        const voidOrd1First = await app.inject({
+          method: 'POST',
+          url: `/api/v1/orders/${order1Id}/void-plans`,
+          headers: { authorization: `Bearer ${plannerToken}` },
+        });
+        expect(voidOrd1First.statusCode).toBe(200);
+
+        const voidOrd1Second = await app.inject({
+          method: 'POST',
+          url: `/api/v1/orders/${order1Id}/void-plans`,
+          headers: { authorization: `Bearer ${plannerToken}` },
+        });
+        expect(voidOrd1Second.statusCode).toBe(200);
+
+        const afterRepeatedVoid = await fetchOrderStates();
+        const o1Row = afterRepeatedVoid.orders.find((o) => o.id === order1Id);
+        const o2Row = afterRepeatedVoid.orders.find((o) => o.id === order2Id);
+        expect(o1Row?.plan_status).toBe('VOIDED');
+        expect(o2Row?.plan_status).toBe('SELECTED');
+
+        const ord2UnitRows = afterRepeatedVoid.units.filter((u) => u.order_id === order2Id);
+        expect(ord2UnitRows.every((u) => u.plan_status === 'PLANNED' && u.current_plan_id === planD.id)).toBe(true);
+      } finally {
+        await app.close();
+      }
+    }, 90_000);
+  },
+);

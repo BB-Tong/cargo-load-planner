@@ -451,6 +451,84 @@ async function markSolveTaskFailed(
   }).catch(() => {});
 }
 
+interface UnitOccupancyRow {
+  id: string;
+  order_id: string;
+  current_plan_id: string | null;
+}
+
+async function loadUnitOccupancyMap(
+  client: DbClient,
+  organizationId: string,
+  orderIds: string[],
+): Promise<Map<string, UnitOccupancyRow>> {
+  const uniqueOrderIds = Array.from(new Set(orderIds));
+  if (uniqueOrderIds.length === 0) return new Map();
+  const res = await client.query<UnitOccupancyRow>(
+    `SELECT id, order_id, current_plan_id FROM loading_units
+     WHERE organization_id = $1 AND order_id = ANY($2::text[])`,
+    [organizationId, uniqueOrderIds],
+  );
+  return new Map(res.rows.map((r) => [r.id, r]));
+}
+
+function planHasActiveOccupancyForOrder(
+  plan: Pick<PlanRow, 'id' | 'plan_status' | 'order_ids' | 'containers_json'>,
+  orderId: string,
+  unitById: Map<string, UnitOccupancyRow>,
+): boolean {
+  if (!plan.order_ids.includes(orderId)) return false;
+  if (plan.plan_status === 'SELECTED') return true;
+  if (plan.plan_status !== 'PARTIAL_VOID') return false;
+
+  for (const c of plan.containers_json) {
+    if (c.status === 'VOIDED') continue;
+    for (const p of c.placements) {
+      const unit = unitById.get(p.unitId);
+      if (unit && unit.order_id === orderId && unit.current_plan_id === plan.id) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+async function reconcileOrdersStatus(
+  client: DbClient,
+  organizationId: string,
+  orderIds: string[],
+  actorUserId: string,
+): Promise<void> {
+  const uniqueOrderIds = Array.from(new Set(orderIds)).sort();
+  if (uniqueOrderIds.length === 0) return;
+
+  const plansRes = await client.query<Pick<PlanRow, 'id' | 'plan_status' | 'order_ids' | 'containers_json'>>(
+    `SELECT id, plan_status, order_ids, containers_json FROM loading_plans
+     WHERE organization_id = $1 AND order_ids && $2::text[]`,
+    [organizationId, uniqueOrderIds],
+  );
+  const unitById = await loadUnitOccupancyMap(client, organizationId, uniqueOrderIds);
+
+  for (const orderId of uniqueOrderIds) {
+    const relatedPlans = plansRes.rows.filter((p) => p.order_ids.includes(orderId));
+    let targetStatus: OrderPlanStatus = 'UNPLANNED';
+    if (relatedPlans.some((p) => planHasActiveOccupancyForOrder(p, orderId, unitById))) {
+      targetStatus = 'SELECTED';
+    } else if (relatedPlans.some((p) => p.plan_status === 'CANDIDATE')) {
+      targetStatus = 'CANDIDATE';
+    } else if (relatedPlans.some((p) => p.plan_status === 'VOIDED' || p.plan_status === 'PARTIAL_VOID')) {
+      targetStatus = 'VOIDED';
+    }
+
+    await client.query(
+      `UPDATE kd_orders
+       SET plan_status = $1, version = version + 1, updated_by = $2, updated_at = NOW()
+       WHERE organization_id = $3 AND id = $4 AND plan_status IS DISTINCT FROM $1`,
+      [targetStatus, actorUserId, organizationId, orderId],
+    );
+  }
+}
+
 async function assertOrdersNotSelected(
   client: DbClient,
   organizationId: string,
@@ -472,24 +550,37 @@ async function assertOrdersNotSelected(
   if (orderIds.length === 0) return;
 
   const existingRes = excludePlanId
-    ? await client.query<{ id: string; plan_no: string }>(
-        `SELECT id, plan_no FROM loading_plans
-         WHERE organization_id = $1 AND plan_status = 'SELECTED' AND order_ids && $2::text[] AND id <> $3
-         LIMIT 1`,
+    ? await client.query<Pick<PlanRow, 'id' | 'plan_no' | 'plan_status' | 'order_ids' | 'containers_json'>>(
+        `SELECT id, plan_no, plan_status, order_ids, containers_json FROM loading_plans
+         WHERE organization_id = $1 AND plan_status IN ('SELECTED', 'PARTIAL_VOID') AND order_ids && $2::text[] AND id <> $3`,
         [organizationId, orderIds, excludePlanId],
       )
-    : await client.query<{ id: string; plan_no: string }>(
-        `SELECT id, plan_no FROM loading_plans
-         WHERE organization_id = $1 AND plan_status = 'SELECTED' AND order_ids && $2::text[]
-         LIMIT 1`,
+    : await client.query<Pick<PlanRow, 'id' | 'plan_no' | 'plan_status' | 'order_ids' | 'containers_json'>>(
+        `SELECT id, plan_no, plan_status, order_ids, containers_json FROM loading_plans
+         WHERE organization_id = $1 AND plan_status IN ('SELECTED', 'PARTIAL_VOID') AND order_ids && $2::text[]`,
         [organizationId, orderIds],
       );
 
-  if (existingRes.rows.length > 0) {
+  if (existingRes.rows.length === 0) return;
+
+  const selectedPlan = existingRes.rows.find((p) => p.plan_status === 'SELECTED');
+  if (selectedPlan) {
     throw new AppHttpError(
       409,
       'ORDER_ALREADY_SELECTED',
-      `所选订单已被方案 ${existingRes.rows[0].plan_no} 选定锁定，禁止重复算柜或选定`,
+      `所选订单已被方案 ${selectedPlan.plan_no} 选定锁定，禁止重复算柜或选定`,
+    );
+  }
+
+  const unitById = await loadUnitOccupancyMap(client, organizationId, orderIds);
+  const partialBlockingPlan = existingRes.rows.find((p) =>
+    orderIds.some((orderId) => planHasActiveOccupancyForOrder(p, orderId, unitById)),
+  );
+  if (partialBlockingPlan) {
+    throw new AppHttpError(
+      409,
+      'ORDER_ALREADY_SELECTED',
+      `所选订单已被方案 ${partialBlockingPlan.plan_no} 选定锁定，禁止重复算柜或选定`,
     );
   }
 }
@@ -862,7 +953,7 @@ export function registerPlanRoutes(
         await client.query(
           `UPDATE kd_orders
            SET plan_status = 'CANDIDATE', version = version + 1, updated_by = $1, updated_at = NOW()
-           WHERE organization_id = $2 AND id = ANY($3::text[]) AND plan_status = 'UNPLANNED'`,
+           WHERE organization_id = $2 AND id = ANY($3::text[]) AND plan_status IN ('UNPLANNED', 'VOIDED')`,
           [auth.userId, auth.organizationId, uniqueOrderIds],
         );
 
@@ -1722,15 +1813,16 @@ export function registerPlanRoutes(
           [auth.userId, auth.organizationId, plan.order_ids],
         );
 
-        const placedUnitIds = stampedContainers
-          .filter((c) => c.status !== 'VOIDED')
-          .flatMap((c) => c.placements.map((p) => p.unitId));
-        if (placedUnitIds.length > 0) {
+        for (const container of stampedContainers) {
+          if (container.status === 'VOIDED') continue;
+          const containerUnitIds = Array.from(new Set(container.placements.map((p) => p.unitId)));
+          if (containerUnitIds.length === 0) continue;
           await client.query(
             `UPDATE loading_units
-             SET plan_status = 'PLANNED', current_plan_id = $1, version = version + 1, updated_by = $2, updated_at = NOW()
-             WHERE organization_id = $3 AND id = ANY($4::text[])`,
-            [plan.id, auth.userId, auth.organizationId, placedUnitIds],
+             SET plan_status = 'PLANNED', current_plan_id = $1, current_container_id = $2,
+                 version = version + 1, updated_by = $3, updated_at = NOW()
+             WHERE organization_id = $4 AND id = ANY($5::text[])`,
+            [plan.id, container.id, auth.userId, auth.organizationId, containerUnitIds],
           );
         }
 
@@ -1790,25 +1882,88 @@ export function registerPlanRoutes(
         if (!order) throw new AppHttpError(404, 'ORDER_NOT_FOUND', '未找到目标 KD 订单');
         assertBrandAllowed(auth, order.brand_code);
 
-        await client.query(
-          `UPDATE loading_plans
-           SET plan_status = 'VOIDED', version = version + 1, updated_by = $1, updated_at = NOW()
-           WHERE organization_id = $2 AND $3 = ANY(order_ids) AND plan_status <> 'VOIDED'`,
-          [auth.userId, auth.organizationId, order.id],
+        const prePlanRes = await client.query<{ id: string; order_ids: string[] }>(
+          `SELECT id, order_ids FROM loading_plans
+           WHERE organization_id = $1 AND $2 = ANY(order_ids) AND plan_status <> 'VOIDED'`,
+          [auth.organizationId, order.id],
         );
-        await client.query(
-          `UPDATE kd_orders
-           SET plan_status = 'VOIDED', version = version + 1, updated_by = $1, updated_at = NOW()
-           WHERE organization_id = $2 AND id = $3`,
-          [auth.userId, auth.organizationId, order.id],
+        const initialOrderIds = Array.from(
+          new Set([order.id, ...prePlanRes.rows.flatMap((r) => r.order_ids)]),
+        ).sort();
+        await acquireOrderedOrderLocks(client, auth.organizationId, initialOrderIds);
+
+        const plansRes = await client.query<PlanRow>(
+          `SELECT ${PLAN_SELECT_COLS} FROM loading_plans
+           WHERE organization_id = $1 AND $2 = ANY(order_ids) AND plan_status <> 'VOIDED'
+           ORDER BY id`,
+          [auth.organizationId, order.id],
         );
-        await client.query(
-          `UPDATE loading_units
-           SET plan_status = 'UNPLANNED', current_plan_id = NULL, current_container_id = NULL,
-               version = version + 1, updated_by = $1, updated_at = NOW()
-           WHERE organization_id = $2 AND order_id = $3`,
-          [auth.userId, auth.organizationId, order.id],
-        );
+        const plansToVoid = plansRes.rows;
+        const allAffectedOrderIds = Array.from(
+          new Set([...initialOrderIds, ...plansToVoid.flatMap((p) => p.order_ids)]),
+        ).sort();
+
+        if (plansToVoid.length > 0) {
+          const master = await loadMasterContext(client, auth.organizationId);
+          for (const plan of plansToVoid) {
+            const voidedContainers = plan.containers_json.map((c) => ({
+              ...c,
+              status: 'VOIDED' as const,
+            }));
+            const metrics = computePlanMetrics(voidedContainers, master.containerSpecs, []);
+            const nextVersionNo = plan.current_version_no + 1;
+
+            await client.query<PlanRow>(
+              `UPDATE loading_plans
+               SET plan_status = $1, containers_json = $2::jsonb,
+                   total_containers = $3, total_teu = $4, weighted_load_pct = $5,
+                   min_ctn_load_pct = $6, total_cargo_kg = $7, unplaced_count = $8,
+                   unplaced_unit_ids = $9::text[], current_version_no = $10,
+                   version = version + 1, updated_by = $11, updated_at = NOW()
+               WHERE id = $12 AND organization_id = $13 AND version = $14
+               RETURNING ${PLAN_SELECT_COLS}`,
+              [
+                'VOIDED',
+                JSON.stringify(voidedContainers),
+                metrics.totalContainers,
+                metrics.totalTeu,
+                metrics.weightedLoadPct,
+                metrics.minCtnLoadPct,
+                metrics.totalCargoKg,
+                metrics.unplacedCount,
+                metrics.unplacedUnitIds,
+                nextVersionNo,
+                auth.userId,
+                plan.id,
+                auth.organizationId,
+                plan.version,
+              ],
+            );
+
+            await appendPlanVersionAndTrim(client, {
+              auth,
+              plan,
+              nextVersionNo,
+              changeType: 'VOID',
+              changeSummary: `整单作废订单 ${order.order_no} 关联装柜方案`,
+              containers: voidedContainers,
+              metrics,
+              maxVersions: master.thresholds.max_plan_versions,
+            });
+          }
+
+          const voidedPlanIds = plansToVoid.map((p) => p.id);
+          await client.query(
+            `UPDATE loading_units
+             SET plan_status = 'UNPLANNED', current_plan_id = NULL, current_container_id = NULL,
+                 version = version + 1, updated_by = $1, updated_at = NOW()
+             WHERE organization_id = $2
+               AND (current_plan_id = ANY($3::text[]) OR (order_id = $4 AND current_plan_id IS NULL AND plan_status = 'PLANNED'))`,
+            [auth.userId, auth.organizationId, voidedPlanIds, order.id],
+          );
+        }
+
+        await reconcileOrdersStatus(client, auth.organizationId, allAffectedOrderIds, auth.userId);
 
         await client.query(
           `INSERT INTO esb_outbound_logs (
@@ -1848,6 +2003,17 @@ export function registerPlanRoutes(
       const voidSet = new Set(body.containerIds);
 
       const updatedPlan = await withTenantTx(pool, auth.organizationId, async (client) => {
+        const preRes = await client.query<PlanRow>(
+          `SELECT ${PLAN_SELECT_COLS} FROM loading_plans WHERE id = $1 AND organization_id = $2`,
+          [req.params.id, auth.organizationId],
+        );
+        const prePlan = preRes.rows[0];
+        if (!prePlan) throw new AppHttpError(404, 'PLAN_NOT_FOUND', '未找到目标装柜方案');
+        assertBrandAllowed(auth, prePlan.brand_code);
+
+        const sortedOrderIds = [...prePlan.order_ids].sort();
+        await acquireOrderedOrderLocks(client, auth.organizationId, sortedOrderIds);
+
         const pRes = await client.query<PlanRow>(
           `SELECT ${PLAN_SELECT_COLS} FROM loading_plans WHERE id = $1 AND organization_id = $2`,
           [req.params.id, auth.organizationId],
@@ -1859,10 +2025,22 @@ export function registerPlanRoutes(
           throw new AppHttpError(409, 'OPTIMISTIC_LOCK_CONFLICT', '方案已被他人更新，请刷新后重试');
         }
 
+        const existingContainerIds = new Set(plan.containers_json.map((c) => c.id));
+        const unknownContainerIds = body.containerIds.filter((cid) => !existingContainerIds.has(cid));
+        if (unknownContainerIds.length > 0) {
+          throw new AppHttpError(
+            404,
+            'CONTAINER_NOT_FOUND',
+            `未找到待作废的集装箱：${unknownContainerIds.join('、')}`,
+          );
+        }
+
         const releasedUnitIds: string[] = [];
         const nextContainers = plan.containers_json.map((c) => {
           if (!voidSet.has(c.id)) return c;
-          for (const p of c.placements) releasedUnitIds.push(p.unitId);
+          if (c.status !== 'VOIDED') {
+            for (const p of c.placements) releasedUnitIds.push(p.unitId);
+          }
           return { ...c, status: 'VOIDED' as const };
         });
 
@@ -1875,7 +2053,11 @@ export function registerPlanRoutes(
             ...plan.unplaced_unit_ids,
           ]),
         );
-        const metrics = computePlanMetrics(nextContainers, master.containerSpecs, planUnitIds);
+        const metrics = computePlanMetrics(
+          nextContainers,
+          master.containerSpecs,
+          allVoided ? [] : planUnitIds,
+        );
         const nextVersionNo = plan.current_version_no + 1;
 
         const updRes = await client.query<PlanRow>(
@@ -1913,10 +2095,12 @@ export function registerPlanRoutes(
             `UPDATE loading_units
              SET plan_status = 'UNPLANNED', current_plan_id = NULL, current_container_id = NULL,
                  version = version + 1, updated_by = $1, updated_at = NOW()
-             WHERE organization_id = $2 AND id = ANY($3::text[])`,
-            [auth.userId, auth.organizationId, releasedUnitIds],
+             WHERE organization_id = $2 AND current_plan_id = $3 AND id = ANY($4::text[])`,
+            [auth.userId, auth.organizationId, plan.id, releasedUnitIds],
           );
         }
+
+        await reconcileOrdersStatus(client, auth.organizationId, plan.order_ids, auth.userId);
 
         await appendPlanVersionAndTrim(client, {
           auth,
