@@ -15,6 +15,7 @@ import {
   X,
 } from 'lucide-react';
 import { useState } from 'react';
+import { useI18n } from '../../i18n';
 import { Button } from '../../ui/common/Button';
 import { Card } from '../../ui/common/Card';
 import { SegmentedControl } from '../../ui/common/fields';
@@ -25,6 +26,7 @@ import { DEFAULT_STRATEGY, useSmartPackStore } from '../store';
 import type { BearingLevel, KdOrder, LoadingStrategy, LoadingUnit } from '../types';
 
 export function OrdersPage({ initialTab = 'orders' }: { initialTab?: 'orders' | 'items' }) {
+  const { t } = useI18n();
   const {
     orders,
     items,
@@ -78,11 +80,11 @@ export function OrdersPage({ initialTab = 'orders' }: { initialTab?: 'orders' | 
 
   const handleOpenStrategy = () => {
     if (tab === 'orders' && selectedOrderIds.length === 0) {
-      showToast('请先勾选至少一个 KD 订单', 'warn');
+      showToast(t('sp.orders.selectAtLeastOneOrder'), 'warn');
       return;
     }
     if (tab === 'items' && selectedUnitIds.length === 0) {
-      showToast('请先勾选至少一条已打托的未计划明细', 'warn');
+      showToast(t('sp.orders.selectAtLeastOneUnit'), 'warn');
       return;
     }
     setStrategyModalOpen(true);
@@ -117,28 +119,32 @@ export function OrdersPage({ initialTab = 'orders' }: { initialTab?: 'orders' | 
       <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
         <Card className="flex items-center justify-between px-4 py-3">
           <div>
-            <div className="text-[11px] text-muted">在管 KD 批次订单</div>
-            <div className="num font-mono text-lg font-semibold text-ink">{visibleOrders.length} 笔</div>
+            <div className="text-[11px] text-muted">{t('sp.orders.kpiOrders')}</div>
+            <div className="num font-mono text-lg font-semibold text-ink">
+              {t('sp.orders.kpiOrdersUnit', { count: visibleOrders.length })}
+            </div>
           </div>
           <Layers className="h-4 w-4 text-muted" />
         </Card>
         <Card className="flex items-center justify-between px-4 py-3">
           <div>
-            <div className="text-[11px] text-muted">已打托装柜单元</div>
-            <div className="num font-mono text-lg font-semibold text-ink">{units.length} 托</div>
+            <div className="text-[11px] text-muted">{t('sp.orders.kpiUnits')}</div>
+            <div className="num font-mono text-lg font-semibold text-ink">
+              {t('sp.orders.kpiUnitsUnit', { count: units.length })}
+            </div>
           </div>
           <Box className="h-4 w-4 text-muted" />
         </Card>
         <Card className="flex items-center justify-between px-4 py-3">
           <div>
-            <div className="text-[11px] text-muted">当前推荐方案装载率</div>
+            <div className="text-[11px] text-muted">{t('sp.orders.kpiRecLoad')}</div>
             <div className="num font-mono text-lg font-semibold text-ok">{recPlan ? `${recPlan.weightedLoadPct}%` : '--'}</div>
           </div>
           <CheckSquare className="h-4 w-4 text-ok" />
         </Card>
         <Card className="flex items-center justify-between px-4 py-3">
           <div>
-            <div className="text-[11px] text-muted">最近实绩满载偏差</div>
+            <div className="text-[11px] text-muted">{t('sp.orders.kpiActualGap')}</div>
             <div className="num font-mono text-lg font-semibold text-ink">
               {latestActual ? `${(latestActual.actualLoadPct - latestActual.plannedLoadPct).toFixed(1)}pp` : '--'}
             </div>
@@ -150,12 +156,12 @@ export function OrdersPage({ initialTab = 'orders' }: { initialTab?: 'orders' | 
       <Card className="flex flex-wrap items-center justify-between gap-3 p-3.5">
         <SegmentedControl<'orders' | 'items'>
           size="md"
-          label="订单视图切换"
+          label={t('sp.orders.viewSwitchLabel')}
           value={tab}
           onChange={setTab}
           options={[
-            { value: 'orders', label: `KD 订单列表 (${visibleOrders.length})` },
-            { value: 'items', label: `零件明细与打托 (${visibleItems.length})` },
+            { value: 'orders', label: t('sp.orders.tabOrders', { count: visibleOrders.length }) },
+            { value: 'items', label: t('sp.orders.tabItems', { count: visibleItems.length }) },
           ]}
         />
         {canWriteOrders && (
@@ -169,7 +175,7 @@ export function OrdersPage({ initialTab = 'orders' }: { initialTab?: 'orders' | 
                 setOrderModalOpen(true);
               }}
             >
-              新建订单
+              {t('sp.orders.btnNewOrder')}
             </Button>
             <Button
               size="sm"
@@ -178,7 +184,7 @@ export function OrdersPage({ initialTab = 'orders' }: { initialTab?: 'orders' | 
               icon={<Box className="h-3.5 w-3.5" />}
               onClick={() => setUnitModalOpen(true)}
             >
-              新增托盘
+              {t('sp.orders.btnNewUnit')}
             </Button>
             <Button
               size="sm"
@@ -186,10 +192,10 @@ export function OrdersPage({ initialTab = 'orders' }: { initialTab?: 'orders' | 
               icon={<FileSpreadsheet className="h-3.5 w-3.5" />}
               onClick={() => setCsvModalOpen(true)}
             >
-              CSV 批量导入
+              {t('sp.orders.btnCsvImport')}
             </Button>
             <Button variant="primary" icon={<Play className="h-4 w-4" />} onClick={handleOpenStrategy}>
-              创建装柜方案
+              {t('sp.orders.btnCreatePlan')}
             </Button>
           </div>
         )}
@@ -197,10 +203,8 @@ export function OrdersPage({ initialTab = 'orders' }: { initialTab?: 'orders' | 
 
       {tab === 'orders' && visibleOrders.length === 0 && !loadingData && (
         <Card className="p-8 text-center">
-          <div className="text-sm font-semibold text-ink">暂无 KD 业务订单</div>
-          <p className="mt-1 text-xs text-muted">
-            当前数据库尚未录入 KD 批次订单。您可以通过手工建单、CSV 批量导入快速创建，或由管理员一键加载演示数据。
-          </p>
+          <div className="text-sm font-semibold text-ink">{t('sp.orders.emptyTitle')}</div>
+          <p className="mt-1 text-xs text-muted">{t('sp.orders.emptyDesc')}</p>
           <div className="mt-4 flex flex-wrap justify-center gap-2">
             {canWriteOrders && (
               <>
@@ -213,7 +217,7 @@ export function OrdersPage({ initialTab = 'orders' }: { initialTab?: 'orders' | 
                     setOrderModalOpen(true);
                   }}
                 >
-                  手工新建订单
+                  {t('sp.orders.btnCreateOrderManual')}
                 </Button>
                 <Button
                   size="sm"
@@ -221,7 +225,7 @@ export function OrdersPage({ initialTab = 'orders' }: { initialTab?: 'orders' | 
                   icon={<FileSpreadsheet className="h-3.5 w-3.5" />}
                   onClick={() => setCsvModalOpen(true)}
                 >
-                  CSV 批量导入
+                  {t('sp.orders.btnCsvImport')}
                 </Button>
               </>
             )}
@@ -232,7 +236,7 @@ export function OrdersPage({ initialTab = 'orders' }: { initialTab?: 'orders' | 
                 icon={<DatabaseZap className="h-3.5 w-3.5" />}
                 onClick={() => void seedDemoData()}
               >
-                一键加载演示数据
+                {t('sp.orders.btnSeedDemo')}
               </Button>
             )}
           </div>
@@ -245,15 +249,15 @@ export function OrdersPage({ initialTab = 'orders' }: { initialTab?: 'orders' | 
             <table className="w-full text-left text-xs">
               <thead className="border-b border-line bg-canvas/70 text-muted">
                 <tr>
-                  <th className="w-10 px-4 py-3 font-medium">选择</th>
-                  <th className="px-3 py-3 font-medium">KD 订单号</th>
-                  <th className="px-3 py-3 font-medium">批次号 (订单 / 生产)</th>
-                  <th className="px-3 py-3 font-medium">品牌 / 模式</th>
-                  <th className="px-3 py-3 font-medium">目的国 / 船司 / ETD</th>
-                  <th className="px-3 py-3 font-medium">车型台套</th>
-                  <th className="px-3 py-3 font-medium">打托齐套进度</th>
-                  <th className="px-3 py-3 font-medium">装柜方案状态</th>
-                  <th className="px-4 py-3 text-right font-medium">操作</th>
+                  <th className="w-10 px-4 py-3 font-medium">{t('sp.orders.colSelect')}</th>
+                  <th className="px-3 py-3 font-medium">{t('sp.orders.colOrderNo')}</th>
+                  <th className="px-3 py-3 font-medium">{t('sp.orders.colBatchNo')}</th>
+                  <th className="px-3 py-3 font-medium">{t('sp.orders.colBrandMode')}</th>
+                  <th className="px-3 py-3 font-medium">{t('sp.orders.colDestLine')}</th>
+                  <th className="px-3 py-3 font-medium">{t('sp.orders.colModelQty')}</th>
+                  <th className="px-3 py-3 font-medium">{t('sp.orders.colKitProgress')}</th>
+                  <th className="px-3 py-3 font-medium">{t('sp.orders.colPlanStatus')}</th>
+                  <th className="px-4 py-3 text-right font-medium">{t('sp.orders.colActions')}</th>
                 </tr>
               </thead>
               <tbody>
@@ -280,7 +284,7 @@ export function OrdersPage({ initialTab = 'orders' }: { initialTab?: 'orders' | 
                       </td>
                       <td className="px-3 py-3">
                         <span className="rounded bg-canvas px-1.5 py-0.5 font-medium text-ink-soft">
-                          {o.brandCode === 'GAC_AION' ? '广汽埃安' : '广汽传祺'}
+                          {o.brandCode === 'GAC_AION' ? t('sp.brand.GAC_AION') : t('sp.brand.GAC_TRUMPCHI')}
                         </span>{' '}
                         <span className="rounded bg-info-soft px-1.5 py-0.5 font-semibold text-info">{o.kdMode}</span>
                       </td>
@@ -291,7 +295,7 @@ export function OrdersPage({ initialTab = 'orders' }: { initialTab?: 'orders' | 
                         <div className="num text-[10.5px] text-muted">ETD: {o.etdDate}</div>
                       </td>
                       <td className="px-3 py-3 font-medium text-ink">
-                        {o.vehicleModel} · {o.setQty} 台
+                        {t('sp.orders.setQty', { model: o.vehicleModel, qty: o.setQty })}
                       </td>
                       <td className="num px-3 py-3">
                         <span
@@ -299,7 +303,7 @@ export function OrdersPage({ initialTab = 'orders' }: { initialTab?: 'orders' | 
                             isKitComplete ? 'bg-ok-soft text-ok' : 'bg-bad-soft text-bad'
                           }`}
                         >
-                          {packedCount} / {orderItems.length} {isKitComplete ? '已齐套' : '缺托盘'}
+                          {packedCount} / {orderItems.length} {isKitComplete ? t('sp.orders.kitComplete') : t('sp.orders.kitMissing')}
                         </span>
                       </td>
                       <td className="px-3 py-3">
@@ -317,7 +321,7 @@ export function OrdersPage({ initialTab = 'orders' }: { initialTab?: 'orders' | 
                                 setOrderModalOpen(true);
                               }}
                             >
-                              编辑
+                              {t('sp.orders.btnEdit')}
                             </Button>
                           )}
                           {(() => {
@@ -327,7 +331,7 @@ export function OrdersPage({ initialTab = 'orders' }: { initialTab?: 'orders' | 
                               plans.find((p) => p.orderIds.includes(o.id) && p.planStatus !== 'VOIDED');
                             return orderPlan ? (
                               <Button size="sm" variant="primary" icon={<Box className="h-3 w-3" />} onClick={() => openEditorForPlan(orderPlan.id)}>
-                                查看 3D 方案
+                                {t('sp.orders.btnView3dPlan')}
                               </Button>
                             ) : null;
                           })()}
@@ -338,7 +342,7 @@ export function OrdersPage({ initialTab = 'orders' }: { initialTab?: 'orders' | 
                               icon={<Ban className="h-3 w-3" />}
                               onClick={() => void voidOrderPlans(o.id)}
                             >
-                              取消方案
+                              {t('sp.orders.btnVoidPlan')}
                             </Button>
                           )}
                         </div>
@@ -352,21 +356,28 @@ export function OrdersPage({ initialTab = 'orders' }: { initialTab?: 'orders' | 
         </Card>
       )}
 
-      {tab === 'items' && (
+      {tab === 'items' && visibleItems.length === 0 && !loadingData && (
+        <Card className="p-8 text-center">
+          <div className="text-sm font-semibold text-ink">{t('sp.orders.itemsEmptyTitle')}</div>
+          <p className="mt-1 text-xs text-muted">{t('sp.orders.itemsEmptyDesc')}</p>
+        </Card>
+      )}
+
+      {tab === 'items' && visibleItems.length > 0 && (
         <Card className="overflow-hidden">
           <div className="overflow-x-auto">
             <table className="w-full text-left text-xs">
               <thead className="border-b border-line bg-canvas/70 text-muted">
                 <tr>
-                  <th className="w-10 px-4 py-3 font-medium">勾选</th>
-                  <th className="px-3 py-3 font-medium">订单号</th>
-                  <th className="px-3 py-3 font-medium">零件号 / 名称</th>
-                  <th className="px-3 py-3 font-medium">托盘号 (LoadingUnit)</th>
-                  <th className="px-3 py-3 font-medium">外廓尺寸(mm) / 毛重</th>
-                  <th className="px-3 py-3 font-medium">承重等级</th>
-                  <th className="px-3 py-3 font-medium">危险品</th>
-                  <th className="px-3 py-3 font-medium">计划状态</th>
-                  <th className="px-4 py-3 text-right font-medium">手工覆写</th>
+                  <th className="w-10 px-4 py-3 font-medium">{t('sp.orders.itemColCheck')}</th>
+                  <th className="px-3 py-3 font-medium">{t('sp.orders.itemColOrderNo')}</th>
+                  <th className="px-3 py-3 font-medium">{t('sp.orders.itemColPart')}</th>
+                  <th className="px-3 py-3 font-medium">{t('sp.orders.itemColUnit')}</th>
+                  <th className="px-3 py-3 font-medium">{t('sp.orders.itemColDimsWeight')}</th>
+                  <th className="px-3 py-3 font-medium">{t('sp.orders.itemColBearing')}</th>
+                  <th className="px-3 py-3 font-medium">{t('sp.orders.itemColHazmat')}</th>
+                  <th className="px-3 py-3 font-medium">{t('sp.orders.itemColPlanStatus')}</th>
+                  <th className="px-4 py-3 text-right font-medium">{t('sp.orders.itemColOverride')}</th>
                 </tr>
               </thead>
               <tbody>
@@ -391,14 +402,14 @@ export function OrdersPage({ initialTab = 'orders' }: { initialTab?: 'orders' | 
                       <td className="px-3 py-2.5">
                         <div className="font-medium text-ink">{it.partName}</div>
                         <div className="num font-mono text-[10.5px] text-muted">
-                          {it.partNo} · 需求 {it.reqQty} / 已打托 {it.packedQty}
+                          {t('sp.orders.itemQtySummary', { partNo: it.partNo, reqQty: it.reqQty, packedQty: it.packedQty })}
                         </div>
                       </td>
                       <td className="num px-3 py-2.5 font-mono">
                         {unit ? (
                           <span className="font-semibold text-info">{unit.unitCode}</span>
                         ) : (
-                          <span className="font-semibold text-bad">未打托 (缺失)</span>
+                          <span className="font-semibold text-bad">{t('sp.orders.itemUnpacked')}</span>
                         )}
                       </td>
                       <td className="num px-3 py-2.5 font-mono text-ink-soft">
@@ -409,7 +420,7 @@ export function OrdersPage({ initialTab = 'orders' }: { initialTab?: 'orders' | 
                           <span className="inline-flex items-center gap-1 rounded bg-canvas px-1.5 py-0.5 font-mono font-bold text-ink">
                             {unit.bearingLevel}
                             <span className="font-sans text-[9.5px] font-normal text-muted">
-                              ({unit.bearingSource === 'MANUAL' ? '手工' : '推导'})
+                              ({unit.bearingSource === 'MANUAL' ? t('sp.orders.bearingManual') : t('sp.orders.bearingDerived')})
                             </span>
                           </span>
                         ) : (
@@ -419,10 +430,11 @@ export function OrdersPage({ initialTab = 'orders' }: { initialTab?: 'orders' | 
                       <td className="px-3 py-2.5">
                         {(unit?.isHazmat ?? it.isHazmat) ? (
                           <span className="inline-flex items-center gap-0.5 rounded bg-bad-soft px-1.5 py-0.5 font-semibold text-bad">
-                            <ShieldAlert className="h-3 w-3" /> {unit?.hazmatClass ?? it.hazmatClass}类
+                            <ShieldAlert className="h-3 w-3" />{' '}
+                            {t('sp.orders.hazmatClass', { cls: unit?.hazmatClass ?? it.hazmatClass ?? '' })}
                           </span>
                         ) : (
-                          <span className="text-muted">普货</span>
+                          <span className="text-muted">{t('sp.orders.generalCargo')}</span>
                         )}
                       </td>
                       <td className="px-3 py-2.5">
@@ -433,7 +445,9 @@ export function OrdersPage({ initialTab = 'orders' }: { initialTab?: 'orders' | 
                               : 'bg-warn-soft text-warn'
                           }`}
                         >
-                          {(unit?.planStatus ?? it.planStatus) === 'PLANNED' ? '已计划' : '未计划'}
+                          {(unit?.planStatus ?? it.planStatus) === 'PLANNED'
+                            ? t('sp.orders.statusPlanned')
+                            : t('sp.orders.statusUnplanned')}
                         </span>
                       </td>
                       <td className="px-4 py-2.5 text-right">
@@ -444,7 +458,7 @@ export function OrdersPage({ initialTab = 'orders' }: { initialTab?: 'orders' | 
                             icon={<SlidersHorizontal className="h-3 w-3" />}
                             onClick={() => openOverrideModal(unit)}
                           >
-                            覆写属性
+                            {t('sp.orders.btnOverrideAttr')}
                           </Button>
                         )}
                       </td>
@@ -462,7 +476,7 @@ export function OrdersPage({ initialTab = 'orders' }: { initialTab?: 'orders' | 
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4 backdrop-blur-[1px]">
           <Card className="w-full max-w-2xl p-6">
             <div className="flex items-center justify-between border-b border-line pb-3">
-              <h3 className="text-base font-semibold text-ink">配置装柜策略 · 触发 10 步智能引擎</h3>
+              <h3 className="text-base font-semibold text-ink">{t('sp.orders.strategyModalTitle')}</h3>
               <button onClick={() => setStrategyModalOpen(false)} className="rounded p-1 text-muted hover:bg-black/5">
                 <X className="h-4 w-4" />
               </button>
@@ -470,20 +484,20 @@ export function OrdersPage({ initialTab = 'orders' }: { initialTab?: 'orders' | 
 
             <div className="mt-4 grid grid-cols-1 gap-4 text-xs sm:grid-cols-2">
               <div>
-                <label className="font-semibold text-ink-soft">柜型模式</label>
+                <label className="font-semibold text-ink-soft">{t('sp.orders.strategyContainerMode')}</label>
                 <select
                   value={strategy.containerMode}
                   onChange={(e) => setStrategy({ ...strategy, containerMode: e.target.value as LoadingStrategy['containerMode'] })}
                   className="mt-1 h-9 w-full rounded-lg border border-line bg-card px-3"
                 >
-                  <option value="MIXED">混合柜型 (优先 40HQ/40GP + 尾柜20GP)</option>
-                  <option value="SINGLE">单柜型 (统一 40HQ)</option>
-                  <option value="AUTO">系统不限智能推荐</option>
+                  <option value="MIXED">{t('sp.orders.modeMixed')}</option>
+                  <option value="SINGLE">{t('sp.orders.modeSingle')}</option>
+                  <option value="AUTO">{t('sp.orders.modeAuto')}</option>
                 </select>
               </div>
 
               <div>
-                <label className="font-semibold text-ink-soft">目标最高装载率 (%)</label>
+                <label className="font-semibold text-ink-soft">{t('sp.orders.strategyTargetLoad')}</label>
                 <input
                   type="number"
                   value={strategy.targetMaxLoadPct}
@@ -493,41 +507,41 @@ export function OrdersPage({ initialTab = 'orders' }: { initialTab?: 'orders' | 
               </div>
 
               <div>
-                <label className="font-semibold text-ink-soft">同批次相同零件优先相邻</label>
+                <label className="font-semibold text-ink-soft">{t('sp.orders.strategySamePart')}</label>
                 <select
                   value={strategy.samePartGrouping}
                   onChange={(e) => setStrategy({ ...strategy, samePartGrouping: e.target.value as LoadingStrategy['samePartGrouping'] })}
                   className="mt-1 h-9 w-full rounded-lg border border-line bg-card px-3"
                 >
-                  <option value="FLAT">Y2 · 优先平铺相邻</option>
-                  <option value="VERTICAL">Y1 · 优先竖放相邻</option>
-                  <option value="NONE">N · 不约束自由填空</option>
+                  <option value="FLAT">{t('sp.orders.groupFlat')}</option>
+                  <option value="VERTICAL">{t('sp.orders.groupVertical')}</option>
+                  <option value="NONE">{t('sp.orders.groupNone')}</option>
                 </select>
               </div>
 
               <div>
-                <label className="font-semibold text-ink-soft">危险品混装策略 (IMDG)</label>
+                <label className="font-semibold text-ink-soft">{t('sp.orders.strategyHazmatMix')}</label>
                 <select
                   value={strategy.hazmatMixMode}
                   onChange={(e) => setStrategy({ ...strategy, hazmatMixMode: e.target.value as LoadingStrategy['hazmatMixMode'] })}
                   className="mt-1 h-9 w-full rounded-lg border border-line bg-card px-3"
                 >
-                  <option value="CONDITIONAL_DOOR">条件允许 (尾数合规混装·靠门不压顶)</option>
-                  <option value="FORBID">禁止混装 (危险品独立成柜)</option>
-                  <option value="ALLOW">允许自由混装</option>
+                  <option value="CONDITIONAL_DOOR">{t('sp.orders.hazConditional')}</option>
+                  <option value="FORBID">{t('sp.orders.hazForbid')}</option>
+                  <option value="ALLOW">{t('sp.orders.hazAllow')}</option>
                 </select>
               </div>
 
               <div>
-                <label className="font-semibold text-ink-soft">齐套校验批次口径</label>
+                <label className="font-semibold text-ink-soft">{t('sp.orders.strategyKitScope')}</label>
                 <select
                   value={strategy.kitBatchScope}
                   onChange={(e) => setStrategy({ ...strategy, kitBatchScope: e.target.value as LoadingStrategy['kitBatchScope'] })}
                   className="mt-1 h-9 w-full rounded-lg border border-line bg-card px-3"
                 >
-                  <option value="ORDER">按订单批次 (order_batch_no)</option>
-                  <option value="PROD">按生产批次 (prod_batch_no)</option>
-                  <option value="SHIP">按发运批次 (ship_batch_no)</option>
+                  <option value="ORDER">{t('sp.orders.scopeOrder')}</option>
+                  <option value="PROD">{t('sp.orders.scopeProd')}</option>
+                  <option value="SHIP">{t('sp.orders.scopeShip')}</option>
                 </select>
               </div>
 
@@ -539,7 +553,7 @@ export function OrdersPage({ initialTab = 'orders' }: { initialTab?: 'orders' | 
                     onChange={(e) => setStrategy({ ...strategy, kitCheck: e.target.checked })}
                     className="accent-accent"
                   />
-                  开启步骤 1 齐套校验 (缺失托号强阻断)
+                  {t('sp.orders.optKitCheck')}
                 </label>
                 <label className="flex items-center gap-2 font-medium text-ink-soft">
                   <input
@@ -548,7 +562,7 @@ export function OrdersPage({ initialTab = 'orders' }: { initialTab?: 'orders' | 
                     onChange={(e) => setStrategy({ ...strategy, allowTailDowngrade: e.target.checked })}
                     className="accent-accent"
                   />
-                  尾柜允许降柜型 (如 40HQ → 20GP)
+                  {t('sp.orders.optTailDowngrade')}
                 </label>
                 <label className="flex items-center gap-2 font-medium text-ink-soft">
                   <input
@@ -557,7 +571,7 @@ export function OrdersPage({ initialTab = 'orders' }: { initialTab?: 'orders' | 
                     onChange={(e) => setStrategy({ ...strategy, crossPalletSupport: e.target.checked })}
                     className="accent-accent"
                   />
-                  开启跨托承托 (需垫板分摊)
+                  {t('sp.orders.optCrossPallet')}
                 </label>
                 <label className="flex items-center gap-2 font-medium text-ink-soft">
                   <input
@@ -566,17 +580,17 @@ export function OrdersPage({ initialTab = 'orders' }: { initialTab?: 'orders' | 
                     onChange={(e) => setStrategy({ ...strategy, allowOrderMerge: e.target.checked })}
                     className="accent-accent"
                   />
-                  允许同船期多订单尾数拼柜
+                  {t('sp.orders.optOrderMerge')}
                 </label>
               </div>
             </div>
 
             <div className="mt-6 flex justify-end gap-2 border-t border-line pt-4">
               <Button variant="secondary" onClick={() => setStrategyModalOpen(false)}>
-                取消
+                {t('sp.orders.btnCancel')}
               </Button>
               <Button variant="primary" icon={<CheckSquare className="h-4 w-4" />} onClick={() => void handleRunSolve()}>
-                确认并启动 3 策略求解
+                {t('sp.orders.btnConfirmSolve')}
               </Button>
             </div>
           </Card>
@@ -587,8 +601,8 @@ export function OrdersPage({ initialTab = 'orders' }: { initialTab?: 'orders' | 
       {solvingProgress !== null && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4">
           <Card className="w-full max-w-md p-6 text-center">
-            <div className="text-sm font-semibold text-ink">正在并行求解 3 套候选方案...</div>
-            <p className="mt-1 text-xs text-muted">执行 10 步排布流水线 · 18 条重排回退 · CTU/VGM/IMDG 海运校验</p>
+            <div className="text-sm font-semibold text-ink">{t('sp.orders.solvingTitle')}</div>
+            <p className="mt-1 text-xs text-muted">{t('sp.orders.solvingDesc')}</p>
             <div className="mt-4 h-2 w-full overflow-hidden rounded-full bg-black/[0.06]">
               <div className="h-full bg-accent transition-all duration-200" style={{ width: `${solvingProgress}%` }} />
             </div>
@@ -602,22 +616,20 @@ export function OrdersPage({ initialTab = 'orders' }: { initialTab?: 'orders' | 
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4">
           <Card className="w-full max-w-xl border-bad/30 p-6">
             <div className="flex items-center gap-2 text-base font-semibold text-bad">
-              <AlertTriangle className="h-5 w-5" /> 步骤 1 数据预校验未通过（已阻断生成方案）
+              <AlertTriangle className="h-5 w-5" /> {t('sp.orders.precheckTitle')}
             </div>
-            <p className="mt-1 text-xs text-ink-soft">
-              检测到以下明细缺失托盘号或未齐套。可在 KDMS 补齐打托后重试，或在策略弹窗关闭「齐套校验」以仅排已打托部分：
-            </p>
+            <p className="mt-1 text-xs text-ink-soft">{t('sp.orders.precheckDesc')}</p>
             <div className="mt-3 max-h-60 overflow-y-auto rounded-lg border border-bad/20 bg-bad-soft/60 p-3 text-xs">
               {lastPrecheckIssues.map((iss, i) => (
                 <div key={i} className="mb-1.5 last:mb-0">
-                  <span className="font-mono font-semibold text-ink">[{iss.orderNo}] {iss.unitOrItemCode}</span>：
+                  <span className="font-mono font-semibold text-ink">[{iss.orderNo}] {iss.unitOrItemCode}</span>:{' '}
                   <span className="text-bad">{iss.reason}</span>
                 </div>
               ))}
             </div>
             <div className="mt-4 flex justify-end">
               <Button variant="primary" onClick={clearPrecheckIssues}>
-                我知道了
+                {t('sp.orders.btnAcknowledge')}
               </Button>
             </div>
           </Card>
@@ -628,29 +640,31 @@ export function OrdersPage({ initialTab = 'orders' }: { initialTab?: 'orders' | 
       {overrideTarget && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4">
           <Card className="w-full max-w-md p-6">
-            <h3 className="text-sm font-semibold text-ink">手工覆写单元属性 · {overrideTarget.unitCode}</h3>
+            <h3 className="text-sm font-semibold text-ink">
+              {t('sp.orders.overrideTitle', { unitCode: overrideTarget.unitCode })}
+            </h3>
             <p className="mt-1 text-xs text-muted">{overrideTarget.unitName}</p>
             <div className="mt-4 space-y-3 text-xs">
               <div>
-                <label className="font-semibold text-ink-soft">承重等级 (A-D)</label>
+                <label className="font-semibold text-ink-soft">{t('sp.orders.overrideBearingLabel')}</label>
                 <select
                   value={overrideBearing}
                   onChange={(e) => setOverrideBearing(e.target.value as BearingLevel)}
                   className="mt-1 h-9 w-full rounded-lg border border-line bg-card px-3"
                 >
-                  <option value="A">A · 只能放底（严禁叠放于他物上）</option>
-                  <option value="B">B · 可放底（可落于 A 上或地板）</option>
-                  <option value="C">C · 可叠放（标准木箱/周转箱）</option>
-                  <option value="D">D · 必须顶层（上方严禁压货）</option>
+                  <option value="A">{t('sp.orders.bearingA')}</option>
+                  <option value="B">{t('sp.orders.bearingB')}</option>
+                  <option value="C">{t('sp.orders.bearingC')}</option>
+                  <option value="D">{t('sp.orders.bearingD')}</option>
                 </select>
               </div>
               <label className="flex items-center gap-2 font-semibold text-ink-soft">
                 <input type="checkbox" checked={overrideHaz} onChange={(e) => setOverrideHaz(e.target.checked)} className="accent-accent" />
-                标记为 IMDG 危险品
+                {t('sp.orders.overrideHazmatLabel')}
               </label>
               {overrideHaz && (
                 <div>
-                  <label className="font-semibold text-ink-soft">IMDG 类别</label>
+                  <label className="font-semibold text-ink-soft">{t('sp.orders.overrideHazmatClass')}</label>
                   <input
                     value={overrideHazCls}
                     onChange={(e) => setOverrideHazCls(e.target.value)}
@@ -661,7 +675,7 @@ export function OrdersPage({ initialTab = 'orders' }: { initialTab?: 'orders' | 
             </div>
             <div className="mt-5 flex justify-end gap-2">
               <Button size="sm" variant="secondary" onClick={() => setOverrideTarget(null)}>
-                取消
+                {t('sp.orders.btnCancel')}
               </Button>
               <Button
                 size="sm"
@@ -671,7 +685,7 @@ export function OrdersPage({ initialTab = 'orders' }: { initialTab?: 'orders' | 
                   setOverrideTarget(null);
                 }}
               >
-                保存覆写
+                {t('sp.orders.btnSaveOverride')}
               </Button>
             </div>
           </Card>

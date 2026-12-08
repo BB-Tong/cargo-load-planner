@@ -1,4 +1,5 @@
 import { create } from 'zustand';
+import { t } from '../i18n';
 import {
   ApiError,
   adminApi,
@@ -418,7 +419,7 @@ export const useSmartPackStore = create<SmartPackState>((set, get) => ({
       ) {
         return;
       }
-      const message = err instanceof ApiError || err instanceof Error ? err.message : '业务数据加载失败';
+      const message = err instanceof ApiError || err instanceof Error ? err.message : t('sp.toast.loadFailed');
       set({
         ...EMPTY_BUSINESS_SNAPSHOT,
         loadingData: false,
@@ -434,10 +435,10 @@ export const useSmartPackStore = create<SmartPackState>((set, get) => ({
     try {
       const res = await ordersApi.create(payload);
       await get().hydrateAll();
-      get().showToast(`已新建订单 ${res.order.orderNo}`, 'ok');
+      get().showToast(t('sp.toast.createOrderOk', { orderNo: res.order.orderNo }), 'ok');
       return true;
     } catch (err) {
-      get().showToast(err instanceof ApiError ? err.message : '新建订单失败', 'err');
+      get().showToast(err instanceof ApiError ? err.message : t('sp.toast.createOrderFailed'), 'err');
       return false;
     }
   },
@@ -446,10 +447,10 @@ export const useSmartPackStore = create<SmartPackState>((set, get) => ({
     try {
       const res = await ordersApi.update(id, payload);
       await get().hydrateAll();
-      get().showToast(`已更新订单 ${res.order.orderNo}`, 'ok');
+      get().showToast(t('sp.toast.updateOrderOk', { orderNo: res.order.orderNo }), 'ok');
       return true;
     } catch (err) {
-      get().showToast(err instanceof ApiError ? err.message : '更新订单失败', 'err');
+      get().showToast(err instanceof ApiError ? err.message : t('sp.toast.updateOrderFailed'), 'err');
       if (err instanceof ApiError && err.status === 409) {
         await get().hydrateAll();
       }
@@ -461,10 +462,10 @@ export const useSmartPackStore = create<SmartPackState>((set, get) => ({
     try {
       const res = await ordersApi.createUnit(orderId, payload);
       await get().hydrateAll();
-      get().showToast(`已新增托盘 ${res.unit.unitCode}`, 'ok');
+      get().showToast(t('sp.toast.createUnitOk', { unitCode: res.unit.unitCode }), 'ok');
       return true;
     } catch (err) {
-      get().showToast(err instanceof ApiError ? err.message : '新增托盘失败', 'err');
+      get().showToast(err instanceof ApiError ? err.message : t('sp.toast.createUnitFailed'), 'err');
       return false;
     }
   },
@@ -474,7 +475,7 @@ export const useSmartPackStore = create<SmartPackState>((set, get) => ({
       const res = await ordersApi.importCsv(file);
       await get().hydrateAll();
       get().showToast(
-        `CSV 导入成功：新增 ${res.importedOrders} 笔订单，共 ${res.importedUnits} 个托盘`,
+        t('sp.toast.csvImportOk', { orders: res.importedOrders, units: res.importedUnits }),
         'ok',
       );
       return { ok: true };
@@ -487,7 +488,7 @@ export const useSmartPackStore = create<SmartPackState>((set, get) => ({
           rowErrors: details?.rowErrors,
         };
       }
-      return { ok: false, error: 'CSV 导入失败' };
+      return { ok: false, error: t('sp.toast.csvImportFailed') };
     }
   },
 
@@ -496,11 +497,15 @@ export const useSmartPackStore = create<SmartPackState>((set, get) => ({
       const res = await adminApi.seedDemo();
       await get().hydrateAll();
       get().showToast(
-        `演示数据加载成功：新增订单 ${res.summary.insertedOrders}、托盘 ${res.summary.insertedUnits}、方案 ${res.summary.insertedPlans}`,
+        t('sp.toast.seedDemoOk', {
+          orders: res.summary.insertedOrders,
+          units: res.summary.insertedUnits,
+          plans: res.summary.insertedPlans,
+        }),
         'ok',
       );
     } catch (err) {
-      get().showToast(err instanceof ApiError ? err.message : '加载演示数据失败', 'err');
+      get().showToast(err instanceof ApiError ? err.message : t('sp.toast.seedDemoFailed'), 'err');
     }
   },
 
@@ -518,9 +523,9 @@ export const useSmartPackStore = create<SmartPackState>((set, get) => ({
       set((s) => ({
         units: s.units.map((u) => (u.id === unitId ? res.unit : u)),
       }));
-      get().showToast('已保存托盘承重等级与危险品手工覆写', 'ok');
+      get().showToast(t('sp.toast.unitOverrideSaved'), 'ok');
     } catch (err) {
-      get().showToast(err instanceof ApiError ? err.message : '更新托盘属性失败', 'err');
+      get().showToast(err instanceof ApiError ? err.message : t('sp.toast.unitOverrideFailed'), 'err');
       if (err instanceof ApiError && err.status === 409) {
         await get().hydrateAll();
       }
@@ -546,7 +551,10 @@ export const useSmartPackStore = create<SmartPackState>((set, get) => ({
           lastPrecheckIssues: [],
           activePage: 'workbench',
         });
-        get().showToast(`服务端算柜完成，已生成 ${res.plans.length} 套候选方案并推荐 ${recommended.planNo}`, 'ok');
+        get().showToast(
+          t('sp.toast.solveComplete', { count: res.plans.length, planNo: recommended.planNo }),
+          'ok',
+        );
       }
       return { ok: true, taskNo: res.taskNo };
     } catch (err) {
@@ -556,7 +564,7 @@ export const useSmartPackStore = create<SmartPackState>((set, get) => ({
         set({ lastPrecheckIssues: issues });
         return { ok: false, issues };
       }
-      get().showToast(err instanceof ApiError ? err.message : '算柜求解失败', 'err');
+      get().showToast(err instanceof ApiError ? err.message : t('sp.toast.solveFailed'), 'err');
       return { ok: false };
     }
   },
@@ -586,14 +594,14 @@ export const useSmartPackStore = create<SmartPackState>((set, get) => ({
         editorDraft: buildDraftForPlan(res.plan),
         activePage: 'workbench',
       });
-      get().showToast(`方案 ${res.plan.planNo} 已中选并生成待作业虚拟柜`, 'ok');
+      get().showToast(t('sp.toast.planSelected', { planNo: res.plan.planNo }), 'ok');
     } catch (err) {
       if (err instanceof ApiError && err.status === 409) {
         set({ planConflictBanner: { planId, message: err.message } });
-        get().showToast('方案已被其他人更新，请刷新方案后重试选定', 'warn');
+        get().showToast(t('sp.toast.selectConflict'), 'warn');
         return;
       }
-      get().showToast(err instanceof ApiError ? err.message : '选定方案失败', 'err');
+      get().showToast(err instanceof ApiError ? err.message : t('sp.toast.selectFailed'), 'err');
     }
   },
 
@@ -601,9 +609,9 @@ export const useSmartPackStore = create<SmartPackState>((set, get) => ({
     try {
       await plansApi.voidOrderPlans(orderId);
       await get().hydrateAll();
-      get().showToast('订单装柜方案已作废，关联托盘已释放回未计划池', 'warn');
+      get().showToast(t('sp.toast.voidOrderPlansOk'), 'warn');
     } catch (err) {
-      get().showToast(err instanceof ApiError ? err.message : '作废方案失败', 'err');
+      get().showToast(err instanceof ApiError ? err.message : t('sp.toast.voidOrderPlansFailed'), 'err');
     }
   },
 
@@ -612,7 +620,7 @@ export const useSmartPackStore = create<SmartPackState>((set, get) => ({
     if (!plan) return;
     const toVoid = plan.containers.filter((c) => containerIds.includes(c.id));
     if (toVoid.some((c) => c.status === 'OPERATED')) {
-      get().showToast('选中的柜包含「已作业」状态，不可废止', 'err');
+      get().showToast(t('sp.toast.voidContainersOperatedErr'), 'err');
       return;
     }
 
@@ -624,14 +632,14 @@ export const useSmartPackStore = create<SmartPackState>((set, get) => ({
       set((s) => ({
         editorDraft: s.activePlanId === planId ? buildDraftForPlan(res.plan) : s.editorDraft,
       }));
-      get().showToast(`已取消 ${toVoid.length} 个柜并释放关联托盘回待排池`, 'warn');
+      get().showToast(t('sp.toast.voidContainersOk', { count: toVoid.length }), 'warn');
     } catch (err) {
       if (err instanceof ApiError && err.status === 409) {
         set({ planConflictBanner: { planId, message: err.message } });
-        get().showToast('方案版本已更新，请刷新后重试部分废止', 'warn');
+        get().showToast(t('sp.toast.voidContainersConflict'), 'warn');
         return;
       }
-      get().showToast(err instanceof ApiError ? err.message : '部分废止失败', 'err');
+      get().showToast(err instanceof ApiError ? err.message : t('sp.toast.voidContainersFailed'), 'err');
     }
   },
 
@@ -642,7 +650,7 @@ export const useSmartPackStore = create<SmartPackState>((set, get) => ({
       set({ planVersions: res.versions, loadingVersions: false });
     } catch (err) {
       set({ loadingVersions: false });
-      get().showToast(err instanceof ApiError ? err.message : '加载方案版本历史失败', 'err');
+      get().showToast(err instanceof ApiError ? err.message : t('sp.toast.fetchVersionsFailed'), 'err');
     }
   },
 
@@ -666,17 +674,17 @@ export const useSmartPackStore = create<SmartPackState>((set, get) => ({
       });
       await get().fetchPlanVersions(planId);
       get().showToast(
-        `已回滚至版本 v${versionNo}（当前最新 v${res.plan.currentVersionNo ?? 1}）`,
+        t('sp.toast.rollbackOk', { versionNo, currentVersionNo: res.plan.currentVersionNo ?? 1 }),
         'ok',
       );
     } catch (err) {
       set({ savingDraft: false });
       if (err instanceof ApiError && err.status === 409) {
         set({ planConflictBanner: { planId, message: err.message } });
-        get().showToast('回滚冲突：方案版本已被其他人修改，请先刷新方案', 'warn');
+        get().showToast(t('sp.toast.rollbackConflict'), 'warn');
         return;
       }
-      get().showToast(err instanceof ApiError ? err.message : '回滚方案版本失败', 'err');
+      get().showToast(err instanceof ApiError ? err.message : t('sp.toast.rollbackFailed'), 'err');
     }
   },
 
@@ -699,7 +707,7 @@ export const useSmartPackStore = create<SmartPackState>((set, get) => ({
       planConflictBanner: stale
         ? {
             planId: plan.id,
-            message: `恢复的本地草稿基于 v${record.baseVersion}，服务端已更新至 v${serverVersion}；直接保存将触发冲突保护`,
+            message: t('sp.draft.staleBanner', { baseVersion: record.baseVersion, serverVersion }),
           }
         : null,
       editorDraft: {
@@ -714,8 +722,8 @@ export const useSmartPackStore = create<SmartPackState>((set, get) => ({
     });
     get().showToast(
       stale
-        ? `已恢复 v${record.baseVersion} 本地草稿（服务端当前 v${serverVersion}），请核对后再处理`
-        : '已恢复未保存的 3D 本地草稿，请核对后点击「保存修改」提交服务端',
+        ? t('sp.draft.restoredStaleToast', { baseVersion: record.baseVersion, serverVersion })
+        : t('sp.draft.restoredToast'),
       'warn',
     );
   },
@@ -738,7 +746,7 @@ export const useSmartPackStore = create<SmartPackState>((set, get) => ({
         });
       }
     }
-    get().showToast('已刷新为服务端最新方案版本', 'ok');
+    get().showToast(t('sp.draft.reloadedLatest'), 'ok');
   },
 
   openEditorForPlan: (planId, containerId) => {
@@ -877,7 +885,7 @@ export const useSmartPackStore = create<SmartPackState>((set, get) => ({
       },
     });
     persistDraftSnapshot(state.currentUserId, draft.planId, draft.baseVersion, nextContainers);
-    get().showToast(`已从当前柜移出 ${unitObj?.unitCode ?? unitId}`, 'warn');
+    get().showToast(t('sp.toast.unitRemoved', { unitCode: unitObj?.unitCode ?? unitId }), 'warn');
   },
 
   addUnitToDraft: (containerId, unitId) => {
@@ -911,7 +919,7 @@ export const useSmartPackStore = create<SmartPackState>((set, get) => ({
     );
 
     if (res.unplaced.some((un) => un.id === u.id)) {
-      get().showToast(`添加失败：${u.unitCode} 超出当前柜型(${spec.code})剩余空间或载重`, 'err');
+      get().showToast(t('sp.toast.unitAddExceeded', { unitCode: u.unitCode, containerCode: spec.code }), 'err');
       return;
     }
 
@@ -936,7 +944,7 @@ export const useSmartPackStore = create<SmartPackState>((set, get) => ({
       },
     });
     persistDraftSnapshot(state.currentUserId, draft.planId, draft.baseVersion, nextContainers);
-    get().showToast(`已将 ${u.unitCode} 添加并自动排入 ${ctn.containerCode}`, 'ok');
+    get().showToast(t('sp.toast.unitAdded', { unitCode: u.unitCode, containerCode: ctn.containerCode }), 'ok');
   },
 
   changeDraftContainerType: (containerId, nextCode) => {
@@ -960,7 +968,7 @@ export const useSmartPackStore = create<SmartPackState>((set, get) => ({
     });
     set({ editorDraft: { ...draft, containers: nextContainers, dirty: true } });
     persistDraftSnapshot(state.currentUserId, draft.planId, draft.baseVersion, nextContainers);
-    get().showToast(`已切换柜型为 ${nextCode}，建议点击「单柜重算」或「保存修改」`, 'ok');
+    get().showToast(t('sp.toast.containerTypeChanged', { code: nextCode }), 'ok');
   },
 
   repackDraftSingleContainer: async (containerId) => {
@@ -1000,7 +1008,10 @@ export const useSmartPackStore = create<SmartPackState>((set, get) => ({
         editorDraft: nextDraft,
       });
       get().showToast(
-        `单柜服务端重算完成（v${res.plan.currentVersionNo ?? 1}，加权装载率 ${res.plan.weightedLoadPct}%）`,
+        t('sp.toast.repackContainerOk', {
+          version: res.plan.currentVersionNo ?? 1,
+          pct: res.plan.weightedLoadPct,
+        }),
         'ok',
       );
     } catch (err) {
@@ -1008,10 +1019,10 @@ export const useSmartPackStore = create<SmartPackState>((set, get) => ({
       if (err instanceof ApiError && err.status === 409) {
         persistDraftSnapshot(state.currentUserId, draft.planId, draft.baseVersion, draft.containers);
         set({ planConflictBanner: { planId: plan.id, message: err.message } });
-        get().showToast('方案版本冲突，本地修改已保存在浏览器草稿中，请刷新后再试', 'warn');
+        get().showToast(t('sp.toast.repackConflict'), 'warn');
         return;
       }
-      get().showToast(err instanceof ApiError ? err.message : '单柜服务端重算失败', 'err');
+      get().showToast(err instanceof ApiError ? err.message : t('sp.toast.repackContainerFailed'), 'err');
     }
   },
 
@@ -1039,7 +1050,10 @@ export const useSmartPackStore = create<SmartPackState>((set, get) => ({
         editorDraft: nextDraft,
       });
       get().showToast(
-        `订单级服务端重算完成（v${res.plan.currentVersionNo ?? 1}，新加权装载率 ${res.plan.weightedLoadPct}%）`,
+        t('sp.toast.repackOrderOk', {
+          version: res.plan.currentVersionNo ?? 1,
+          pct: res.plan.weightedLoadPct,
+        }),
         'ok',
       );
     } catch (err) {
@@ -1047,10 +1061,10 @@ export const useSmartPackStore = create<SmartPackState>((set, get) => ({
       if (err instanceof ApiError && err.status === 409) {
         persistDraftSnapshot(state.currentUserId, draft.planId, draft.baseVersion, draft.containers);
         set({ planConflictBanner: { planId: plan.id, message: err.message } });
-        get().showToast('方案版本冲突，本地修改已保存在浏览器草稿中，请刷新后再试', 'warn');
+        get().showToast(t('sp.toast.repackConflict'), 'warn');
         return;
       }
-      get().showToast(err instanceof ApiError ? err.message : '订单全量重算失败', 'err');
+      get().showToast(err instanceof ApiError ? err.message : t('sp.toast.repackOrderFailed'), 'err');
     }
   },
 
@@ -1065,7 +1079,7 @@ export const useSmartPackStore = create<SmartPackState>((set, get) => ({
     try {
       const res = await plansApi.saveDraft(plan.id, {
         containers: draft.containers,
-        changeSummary: '3D 工作台人工微调保存',
+        changeSummary: t('sp.draft.manualSaveSummary'),
         expectedVersion: draft.baseVersion,
       });
       clearDraftFromSession(get().currentUserId ?? '', plan.id);
@@ -1092,17 +1106,17 @@ export const useSmartPackStore = create<SmartPackState>((set, get) => ({
         activeTaskNo: res.plan.taskNo,
         editorDraft: savedDraft,
       });
-      get().showToast(`已保存并校验 3D 方案（当前版本 v${res.plan.currentVersionNo ?? 1}）`, 'ok');
+      get().showToast(t('sp.toast.saveDraftOk', { version: res.plan.currentVersionNo ?? 1 }), 'ok');
     } catch (err) {
       set({ savingDraft: false });
       persistDraftSnapshot(state.currentUserId, draft.planId, draft.baseVersion, draft.containers);
       if (err instanceof ApiError && err.status === 409) {
         set({ planConflictBanner: { planId: plan.id, message: err.message } });
-        get().showToast('保存冲突：他人已更新此方案，本地修改已备份至浏览器草稿', 'warn');
+        get().showToast(t('sp.toast.saveDraftConflict'), 'warn');
         return;
       }
       get().showToast(
-        err instanceof ApiError ? err.message : '保存方案失败，修改已暂存浏览器草稿',
+        err instanceof ApiError ? err.message : t('sp.toast.saveDraftFailed'),
         'err',
       );
     }
@@ -1119,9 +1133,9 @@ export const useSmartPackStore = create<SmartPackState>((set, get) => ({
       set((s) => ({
         containers: s.containers.map((c) => (c.code === code ? res.container : c)),
       }));
-      get().showToast(`已保存柜型 ${code} 参数`, 'ok');
+      get().showToast(t('sp.toast.saveContainerSpecOk', { code }), 'ok');
     } catch (err) {
-      get().showToast(err instanceof ApiError ? err.message : '更新柜型失败', 'err');
+      get().showToast(err instanceof ApiError ? err.message : t('sp.toast.saveContainerSpecFailed'), 'err');
       if (err instanceof ApiError && err.status === 409) {
         await get().hydrateAll();
       }
@@ -1139,9 +1153,9 @@ export const useSmartPackStore = create<SmartPackState>((set, get) => ({
         repackConfig: res.repackConfig,
         ruleConfigVersion: res.ruleConfigVersion,
       });
-      get().showToast('装柜约束规则已持久化生效', 'ok');
+      get().showToast(t('sp.toast.saveRulesOk'), 'ok');
     } catch (err) {
-      get().showToast(err instanceof ApiError ? err.message : '更新装柜规则失败', 'err');
+      get().showToast(err instanceof ApiError ? err.message : t('sp.toast.saveRulesFailed'), 'err');
       if (err instanceof ApiError && err.status === 409) {
         await get().hydrateAll();
       }
@@ -1159,9 +1173,9 @@ export const useSmartPackStore = create<SmartPackState>((set, get) => ({
         repackConfig: res.repackConfig,
         ruleConfigVersion: res.ruleConfigVersion,
       });
-      get().showToast('重排阈值已持久化生效', 'ok');
+      get().showToast(t('sp.toast.saveRepackOk'), 'ok');
     } catch (err) {
-      get().showToast(err instanceof ApiError ? err.message : '更新重排阈值失败', 'err');
+      get().showToast(err instanceof ApiError ? err.message : t('sp.toast.saveRepackFailed'), 'err');
       if (err instanceof ApiError && err.status === 409) {
         await get().hydrateAll();
       }
@@ -1174,9 +1188,9 @@ export const useSmartPackStore = create<SmartPackState>((set, get) => ({
     try {
       const res = await integrationApi.mockOrder(concreteBrand);
       await get().hydrateAll();
-      get().showToast(`已通过 Mock 报文注入新订单 ${res.orderNo}（${res.unitCount} 托齐套）`, 'ok');
+      get().showToast(t('sp.toast.mockOrderOk', { orderNo: res.orderNo, unitCount: res.unitCount }), 'ok');
     } catch (err) {
-      get().showToast(err instanceof ApiError ? err.message : 'Mock 注入订单失败', 'err');
+      get().showToast(err instanceof ApiError ? err.message : t('sp.toast.mockOrderFailed'), 'err');
     }
   },
 
@@ -1190,11 +1204,14 @@ export const useSmartPackStore = create<SmartPackState>((set, get) => ({
       });
       await get().hydrateAll();
       get().showToast(
-        `实绩重算完成：计划 ${res.record.plannedLoadPct}% → 实绩 ${res.record.actualLoadPct}%`,
+        t('sp.toast.actualRecalcOk', {
+          planned: res.record.plannedLoadPct,
+          actual: res.record.actualLoadPct,
+        }),
         'ok',
       );
     } catch (err) {
-      get().showToast(err instanceof ApiError ? err.message : '实绩重算失败', 'err');
+      get().showToast(err instanceof ApiError ? err.message : t('sp.toast.actualRecalcFailed'), 'err');
     }
   },
 
@@ -1202,10 +1219,10 @@ export const useSmartPackStore = create<SmartPackState>((set, get) => ({
     try {
       const res = await integrationApi.createActualRecord({ mode: 'manual', ...payload });
       await get().hydrateAll();
-      get().showToast(`已录入实绩复盘记录 ${res.record.realCtnNo}`, 'ok');
+      get().showToast(t('sp.toast.actualAddOk', { ctnNo: res.record.realCtnNo }), 'ok');
       return true;
     } catch (err) {
-      get().showToast(err instanceof ApiError ? err.message : '录入实绩记录失败', 'err');
+      get().showToast(err instanceof ApiError ? err.message : t('sp.toast.actualAddFailed'), 'err');
       return false;
     }
   },

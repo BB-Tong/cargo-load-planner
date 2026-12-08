@@ -60,14 +60,155 @@ const API_ERROR_KEY_MAP: Partial<Record<string, MessageKey>> = {
   FST_ERR_RATE_LIMIT: 'sp.api.err.TOO_MANY_REQUESTS',
   NETWORK_ERROR: 'sp.api.err.NETWORK_ERROR',
   INTERNAL_ERROR: 'sp.api.err.INTERNAL_ERROR',
+  ORDER_ALREADY_SELECTED: 'sp.api.err.ORDER_ALREADY_SELECTED',
+  HARD_CONSTRAINT_FAILED: 'sp.api.err.HARD_CONSTRAINT_FAILED',
+  ORDER_BRAND_CHANGE_FORBIDDEN: 'sp.api.err.ORDER_BRAND_CHANGE_FORBIDDEN',
+  ORDER_NOT_FOUND: 'sp.api.err.ORDER_NOT_FOUND',
+  PART_NOT_FOUND: 'sp.api.err.PART_NOT_FOUND',
+  UNIT_NOT_FOUND: 'sp.api.err.UNIT_NOT_FOUND',
+  PLAN_NOT_FOUND: 'sp.api.err.PLAN_NOT_FOUND',
+  CONTAINER_NOT_FOUND: 'sp.api.err.CONTAINER_NOT_FOUND',
+  CONTAINER_VOIDED: 'sp.api.err.CONTAINER_VOIDED',
+  INVALID_CONTAINER_CODE: 'sp.api.err.INVALID_CONTAINER_CODE',
+  INVALID_CONTAINER_STATUS: 'sp.api.err.INVALID_CONTAINER_STATUS',
+  INVALID_PLACEMENT_COORDINATES: 'sp.api.err.INVALID_PLACEMENT_COORDINATES',
+  INVALID_PLAN_STATUS: 'sp.api.err.INVALID_PLAN_STATUS',
+  INVALID_USER_ID: 'sp.api.err.INVALID_USER_ID',
+  INVALID_VERSION_NO: 'sp.api.err.INVALID_VERSION_NO',
+  MIXED_BRAND_BATCH_FORBIDDEN: 'sp.api.err.MIXED_BRAND_BATCH_FORBIDDEN',
+  MISSING_RULE_CONFIG: 'sp.api.err.MISSING_RULE_CONFIG',
+  OCEAN_RULE_NOT_FOUND: 'sp.api.err.OCEAN_RULE_NOT_FOUND',
+  RULES_NOT_FOUND: 'sp.api.err.RULES_NOT_FOUND',
+  PLAN_SELECTED: 'sp.api.err.PLAN_SELECTED',
+  PRECHECK_FAILED: 'sp.api.err.PRECHECK_FAILED',
+  SOLVE_ALREADY_RUNNING: 'sp.api.err.SOLVE_ALREADY_RUNNING',
+  PHYSICAL_VALIDATION_FAILED: 'sp.api.err.PHYSICAL_VALIDATION_FAILED',
+  CSV_EMPTY: 'sp.api.err.CSV_EMPTY',
+  CSV_FILE_REQUIRED: 'sp.api.err.CSV_FILE_REQUIRED',
+  CSV_MISSING_COLUMNS: 'sp.api.err.CSV_MISSING_COLUMNS',
+  CSV_VALIDATION_ERROR: 'sp.api.err.CSV_VALIDATION_ERROR',
+  EMPTY_CONTAINER: 'sp.api.err.EMPTY_CONTAINER',
+  EMPTY_ACTIVE_CONTAINER: 'sp.api.err.EMPTY_ACTIVE_CONTAINER',
+  USER_NOT_FOUND: 'sp.api.err.USER_NOT_FOUND',
+  VERSION_NOT_FOUND: 'sp.api.err.VERSION_NOT_FOUND',
+  WORKER_SOLVE_FAILED: 'sp.api.err.WORKER_SOLVE_FAILED',
 };
+
+const CHECK_CODE_KEY_MAP: Record<string, MessageKey> = {
+  VGM: 'sp.check.VGM',
+  PAYLOAD: 'sp.check.PAYLOAD',
+  FLOOR_LOAD: 'sp.check.FLOOR_LOAD',
+  COG_ECCENTRIC: 'sp.check.COG_ECCENTRIC',
+  CO_LOAD: 'sp.check.CO_LOAD',
+  HAZMAT: 'sp.check.HAZMAT',
+  AXLE: 'sp.check.AXLE',
+};
+
+function sanitizeDetailText(value: unknown, locale: Locale): string {
+  if (typeof value !== 'string') return '';
+  if (locale === 'zh') return value.trim();
+  return value
+    .replace(/[\u4e00-\u9fff\u3001-\u3003\u3008-\u3011\uff08\uff09\uff1a\uff1b\uff0c]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function extractOrderPlanRefs(fallbackMessage?: string, details?: unknown): string[] {
+  const refs = new Set<string>();
+  if (details && typeof details === 'object') {
+    const d = details as { planNo?: unknown; orderNos?: unknown };
+    if (typeof d.planNo === 'string' && d.planNo.trim()) {
+      refs.add(d.planNo.trim());
+    }
+    if (Array.isArray(d.orderNos)) {
+      for (const item of d.orderNos) {
+        if (typeof item === 'string' && item.trim()) refs.add(item.trim());
+      }
+    }
+  }
+  if (fallbackMessage) {
+    const matches = fallbackMessage.match(/[A-Za-z0-9]+(?:[-_/][A-Za-z0-9]+)+|\b[A-Z]{2,}[A-Z0-9_-]*\b/g);
+    if (matches) {
+      for (const token of matches) refs.add(token);
+    }
+  }
+  return Array.from(refs);
+}
+
+function formatHardConstraintError(
+  fallbackMessage: string | undefined,
+  locale: Locale,
+  details?: unknown,
+): string {
+  if (details && typeof details === 'object') {
+    const d = details as {
+      containerSeq?: unknown;
+      containerCode?: unknown;
+      failures?: Array<{
+        code?: unknown;
+        label?: unknown;
+        actualText?: unknown;
+        thresholdText?: unknown;
+      }>;
+    };
+    const failures = Array.isArray(d.failures) ? d.failures : [];
+    const containerCode = typeof d.containerCode === 'string' ? d.containerCode.trim() : '';
+    const sep = locale === 'zh' ? '\uff1b' : '; ';
+    const reasons = failures
+      .map((f) => {
+        const codeStr = typeof f.code === 'string' ? f.code : '';
+        const mappedKey = CHECK_CODE_KEY_MAP[codeStr];
+        const cleanLabel = sanitizeDetailText(f.label, locale);
+        const label = mappedKey
+          ? t(mappedKey, undefined, locale)
+          : cleanLabel || t('sp.check.UNKNOWN', undefined, locale);
+        const actual = sanitizeDetailText(f.actualText, locale) || 'FAIL';
+        const limit = sanitizeDetailText(f.thresholdText, locale);
+        return limit
+          ? t('sp.api.err.constraintReason', { label, actual, limit }, locale)
+          : t('sp.api.err.constraintReasonNoLimit', { label, actual }, locale);
+      })
+      .join(sep);
+
+    if (typeof d.containerSeq === 'number' && reasons) {
+      return t(
+        'sp.api.err.HARD_CONSTRAINT_FAILED_DETAIL',
+        { seq: d.containerSeq, containerCode: containerCode || '-', reasons },
+        locale,
+      );
+    }
+    if (containerCode && reasons) {
+      return t(
+        'sp.api.err.HARD_CONSTRAINT_FAILED_NO_SEQ',
+        { containerCode, reasons },
+        locale,
+      );
+    }
+  }
+  const cleanFallback = sanitizeDetailText(fallbackMessage, locale);
+  if (cleanFallback && (!/[\u4e00-\u9fff]/.test(cleanFallback))) {
+    return `${t('sp.api.err.HARD_CONSTRAINT_FAILED', undefined, locale)}: ${cleanFallback}`;
+  }
+  return t('sp.api.err.HARD_CONSTRAINT_FAILED', undefined, locale);
+}
 
 export function translateApiError(
   code: string,
   status: number,
   fallbackMessage?: string,
   locale: Locale = getLocale(),
+  details?: unknown,
 ): string {
+  if (code === 'ORDER_ALREADY_SELECTED') {
+    const refs = extractOrderPlanRefs(fallbackMessage, details);
+    if (refs.length > 0) {
+      return t('sp.api.err.ORDER_ALREADY_SELECTED_DETAIL', { refs: refs.join(', ') }, locale);
+    }
+    return t('sp.api.err.ORDER_ALREADY_SELECTED', undefined, locale);
+  }
+  if (code === 'HARD_CONSTRAINT_FAILED') {
+    return formatHardConstraintError(fallbackMessage, locale, details);
+  }
   const key = API_ERROR_KEY_MAP[code];
   if (key) {
     return t(key, undefined, locale);
@@ -104,7 +245,7 @@ async function parseErrorResponse(res: Response): Promise<ApiError> {
       return new ApiError(
         res.status,
         code,
-        translateApiError(code, res.status, json.error.message),
+        translateApiError(code, res.status, json.error.message, getLocale(), json.error.details),
         json.error.details,
       );
     }

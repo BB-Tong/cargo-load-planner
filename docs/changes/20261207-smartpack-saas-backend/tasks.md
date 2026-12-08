@@ -416,7 +416,7 @@
 ---
 
 #### `R2-P1-5`：认证、订单和草稿双语（原 P1 #1，复审 P1 #5）
-- [ ] **状态**：待执行
+- [x] **状态**：已完成（在 `src/i18n/{zh.ts,en.ts}` 补齐认证异常兜底、订单空态/操作/弹窗、3D 草稿恢复/冲突提示与业务错误码词典；更新 `src/smartpack/api/client.ts` 对 `ORDER_ALREADY_SELECTED` 与 `HARD_CONSTRAINT_FAILED` 按双语格式化并保留订单/方案/柜号与限值明细；完成 `authStore.ts`、`store.ts`、`OrdersPage.tsx` 全面 `i18n` 接入并通过 `i18n.test.ts` 键/参数一致性、无残留 CJK 源码校验及全套门禁）
 - **允许改动文件**：`src/smartpack/{authStore.ts,api/client.ts,pages/OrdersPage.tsx,store.ts}`、`src/i18n/{zh.ts,en.ts,i18n.test.ts}`
 - **禁止触碰**：`src/scene/`、`server/`、`deploy/`
 - **完成标准**：补齐认证异常兜底、订单空态及操作、草稿恢复提示和业务错误码词典。用英文会话触发 `ORDER_ALREADY_SELECTED`、`HARD_CONSTRAINT_FAILED`，验证柜号和限值细节仍可读；同时检查中文及双语键、参数一致性。

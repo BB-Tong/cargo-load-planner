@@ -1,4 +1,5 @@
 import { create } from 'zustand';
+import { t } from '../i18n';
 import { ApiError, authApi, setSessionExpiredHandler } from './api/client';
 import { useSmartPackStore } from './store';
 import type { AuthUser } from './types';
@@ -46,7 +47,7 @@ export const useAuthStore = create<AuthState>((set) => ({
       set({ status: 'authenticated', user, error: null, sessionExpiredNotice: null });
       return true;
     } catch (err) {
-      const msg = err instanceof ApiError ? err.message : '登录失败，请稍后重试';
+      const msg = err instanceof ApiError ? err.message : t('sp.auth.loginFailed');
       set({ error: msg });
       return false;
     }
@@ -71,7 +72,7 @@ export const useAuthStore = create<AuthState>((set) => ({
       set({ user, error: null });
       return true;
     } catch (err) {
-      const msg = err instanceof ApiError ? err.message : '修改密码失败';
+      const msg = err instanceof ApiError ? err.message : t('sp.auth.changePasswordFailed');
       set({ error: msg });
       return false;
     }
@@ -82,7 +83,7 @@ export const useAuthStore = create<AuthState>((set) => ({
     set({
       status: 'unauthenticated',
       user: null,
-      sessionExpiredNotice: message || '登录态已过期，请重新登录（未保存的 3D 草稿已自动保留）',
+      sessionExpiredNotice: message || t('sp.auth.sessionExpiredNotice'),
     });
   },
 

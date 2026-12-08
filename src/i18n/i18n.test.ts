@@ -5,8 +5,11 @@ import { materialDef } from '../domain/materials';
 import { optimise } from '../packing';
 import { ApiError, requestJson } from '../smartpack/api/client';
 import apiClientSource from '../smartpack/api/client.ts?raw';
+import authStoreSource from '../smartpack/authStore.ts?raw';
 import changePasswordModalSource from '../smartpack/components/ChangePasswordModal.tsx?raw';
 import loginPageSource from '../smartpack/pages/LoginPage.tsx?raw';
+import ordersPageSource from '../smartpack/pages/OrdersPage.tsx?raw';
+import smartPackStoreSource from '../smartpack/store.ts?raw';
 import { evaluatePlan } from '../state/evaluate';
 import { getLocale, LOCALE_STORAGE_KEY, setLocale, t } from './index';
 import { en, type MessageKey } from './en';
@@ -155,11 +158,14 @@ describe('i18n dictionaries and runtime', () => {
     expect(reasonsZh['diesel-fill#0']).toBe(t('pack.needsTanker', undefined, 'zh'));
   });
 
-  it('keeps LoginPage, ChangePasswordModal, and API client free of hardcoded CJK text', () => {
+  it('keeps LoginPage, ChangePasswordModal, OrdersPage, authStore, smartPackStore, and API client free of hardcoded CJK text', () => {
     const cjkPattern = /[\u4e00-\u9fff]/;
     expect(loginPageSource).not.toMatch(cjkPattern);
     expect(changePasswordModalSource).not.toMatch(cjkPattern);
     expect(apiClientSource).not.toMatch(cjkPattern);
+    expect(authStoreSource).not.toMatch(cjkPattern);
+    expect(ordersPageSource).not.toMatch(cjkPattern);
+    expect(smartPackStoreSource).not.toMatch(cjkPattern);
   });
 
   it('translates API error responses by stable error code for en and zh locales', async () => {
@@ -348,6 +354,89 @@ describe('i18n dictionaries and runtime', () => {
       }
       expect(zh500Err).toBeInstanceOf(ApiError);
       expect((zh500Err as ApiError).message).toBe(t('sp.api.err.REQUEST_ERROR', { status: 500 }, 'zh'));
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it('preserves container, order/plan refs, and limit details for ORDER_ALREADY_SELECTED and HARD_CONSTRAINT_FAILED in en and zh', async () => {
+    const originalFetch = globalThis.fetch;
+    const cjkPattern = /[\u4e00-\u9fff]/;
+    const jsonResponse = (status: number, body: unknown) =>
+      new Response(JSON.stringify(body), {
+        status,
+        headers: { 'Content-Type': 'application/json' },
+      });
+
+    try {
+      for (const locale of ['en', 'zh'] as const) {
+        setLocale(locale);
+
+        globalThis.fetch = vi.fn(async () =>
+          jsonResponse(409, {
+            error: {
+              code: 'ORDER_ALREADY_SELECTED',
+              message: '所选订单已被方案 PLN-20261208-009 (ORD-001) 选定锁定，禁止重复算柜或选定',
+            },
+          }),
+        ) as unknown as typeof fetch;
+
+        let lockedErr: unknown;
+        try {
+          await requestJson('/plans/solve', { method: 'POST', body: {} });
+        } catch (err) {
+          lockedErr = err;
+        }
+        expect(lockedErr).toBeInstanceOf(ApiError);
+        const lockedMsg = (lockedErr as ApiError).message;
+        expect(lockedMsg).toContain('PLN-20261208-009');
+        expect(lockedMsg).toContain('ORD-001');
+        if (locale === 'en') {
+          expect(lockedMsg).not.toMatch(cjkPattern);
+        }
+
+        globalThis.fetch = vi.fn(async () =>
+          jsonResponse(422, {
+            error: {
+              code: 'HARD_CONSTRAINT_FAILED',
+              message: '第 2 柜（40HQ）未通过硬约束校验：VGM 总重(32600 kg，要求 ≤ 30480 kg)',
+              details: {
+                containerId: 'ctn-2',
+                containerSeq: 2,
+                containerCode: '40HQ',
+                failures: [
+                  {
+                    code: 'VGM',
+                    label: 'VGM 总重',
+                    actualText: '32600 kg',
+                    thresholdText: '≤ 30480 kg',
+                    status: 'FAIL',
+                  },
+                ],
+              },
+            },
+          }),
+        ) as unknown as typeof fetch;
+
+        let hardErr: unknown;
+        try {
+          await requestJson('/plans/p1/draft', { method: 'PUT', body: {} });
+        } catch (err) {
+          hardErr = err;
+        }
+        expect(hardErr).toBeInstanceOf(ApiError);
+        const hardMsg = (hardErr as ApiError).message;
+        expect(hardMsg).toContain('2');
+        expect(hardMsg).toContain('40HQ');
+        expect(hardMsg).toContain('32600 kg');
+        expect(hardMsg).toContain('≤ 30480 kg');
+        if (locale === 'en') {
+          expect(hardMsg).not.toMatch(cjkPattern);
+          expect(hardMsg).toContain('VGM Weight');
+        } else {
+          expect(hardMsg).toContain('VGM 总重');
+        }
+      }
     } finally {
       globalThis.fetch = originalFetch;
     }
