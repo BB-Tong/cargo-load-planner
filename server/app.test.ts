@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { buildApp } from './app';
-import { loadEnv } from './config/env';
+import { buildPostgresUrl, loadEnv } from './config/env';
 import { withTenantTx, type DbClient, type DbPool } from './db/pool';
 import { runInitialSeed } from './db/seed';
 
@@ -119,6 +119,56 @@ describe('Slice 1 server foundation', () => {
         }),
       ).toThrow(/DATABASE_URL/);
     }
+  });
+
+  it('builds lossless PostgreSQL URLs for reserved password chars and non-default usernames (R2-P0-9)', () => {
+    const reservedAppPass = 'App#Pass@2026:%&?';
+    const reservedAdminPass = 'Adm#Pass@2026:!/=';
+    const rawUrl = buildPostgresUrl({
+      host: 'postgres',
+      port: 5432,
+      database: 'smartpack_custom',
+      user: 'sp_custom_app',
+      password: reservedAppPass,
+    });
+    const parsedDirect = new URL(rawUrl);
+    expect(parsedDirect.username).toBe('sp_custom_app');
+    expect(decodeURIComponent(parsedDirect.password)).toBe(reservedAppPass);
+    expect(parsedDirect.pathname).toBe('/smartpack_custom');
+
+    const envFromDiscrete = loadEnv({
+      NODE_ENV: 'production',
+      JWT_SECRET: 'a-very-strong-production-secret-key-at-least-32-chars',
+      DEFAULT_ADMIN_PASSWORD: 'ProdInit#9xK2mQ7v',
+      POSTGRES_HOST: 'postgres',
+      POSTGRES_PORT: '5432',
+      POSTGRES_DB: 'smartpack_custom',
+      POSTGRES_APP_USER: 'sp_custom_app',
+      POSTGRES_APP_PASSWORD: reservedAppPass,
+      POSTGRES_ADMIN_USER: 'sp_custom_admin',
+      POSTGRES_ADMIN_PASSWORD: reservedAdminPass,
+    });
+
+    const parsedApp = new URL(envFromDiscrete.DATABASE_URL);
+    expect(parsedApp.hostname).toBe('postgres');
+    expect(parsedApp.username).toBe('sp_custom_app');
+    expect(decodeURIComponent(parsedApp.password)).toBe(reservedAppPass);
+    expect(parsedApp.pathname).toBe('/smartpack_custom');
+
+    const parsedAdmin = new URL(envFromDiscrete.DATABASE_ADMIN_URL);
+    expect(parsedAdmin.username).toBe('sp_custom_admin');
+    expect(decodeURIComponent(parsedAdmin.password)).toBe(reservedAdminPass);
+
+    expect(() =>
+      loadEnv({
+        NODE_ENV: 'production',
+        JWT_SECRET: 'a-very-strong-production-secret-key-at-least-32-chars',
+        DEFAULT_ADMIN_PASSWORD: 'ProdInit#9xK2mQ7v',
+        POSTGRES_DB: 'smartpack_custom',
+        POSTGRES_APP_USER: 'sp_custom_app',
+        POSTGRES_APP_PASSWORD: 'smartpack_app_change_me',
+      }),
+    ).toThrow(/DATABASE_URL/);
   });
 
   it('runInitialSeed refuses default or placeholder admin password in production before inserting admin', async () => {

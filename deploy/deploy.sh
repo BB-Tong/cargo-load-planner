@@ -35,6 +35,9 @@ read_env_var() {
   local fallback="${2:-}"
   local val
   val="$(grep -E "^${key}=" "${ENV_FILE}" | tail -n 1 | cut -d '=' -f2- || true)"
+  if [[ "${val}" =~ ^\".*\"$ ]] || [[ "${val}" =~ ^\'.*\'$ ]]; then
+    val="${val:1:${#val}-2}"
+  fi
   if [[ -z "${val}" ]]; then
     echo "${fallback}"
   else
@@ -110,7 +113,13 @@ fi
 WEB_PORT="$(read_env_var WEB_PORT 8080)"
 DEFAULT_ADMIN_USERNAME="$(read_env_var DEFAULT_ADMIN_USERNAME admin)"
 POSTGRES_ADMIN_USER="$(read_env_var POSTGRES_ADMIN_USER smartpack_admin)"
+POSTGRES_APP_USER="$(read_env_var POSTGRES_APP_USER smartpack_app)"
 POSTGRES_DB="$(read_env_var POSTGRES_DB smartpack)"
+
+if [[ "${POSTGRES_APP_USER}" == "${POSTGRES_ADMIN_USER}" ]]; then
+  echo "Error: POSTGRES_APP_USER (${POSTGRES_APP_USER}) must differ from POSTGRES_ADMIN_USER." >&2
+  exit 1
+fi
 
 echo "Building and starting SmartPack KD full-stack containers..."
 docker compose --env-file "${ENV_FILE}" -f "${COMPOSE_FILE}" up -d --build

@@ -33,6 +33,18 @@ export function isForbiddenProductionAdminPassword(value: string | undefined): b
   return PLACEHOLDER_SECRET_RE.test(trimmed);
 }
 
+export function buildPostgresUrl(parts: {
+  host: string;
+  port: number;
+  database: string;
+  user: string;
+  password: string;
+}): string {
+  const safeHost =
+    parts.host.includes(':') && !parts.host.startsWith('[') ? `[${parts.host}]` : parts.host;
+  return `postgres://${encodeURIComponent(parts.user)}:${encodeURIComponent(parts.password)}@${safeHost}:${parts.port}/${encodeURIComponent(parts.database)}`;
+}
+
 export function isForbiddenProductionDbUrl(value: string | undefined): boolean {
   const trimmed = value?.trim() ?? '';
   if (!trimmed) return true;
@@ -76,6 +88,40 @@ export function loadEnv(raw: Record<string, string | undefined> = process.env): 
   const nodeEnvRaw = raw.NODE_ENV;
   const nodeEnv: 'development' | 'test' | 'production' =
     nodeEnvRaw === 'production' || nodeEnvRaw === 'test' ? nodeEnvRaw : 'development';
+
+  const discreteHost = raw.POSTGRES_HOST?.trim() || 'localhost';
+  const discretePortRaw = raw.POSTGRES_PORT?.trim();
+  const discretePort = discretePortRaw ? Number(discretePortRaw) : 5432;
+  const discreteDb = raw.POSTGRES_DB?.trim() || 'smartpack';
+  const hasDiscretePortValid = Number.isInteger(discretePort) && discretePort >= 1 && discretePort <= 65535;
+
+  const normalizedRaw: Record<string, string | undefined> = { ...raw };
+  if (
+    (!normalizedRaw.DATABASE_URL || normalizedRaw.DATABASE_URL.trim().length === 0) &&
+    hasDiscretePortValid &&
+    (raw.POSTGRES_APP_USER !== undefined || raw.POSTGRES_APP_PASSWORD !== undefined)
+  ) {
+    normalizedRaw.DATABASE_URL = buildPostgresUrl({
+      host: discreteHost,
+      port: discretePort,
+      database: discreteDb,
+      user: raw.POSTGRES_APP_USER?.trim() || 'smartpack_app',
+      password: raw.POSTGRES_APP_PASSWORD ?? '',
+    });
+  }
+  if (
+    (!normalizedRaw.DATABASE_ADMIN_URL || normalizedRaw.DATABASE_ADMIN_URL.trim().length === 0) &&
+    hasDiscretePortValid &&
+    (raw.POSTGRES_ADMIN_USER !== undefined || raw.POSTGRES_ADMIN_PASSWORD !== undefined)
+  ) {
+    normalizedRaw.DATABASE_ADMIN_URL = buildPostgresUrl({
+      host: discreteHost,
+      port: discretePort,
+      database: discreteDb,
+      user: raw.POSTGRES_ADMIN_USER?.trim() || 'smartpack_admin',
+      password: raw.POSTGRES_ADMIN_PASSWORD ?? '',
+    });
+  }
 
   const schema = z
     .object({
@@ -143,7 +189,7 @@ export function loadEnv(raw: Record<string, string | undefined> = process.env): 
       }
     });
 
-  const parsed = schema.parse(raw);
+  const parsed = schema.parse(normalizedRaw);
   const databaseUrl =
     parsed.DATABASE_URL && parsed.DATABASE_URL.trim().length > 0
       ? parsed.DATABASE_URL

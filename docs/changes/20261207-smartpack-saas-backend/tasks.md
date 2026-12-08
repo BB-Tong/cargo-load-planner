@@ -354,7 +354,7 @@
 ---
 
 #### `R2-P0-9`：非默认数据库凭据的首次启动（原 P0 #11）
-- [ ] **状态**：待执行
+- [x] **状态**：已完成
 - **允许改动文件**：`deploy/{docker-compose.yml,postgres-init.sql,.env.example,deploy.sh}`、`server/config/env.ts`、`server/db/rls.integration.test.ts`（配置断言）
 - **禁止触碰**：业务路由 `server/routes/`、前端 `src/`，严禁提交 `.env`
 - **完成标准**：统一 Compose、PostgreSQL 初始化和 API 对数据库用户名、密码的处理，正确传递 URI 保留字符。用隔离的空数据卷、非默认运行角色和含 `#` 的测试密码在远端 Docker 实际启动，核对迁移、种子、API 健康检查及一次业务读写，记录结果时隐藏凭据。

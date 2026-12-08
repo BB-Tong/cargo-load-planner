@@ -71,13 +71,18 @@ describe('PostgreSQL RLS schema, deployment suite & tenant tx guards', () => {
     expect(pgInit).toContain('PASSWORD %L');
     expect(pgInit).toContain('NOSUPERUSER');
     expect(pgInit).toContain('NOBYPASSRLS');
+    expect(pgInit).toContain('v_user = current_user');
     expect(pgInit).not.toContain("PASSWORD 'smartpack_app_change_me'");
 
     expect(compose).toContain('postgres:16-alpine');
     expect(compose).toContain('AUTO_MIGRATE_ON_BOOT: "true"');
     expect(compose).toContain('smartpack_app');
+    expect(compose).toContain('POSTGRES_HOST: postgres');
     expect(compose).toContain('POSTGRES_APP_USER');
     expect(compose).toContain('POSTGRES_APP_PASSWORD');
+    expect(compose).toContain('POSTGRES_ADMIN_USER');
+    expect(compose).toContain('POSTGRES_ADMIN_PASSWORD');
+    expect(compose).not.toContain('DATABASE_URL: postgres://${');
     expect(compose).toContain('service_healthy');
     expect(compose).not.toContain('Admin@123456');
     expect(compose).not.toContain('smartpack_app_change_me');
