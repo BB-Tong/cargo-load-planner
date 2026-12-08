@@ -205,6 +205,46 @@ export function resolveOceanDestRuleForContainer(params: {
   };
 }
 
+/** Re-evaluate every container in a draft using per-container ocean rule resolution identical to server checks. */
+export function reevaluateContainersWithOceanRules(params: {
+  containers: SolvedContainer[];
+  containerSpecs: ContainerTypeSpec[];
+  orders: Array<Pick<KdOrder, 'id' | 'destCountry' | 'shippingLine'>>;
+  oceanRules: OceanDestRule[];
+  loadingRule: LoadingRuleConfig;
+  repackConfig: RepackConfig;
+  fallbackDestCountry?: string;
+}): SolvedContainer[] {
+  const {
+    containers,
+    containerSpecs,
+    orders,
+    oceanRules,
+    loadingRule,
+    repackConfig,
+    fallbackDestCountry,
+  } = params;
+
+  return containers.map((c) => {
+    const spec = containerSpecs.find((cs) => cs.code === c.containerCode) ?? containerSpecs[0];
+    if (!spec) return c;
+    const destRule = resolveOceanDestRuleForContainer({
+      containerCode: c.containerCode,
+      destRules: oceanRules,
+      orders,
+      placements: c.placements,
+      fallbackOrderId: c.orderId,
+      fallbackDestCountry,
+    });
+    const evalRes = evaluateContainer(c.placements, spec, loadingRule, repackConfig, destRule);
+    return {
+      ...c,
+      unitCount: c.placements.length,
+      ...evalRes,
+    };
+  });
+}
+
 /** Can `upper` rest on `lower` according to bearing level matrix? */
 export function canStackBearing(upper: BearingLevel, lower: BearingLevel): boolean {
   if (upper === 'A') return false; // A must sit on floor

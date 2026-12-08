@@ -7,7 +7,7 @@ import {
   ordersApi,
   plansApi,
 } from './api/client';
-import { evaluateContainer, repackSingleContainer } from './engine';
+import { evaluateContainer, repackSingleContainer, resolveOceanDestRuleForContainer } from './engine';
 import {
   clearDraftFromSession,
   getPlanLockVersion,
@@ -801,7 +801,6 @@ export const useSmartPackStore = create<SmartPackState>((set, get) => ({
     const draft = state.editorDraft;
     if (!draft) return;
     const plan = state.plans.find((p) => p.id === draft.planId);
-    const destRule = plan ? state.oceanRules.find((r) => r.destCountry === plan.destCountry) : undefined;
 
     const nextContainers = draft.containers.map((c) => {
       if (c.id !== containerId) return c;
@@ -819,6 +818,14 @@ export const useSmartPackStore = create<SmartPackState>((set, get) => ({
           sizeYMm: swapped ? p.sizeXMm : p.sizeYMm,
           layerNo: nextPos.z < 20 ? 1 : nextPos.z < 1150 ? 2 : 3,
         };
+      });
+      const destRule = resolveOceanDestRuleForContainer({
+        containerCode: spec.code,
+        destRules: state.oceanRules,
+        orders: state.orders,
+        placements: nextPlacements,
+        fallbackOrderId: c.orderId,
+        fallbackDestCountry: plan?.destCountry,
       });
       const evalRes = evaluateContainer(nextPlacements, spec, state.loadingRule, state.repackConfig, destRule);
       return {
@@ -838,7 +845,6 @@ export const useSmartPackStore = create<SmartPackState>((set, get) => ({
     if (!draft) return;
     const unitObj = state.units.find((u) => u.id === unitId);
     const plan = state.plans.find((p) => p.id === draft.planId);
-    const destRule = plan ? state.oceanRules.find((r) => r.destCountry === plan.destCountry) : undefined;
 
     const nextContainers = draft.containers.map((c) => {
       if (c.id !== containerId) return c;
@@ -846,6 +852,14 @@ export const useSmartPackStore = create<SmartPackState>((set, get) => ({
       const nextPlacements = c.placements
         .filter((p) => p.unitId !== unitId)
         .map((p, i) => ({ ...p, loadStepNo: i + 1 }));
+      const destRule = resolveOceanDestRuleForContainer({
+        containerCode: spec.code,
+        destRules: state.oceanRules,
+        orders: state.orders,
+        placements: nextPlacements,
+        fallbackOrderId: c.orderId,
+        fallbackDestCountry: plan?.destCountry,
+      });
       const evalRes = evaluateContainer(nextPlacements, spec, state.loadingRule, state.repackConfig, destRule);
       return { ...c, placements: nextPlacements, unitCount: nextPlacements.length, ...evalRes };
     });
@@ -876,7 +890,14 @@ export const useSmartPackStore = create<SmartPackState>((set, get) => ({
 
     const spec = state.containers.find((cs) => cs.code === ctn.containerCode) ?? state.containers[0];
     const plan = state.plans.find((p) => p.id === draft.planId);
-    const destRule = plan ? state.oceanRules.find((r) => r.destCountry === plan.destCountry) : undefined;
+    const destRule = resolveOceanDestRuleForContainer({
+      containerCode: spec.code,
+      destRules: state.oceanRules,
+      orders: state.orders,
+      placements: [...ctn.placements, { orderId: u.orderId }],
+      fallbackOrderId: ctn.orderId ?? u.orderId,
+      fallbackDestCountry: plan?.destCountry,
+    });
 
     const currentUnitIds = new Set(ctn.placements.map((p) => p.unitId));
     const currentUnits = state.units.filter((x) => currentUnitIds.has(x.id));
@@ -922,10 +943,19 @@ export const useSmartPackStore = create<SmartPackState>((set, get) => ({
     const state = get();
     const draft = state.editorDraft;
     if (!draft) return;
+    const plan = state.plans.find((p) => p.id === draft.planId);
     const nextContainers = draft.containers.map((c) => {
       if (c.id !== containerId) return c;
       const spec = state.containers.find((cs) => cs.code === nextCode) ?? state.containers[0];
-      const evalRes = evaluateContainer(c.placements, spec, state.loadingRule, state.repackConfig);
+      const destRule = resolveOceanDestRuleForContainer({
+        containerCode: nextCode,
+        destRules: state.oceanRules,
+        orders: state.orders,
+        placements: c.placements,
+        fallbackOrderId: c.orderId,
+        fallbackDestCountry: plan?.destCountry,
+      });
+      const evalRes = evaluateContainer(c.placements, spec, state.loadingRule, state.repackConfig, destRule);
       return { ...c, containerCode: nextCode, ...evalRes };
     });
     set({ editorDraft: { ...draft, containers: nextContainers, dirty: true } });

@@ -396,7 +396,7 @@
 ---
 
 #### `R2-P1-3`：浏览器与服务端逐柜规则一致（复审 P1 #3）
-- [ ] **状态**：待执行
+- [x] **状态**：已完成
 - **允许改动文件**：`src/smartpack/{store.ts,components/SmartPackViewport.tsx,engine.ts}` + 对应单测
 - **禁止触碰**：`src/scene/coords.ts`、`deploy/`
 - **完成标准**：将 Store 编辑与 3D 拖拽路径接入共享逐柜规则解析器。对同一布局分别验证多目的国、同一目的国不同船司与不同柜型，核对两端采用的 VGM 限值及判定结果。

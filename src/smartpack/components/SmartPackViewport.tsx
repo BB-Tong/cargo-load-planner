@@ -8,6 +8,7 @@ import { SegmentedControl } from '../../ui/common/fields';
 import { PlanView } from '../../ui/shell/PlanView';
 import { SimulationPanel } from '../../ui/shell/SimulationPanel';
 import { useLoadSimulation } from '../../ui/shell/navigation';
+import { reevaluateContainersWithOceanRules } from '../engine';
 import { extractDraftFromPlannerPlan, smartpackToPlannerPlan } from '../plannerBridge';
 import { useSmartPackStore } from '../store';
 import type { LoadingPlanCandidate, SolvedContainer } from '../types';
@@ -33,8 +34,15 @@ export function SmartPackViewport({
   selectedUnitId?: string | null;
   heightClass?: string;
 }) {
-  const { containers: containerSpecs, units, loadingRule, repackConfig, oceanRules, syncDraftFromPlanner } =
-    useSmartPackStore();
+  const {
+    containers: containerSpecs,
+    orders,
+    units,
+    loadingRule,
+    repackConfig,
+    oceanRules,
+    syncDraftFromPlanner,
+  } = useSmartPackStore();
 
   const nativeView = useStore((s) => s.ui.view);
   const setNativeView = useStore((s) => s.setView);
@@ -127,7 +135,6 @@ export function SmartPackViewport({
       const selectedId = state.ui.selection[0] ? lineIdOfUnit(state.ui.selection[0]) : null;
 
       if (placementsChanged) {
-        const destRule = oceanRules.find((r) => r.destCountry === plan.destCountry);
         const extracted = extractDraftFromPlannerPlan({
           plannerPlan: state.plan,
           prevContainers: containers,
@@ -135,25 +142,33 @@ export function SmartPackViewport({
           allUnits: units,
           loadingRule,
           repackConfig,
-          destRule,
+        });
+        const reevaluatedContainers = reevaluateContainersWithOceanRules({
+          containers: extracted.containers,
+          containerSpecs,
+          orders,
+          oceanRules,
+          loadingRule,
+          repackConfig,
+          fallbackDestCountry: plan.destCountry,
         });
         // Update signature so our own write doesn't trigger a redundant replacePlan loop
         lastPushedSignature.current = JSON.stringify({
           planId: plan.id,
-          ctns: extracted.containers.map((c) => ({
+          ctns: reevaluatedContainers.map((c) => ({
             id: c.id,
             code: c.containerCode,
             pls: c.placements.map((p) => [p.unitId, p.posXMm, p.posYMm, p.posZMm, p.rotated90]),
           })),
         });
-        syncDraftFromPlanner(extracted.containers, extracted.removedUnits, selectedId);
+        syncDraftFromPlanner(reevaluatedContainers, extracted.removedUnits, selectedId);
       } else if (selChanged) {
         syncDraftFromPlanner(containers, null, selectedId);
       }
     });
 
     return unsub;
-  }, [mode, plan.id, plan.destCountry, containers, containerSpecs, units, loadingRule, repackConfig, oceanRules, syncDraftFromPlanner]);
+  }, [mode, plan.id, plan.destCountry, containers, containerSpecs, orders, units, loadingRule, repackConfig, oceanRules, syncDraftFromPlanner]);
 
   const viewOptions: { value: ViewMode; label: string }[] = [
     { value: '3d', label: '3D 视图' },
