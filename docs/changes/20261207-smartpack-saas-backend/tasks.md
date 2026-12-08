@@ -221,7 +221,7 @@
 ---
 
 ### Fix Slice 4：并发锁防重复选定、Worker 僵死清理与前端草稿乐观锁闭环（P0 #7、P0 #8 + P1 #4）
-- [ ] **状态**：待开始
+- [x] **状态**：已完成
 - **本片目标**：修复恢复旧草稿静默覆盖他人新版本的并发漏洞，封堵重复选定同一订单与交叉批次绕过排他锁的问题，并清理异常卡死的 `RUNNING` 任务状态。
 - **允许改动文件**：
   - `src/smartpack/store.ts`、`src/smartpack/draftRecovery.ts`、`src/smartpack/draftRecovery.test.ts`

@@ -36,11 +36,40 @@ function createPlansTestPool(users: MockUser[]) {
   const seed = createInitialSeedState();
   const readyOrder = seed.orders.find((o) => o.id === 'ord-aion-001')!;
   const aionItOrder = seed.orders.find((o) => o.id === 'ord-aion-002')!;
+  const aionOrder3 = {
+    ...aionItOrder,
+    id: 'ord-aion-003',
+    orderNo: 'KD-202611-AION-003',
+    orderBatchNo: 'OB-202611-IT31',
+    prodBatchNo: 'PB-AION-1103',
+    shipBatchNo: 'SB-IT-202612C',
+  };
   const trumpchiOrder = seed.orders.find((o) => o.id === 'ord-gs8-003')!;
-  const seedOrders = [readyOrder, aionItOrder, trumpchiOrder];
-  const seedOrderIds = new Set(seedOrders.map((o) => o.id));
-  const readyItems = seed.items.filter((i) => seedOrderIds.has(i.orderId));
-  const readyUnits = seed.units.filter((u) => seedOrderIds.has(u.orderId));
+  const seedOrders = [readyOrder, aionItOrder, aionOrder3, trumpchiOrder];
+  const baseOrderIds = new Set([readyOrder.id, aionItOrder.id, trumpchiOrder.id]);
+  const readyItems = [
+    ...seed.items.filter((i) => baseOrderIds.has(i.orderId)),
+    ...seed.items
+      .filter((i) => i.orderId === aionItOrder.id)
+      .map((i, idx) => ({
+        ...i,
+        id: `it-ord-aion-003-${idx + 1}`,
+        orderId: aionOrder3.id,
+        loadingUnitId: i.loadingUnitId ? `${i.loadingUnitId}-3` : null,
+      })),
+  ];
+  const readyUnits = [
+    ...seed.units.filter((u) => baseOrderIds.has(u.orderId)),
+    ...seed.units
+      .filter((u) => u.orderId === aionItOrder.id)
+      .map((u, idx) => ({
+        ...u,
+        id: `${u.id}-3`,
+        orderId: aionOrder3.id,
+        orderNo: aionOrder3.orderNo,
+        unitCode: `PLT-003-${String(idx + 1).padStart(3, '0')}`,
+      })),
+  ];
   const oceanRules: OceanDestRule[] = [...SEED_OCEAN_RULES];
   const loadingRule: LoadingRuleConfig = { ...SEED_LOADING_RULE };
 
@@ -112,21 +141,66 @@ function createPlansTestPool(users: MockUser[]) {
     current_container_id: null as string | null,
   }));
 
-  const solveTasks: Array<{ id: string; task_no: string; order_ids: string[]; status: string }> = [];
+  const solveTasks: Array<{
+    id: string;
+    task_no: string;
+    order_ids: string[];
+    status: string;
+    started_at: Date;
+    error_message?: string;
+  }> = [];
   const plans: Array<Record<string, unknown>> = [];
   const versions: Array<Record<string, unknown>> = [];
+  const acquiredLocks: string[] = [];
+  const activeLocks = new Map<string, { holder: symbol; waiters: Array<() => void> }>();
+  let failNextPlanInsert = false;
 
-  const runQuery = async <T = Record<string, unknown>>(
+  const acquireAdvisoryLock = async (key: string, holder: symbol, held: Set<string>) => {
+    acquiredLocks.push(key);
+    while (true) {
+      const existing = activeLocks.get(key);
+      if (!existing || existing.holder === holder) {
+        if (!existing) {
+          activeLocks.set(key, { holder, waiters: [] });
+        }
+        held.add(key);
+        return;
+      }
+      await new Promise<void>((resolve) => {
+        existing.waiters.push(resolve);
+      });
+    }
+  };
+
+  const releaseHeldLocks = (holder: symbol, held: Set<string>) => {
+    for (const key of held) {
+      const existing = activeLocks.get(key);
+      if (existing && existing.holder === holder) {
+        activeLocks.delete(key);
+        for (const wake of existing.waiters) wake();
+      }
+    }
+    held.clear();
+  };
+
+  const runQueryWithClient = async <T = Record<string, unknown>>(
     sql: string,
     values: unknown[] = [],
+    holder: symbol = Symbol('pool'),
+    held: Set<string> = new Set(),
   ): Promise<QueryResultLike<T>> => {
     const q = sql.replace(/\s+/g, ' ').trim();
+    if (q === 'COMMIT' || q === 'ROLLBACK') {
+      releaseHeldLocks(holder, held);
+      return { rows: [], rowCount: 0 };
+    }
+    if (q.startsWith('SELECT pg_advisory_xact_lock')) {
+      await acquireAdvisoryLock(String(values[0]), holder, held);
+      return { rows: [], rowCount: 0 };
+    }
     if (
       q === 'BEGIN' ||
-      q === 'COMMIT' ||
-      q === 'ROLLBACK' ||
       q.startsWith("SELECT set_config('app.current_org_id'") ||
-      q.startsWith('SELECT pg_advisory_xact_lock') ||
       q.startsWith('INSERT INTO audit_logs') ||
       q.startsWith('INSERT INTO esb_outbound_logs')
     ) {
@@ -179,6 +253,24 @@ function createPlansTestPool(users: MockUser[]) {
       );
       return { rows: running as unknown as T[], rowCount: running.length };
     }
+    if (q.startsWith("UPDATE solve_tasks SET status = 'FAILED'")) {
+      const targetOrderIds = values[1] as string[];
+      const staleSec = Number(values[2]);
+      const cutoff = Date.now() - staleSec * 1000;
+      let count = 0;
+      for (const t of solveTasks) {
+        if (
+          t.status === 'RUNNING' &&
+          t.order_ids.some((id) => targetOrderIds.includes(id)) &&
+          t.started_at.getTime() < cutoff
+        ) {
+          t.status = 'FAILED';
+          t.error_message = '算柜任务超时或进程异常中断，已自动清理释放';
+          count++;
+        }
+      }
+      return { rows: [], rowCount: count };
+    }
     if (q.startsWith('INSERT INTO solve_tasks')) {
       const id = crypto.randomUUID();
       solveTasks.push({
@@ -186,15 +278,28 @@ function createPlansTestPool(users: MockUser[]) {
         task_no: String(values[1]),
         order_ids: values[3] as string[],
         status: 'RUNNING',
+        started_at: new Date(),
       });
       return { rows: [{ id }] as unknown as T[], rowCount: 1 };
     }
     if (q.startsWith('UPDATE solve_tasks SET status =')) {
-      const t = solveTasks.find((x) => x.id === values[values.length - 1]);
-      if (t) t.status = String(values[0]);
+      const taskId = q.includes('WHERE id = $1') ? values[0] : values[2];
+      const t = solveTasks.find(
+        (x) => x.id === taskId && (!q.includes("status = 'RUNNING'") || x.status === 'RUNNING'),
+      );
+      if (t) {
+        t.status = q.includes("status = 'COMPLETED'") ? 'COMPLETED' : String(values[0]);
+        if (!q.includes("status = 'COMPLETED'") && typeof values[1] === 'string') {
+          t.error_message = values[1];
+        }
+      }
       return { rows: [], rowCount: t ? 1 : 0 };
     }
     if (q.startsWith('INSERT INTO loading_plans')) {
+      if (failNextPlanInsert) {
+        failNextPlanInsert = false;
+        throw new Error('Simulated DB error while persisting loading_plans');
+      }
       const row: Record<string, unknown> = {
         id: values[0],
         plan_no: values[2],
@@ -227,6 +332,17 @@ function createPlansTestPool(users: MockUser[]) {
       };
       plans.push(row);
       return { rows: [row] as T[], rowCount: 1 };
+    }
+    if (q.includes("FROM loading_plans WHERE organization_id = $1 AND plan_status = 'SELECTED'")) {
+      const targetOrderIds = values[1] as string[];
+      const excludePlanId = values.length >= 3 ? String(values[2]) : null;
+      const rows = plans.filter(
+        (p) =>
+          p.plan_status === 'SELECTED' &&
+          (!excludePlanId || p.id !== excludePlanId) &&
+          (p.order_ids as string[]).some((id) => targetOrderIds.includes(id)),
+      );
+      return { rows: rows as T[], rowCount: rows.length };
     }
     if (q.includes('FROM loading_plans WHERE organization_id = $1 AND brand_code = ANY($2::text[])')) {
       const brands = values[1] as string[];
@@ -272,9 +388,44 @@ function createPlansTestPool(users: MockUser[]) {
       return { rows: [p] as T[], rowCount: 1 };
     }
     if (q.startsWith("UPDATE loading_plans SET plan_status = 'UNSELECTED'")) {
-      for (const p of plans) {
-        if (p.task_no === values[2] && p.id !== values[3] && p.plan_status === 'CANDIDATE') {
-          p.plan_status = 'UNSELECTED';
+      if (q.includes('order_ids && $5::text[]')) {
+        const excludeId = String(values[2]);
+        const taskNo = String(values[3]);
+        const targetOrderIds = values[4] as string[];
+        for (const p of plans) {
+          if (
+            p.id !== excludeId &&
+            p.plan_status === 'CANDIDATE' &&
+            (p.task_no === taskNo || (p.order_ids as string[]).some((id) => targetOrderIds.includes(id)))
+          ) {
+            p.plan_status = 'UNSELECTED';
+          }
+        }
+      } else {
+        for (const p of plans) {
+          if (p.task_no === values[2] && p.id !== values[3] && p.plan_status === 'CANDIDATE') {
+            p.plan_status = 'UNSELECTED';
+          }
+        }
+      }
+      return { rows: [], rowCount: 1 };
+    }
+    if (q.startsWith("UPDATE kd_orders SET plan_status = 'CANDIDATE'")) {
+      const targetOrderIds = values[2] as string[];
+      for (const o of orders) {
+        if (targetOrderIds.includes(o.id) && o.plan_status === 'UNPLANNED') {
+          o.plan_status = 'CANDIDATE';
+          o.version += 1;
+        }
+      }
+      return { rows: [], rowCount: 1 };
+    }
+    if (q.startsWith("UPDATE kd_orders SET plan_status = 'SELECTED'")) {
+      const targetOrderIds = values[2] as string[];
+      for (const o of orders) {
+        if (targetOrderIds.includes(o.id)) {
+          o.plan_status = 'SELECTED';
+          o.version += 1;
         }
       }
       return { rows: [], rowCount: 1 };
@@ -332,9 +483,16 @@ function createPlansTestPool(users: MockUser[]) {
   };
 
   const pool: DbPool = {
-    query: runQuery,
+    query: (sql, values) => runQueryWithClient(sql, values),
     async connect(): Promise<DbClient> {
-      return { query: runQuery, release() {} };
+      const holder = Symbol('client');
+      const held = new Set<string>();
+      return {
+        query: (sql, values) => runQueryWithClient(sql, values, holder, held),
+        release() {
+          releaseHeldLocks(holder, held);
+        },
+      };
     },
   };
 
@@ -344,11 +502,17 @@ function createPlansTestPool(users: MockUser[]) {
     solveTasks,
     plans,
     versions,
+    orders,
     units,
     oceanRules,
     loadingRule,
+    acquiredLocks,
+    setFailNextPlanInsert: (v: boolean) => {
+      failNextPlanInsert = v;
+    },
     readyOrder,
     aionItOrder,
+    aionOrder3,
     trumpchiOrder,
   };
 }
@@ -444,6 +608,7 @@ describe('plans solver worker, 3D revalidation, versioning, rollback & RBAC', ()
         task_no: 'TASK-BUSY',
         order_ids: [readyOrder.id],
         status: 'RUNNING',
+        started_at: new Date(),
       });
       const dupRes = await app.inject({
         method: 'POST',
@@ -455,7 +620,7 @@ describe('plans solver worker, 3D revalidation, versioning, rollback & RBAC', ()
       expect(dupRes.json().error.code).toBe('SOLVE_ALREADY_RUNNING');
       solveTasks.length = 0;
 
-      // 3. Solve happy path -> 3 candidate plans with v1
+      // 3. Solve happy path -> 3 distinct candidate plans with v1
       const solveRes = await app.inject({
         method: 'POST',
         url: '/api/v1/plans/solve',
@@ -464,7 +629,13 @@ describe('plans solver worker, 3D revalidation, versioning, rollback & RBAC', ()
       });
       expect(solveRes.statusCode).toBe(201);
       const solvedPlans = solveRes.json().plans as LoadingPlanCandidate[];
-      expect(solvedPlans.length).toBeGreaterThanOrEqual(1);
+      expect(solvedPlans).toHaveLength(3);
+      expect(new Set(solvedPlans.map((p) => p.strategyCode))).toEqual(
+        new Set(['MAX_UTIL', 'MIN_TEU', 'BALANCED']),
+      );
+      expect(new Set(solvedPlans.map((p) => p.candidateIdx))).toEqual(new Set([1, 2, 3]));
+      expect(new Set(solvedPlans.map((p) => p.id)).size).toBe(3);
+      expect(solvedPlans.filter((p) => p.isRecommended)).toHaveLength(1);
       const targetPlan = solvedPlans[0];
       expect(targetPlan.currentVersionNo).toBe(1);
 
@@ -1081,6 +1252,283 @@ describe('plans solver worker, 3D revalidation, versioning, rollback & RBAC', ()
         ),
       );
       expect(updatedPlan.totalCargoKg).toBe(expectedTotalCargoKg);
+    } finally {
+      await app.close();
+    }
+  }, 20_000);
+
+  it('acquires per-order locks in sorted order and blocks overlapping concurrent batches (P0 #8 & P1 #4)', async () => {
+    const env = loadEnv({ NODE_ENV: 'test' });
+    const { pool, acquiredLocks, readyOrder, aionItOrder, aionOrder3 } = createPlansTestPool(users);
+    const realRunner = createWorkerPackingRunner();
+
+    let pauseBatchA!: () => void;
+    const batchAPaused = new Promise<void>((resolve) => {
+      pauseBatchA = resolve;
+    });
+    let releaseBatchA!: () => void;
+    const batchARelease = new Promise<void>((resolve) => {
+      releaseBatchA = resolve;
+    });
+
+    let callCount = 0;
+    const deferredRunner: PackingRunner = {
+      async solveBatch3(params, timeoutMs) {
+        callCount++;
+        if (callCount === 1) {
+          pauseBatchA();
+          await batchARelease;
+        }
+        return realRunner.solveBatch3(params, timeoutMs);
+      },
+      repackSingle: realRunner.repackSingle,
+    };
+
+    const app = await buildApp({ env, pool, logger: false, packingRunner: deferredRunner });
+    try {
+      const plannerToken = await signAccessToken(
+        { sub: plannerId, orgId, role: 'LOAD_PLANNER', username: 'planner_aion' },
+        env.JWT_SECRET,
+      );
+
+      // Submit Batch A with unsorted orderIds: [ord-aion-002, ord-aion-001]
+      const batchAPromise = app.inject({
+        method: 'POST',
+        url: '/api/v1/plans/solve',
+        headers: { authorization: `Bearer ${plannerToken}` },
+        payload: { orderIds: [aionItOrder.id, readyOrder.id], strategy: DEFAULT_STRATEGY },
+      });
+      await batchAPaused;
+
+      // Locks must be acquired per order in sorted lexicographical order (ord-aion-001 before ord-aion-002)
+      expect(acquiredLocks.slice(0, 2)).toEqual([
+        `${orgId}:order:${readyOrder.id}`,
+        `${orgId}:order:${aionItOrder.id}`,
+      ]);
+
+      // Overlapping Batch B ([ord-aion-002, ord-aion-003]) must be rejected with 409 while Batch A is RUNNING
+      const overlappingRes = await app.inject({
+        method: 'POST',
+        url: '/api/v1/plans/solve',
+        headers: { authorization: `Bearer ${plannerToken}` },
+        payload: { orderIds: [aionItOrder.id, aionOrder3.id], strategy: DEFAULT_STRATEGY },
+      });
+      expect(overlappingRes.statusCode).toBe(409);
+      expect(overlappingRes.json().error.code).toBe('SOLVE_ALREADY_RUNNING');
+
+      // Let Batch A finish
+      releaseBatchA();
+      const batchARes = await batchAPromise;
+      expect(batchARes.statusCode).toBe(201);
+
+      // Now Batch B can run and succeed
+      const retryBatchBRes = await app.inject({
+        method: 'POST',
+        url: '/api/v1/plans/solve',
+        headers: { authorization: `Bearer ${plannerToken}` },
+        payload: { orderIds: [aionItOrder.id, aionOrder3.id], strategy: DEFAULT_STRATEGY },
+      });
+      expect(retryBatchBRes.statusCode).toBe(201);
+      expect(retryBatchBRes.json().plans).toHaveLength(3);
+    } finally {
+      releaseBatchA?.();
+      await app.close();
+    }
+  }, 20_000);
+
+  it('prevents duplicate selection across overlapping batches and blocks solving already-SELECTED orders (P0 #8)', async () => {
+    const env = loadEnv({ NODE_ENV: 'test' });
+    const { pool, orders, plans, readyOrder, aionItOrder } = createPlansTestPool(users);
+    const runner: PackingRunner = createWorkerPackingRunner();
+    const app = await buildApp({ env, pool, logger: false, packingRunner: runner });
+
+    try {
+      const plannerToken = await signAccessToken(
+        { sub: plannerId, orgId, role: 'LOAD_PLANNER', username: 'planner_aion' },
+        env.JWT_SECRET,
+      );
+
+      // Batch 1: [readyOrder]
+      const b1Res = await app.inject({
+        method: 'POST',
+        url: '/api/v1/plans/solve',
+        headers: { authorization: `Bearer ${plannerToken}` },
+        payload: { orderIds: [readyOrder.id], strategy: DEFAULT_STRATEGY },
+      });
+      expect(b1Res.statusCode).toBe(201);
+      const b1Plans = b1Res.json().plans as LoadingPlanCandidate[];
+
+      // Batch 2: [readyOrder, aionItOrder] (overlapping batch while readyOrder is still CANDIDATE)
+      const b2Res = await app.inject({
+        method: 'POST',
+        url: '/api/v1/plans/solve',
+        headers: { authorization: `Bearer ${plannerToken}` },
+        payload: { orderIds: [readyOrder.id, aionItOrder.id], strategy: DEFAULT_STRATEGY },
+      });
+      expect(b2Res.statusCode).toBe(201);
+      const b2Plans = b2Res.json().plans as LoadingPlanCandidate[];
+
+      // Select Batch 1 plan -> must also mark overlapping Batch 2 candidates UNSELECTED
+      const selectB1Res = await app.inject({
+        method: 'POST',
+        url: `/api/v1/plans/${b1Plans[0].id}/select`,
+        headers: { authorization: `Bearer ${plannerToken}` },
+        payload: { expectedVersion: b1Plans[0].version },
+      });
+      expect(selectB1Res.statusCode).toBe(200);
+      expect(orders.find((o) => o.id === readyOrder.id)?.plan_status).toBe('SELECTED');
+      for (const b2p of b2Plans) {
+        const dbRow = plans.find((p) => p.id === b2p.id);
+        expect(dbRow?.plan_status).toBe('UNSELECTED');
+      }
+
+      // Solving an already-SELECTED order (alone or in batch) must return 409 ORDER_ALREADY_SELECTED
+      const resolveSingleRes = await app.inject({
+        method: 'POST',
+        url: '/api/v1/plans/solve',
+        headers: { authorization: `Bearer ${plannerToken}` },
+        payload: { orderIds: [readyOrder.id], strategy: DEFAULT_STRATEGY },
+      });
+      expect(resolveSingleRes.statusCode).toBe(409);
+      expect(resolveSingleRes.json().error.code).toBe('ORDER_ALREADY_SELECTED');
+
+      const resolveOverlapRes = await app.inject({
+        method: 'POST',
+        url: '/api/v1/plans/solve',
+        headers: { authorization: `Bearer ${plannerToken}` },
+        payload: { orderIds: [readyOrder.id, aionItOrder.id], strategy: DEFAULT_STRATEGY },
+      });
+      expect(resolveOverlapRes.statusCode).toBe(409);
+      expect(resolveOverlapRes.json().error.code).toBe('ORDER_ALREADY_SELECTED');
+
+      // Even if a competing candidate remained CANDIDATE, selecting it must be rejected with 409 ORDER_ALREADY_SELECTED
+      const staleCandidate = plans.find((p) => p.id === b2Plans[0].id)!;
+      staleCandidate.plan_status = 'CANDIDATE';
+      const dupSelectRes = await app.inject({
+        method: 'POST',
+        url: `/api/v1/plans/${b2Plans[0].id}/select`,
+        headers: { authorization: `Bearer ${plannerToken}` },
+        payload: { expectedVersion: Number(staleCandidate.version) },
+      });
+      expect(dupSelectRes.statusCode).toBe(409);
+      expect(dupSelectRes.json().error.code).toBe('ORDER_ALREADY_SELECTED');
+    } finally {
+      await app.close();
+    }
+  }, 20_000);
+
+  it('cleans up RUNNING solve_tasks on post-worker DB failure and recovers stale RUNNING tasks (P0 #8)', async () => {
+    const env = loadEnv({ NODE_ENV: 'test' });
+    const { pool, solveTasks, setFailNextPlanInsert, readyOrder, aionItOrder } = createPlansTestPool(users);
+    const runner: PackingRunner = createWorkerPackingRunner();
+    const app = await buildApp({ env, pool, logger: false, packingRunner: runner });
+
+    try {
+      const plannerToken = await signAccessToken(
+        { sub: plannerId, orgId, role: 'LOAD_PLANNER', username: 'planner_aion' },
+        env.JWT_SECRET,
+      );
+
+      // Case A: post-worker persistence fails -> solve_tasks must transition RUNNING -> FAILED, allowing immediate retry
+      setFailNextPlanInsert(true);
+      const failedPersistRes = await app.inject({
+        method: 'POST',
+        url: '/api/v1/plans/solve',
+        headers: { authorization: `Bearer ${plannerToken}` },
+        payload: { orderIds: [readyOrder.id], strategy: DEFAULT_STRATEGY },
+      });
+      expect(failedPersistRes.statusCode).toBe(500);
+      expect(solveTasks).toHaveLength(1);
+      expect(solveTasks[0].status).toBe('FAILED');
+
+      const retryRes = await app.inject({
+        method: 'POST',
+        url: '/api/v1/plans/solve',
+        headers: { authorization: `Bearer ${plannerToken}` },
+        payload: { orderIds: [readyOrder.id], strategy: DEFAULT_STRATEGY },
+      });
+      expect(retryRes.statusCode).toBe(201);
+      expect(retryRes.json().plans).toHaveLength(3);
+
+      // Case B: stale/interrupted RUNNING task older than cutoff is automatically cleaned up
+      const staleId = crypto.randomUUID();
+      solveTasks.push({
+        id: staleId,
+        task_no: 'TASK-STALE',
+        order_ids: [aionItOrder.id],
+        status: 'RUNNING',
+        started_at: new Date(Date.now() - 10 * 60 * 1000),
+      });
+      const recoverRes = await app.inject({
+        method: 'POST',
+        url: '/api/v1/plans/solve',
+        headers: { authorization: `Bearer ${plannerToken}` },
+        payload: { orderIds: [aionItOrder.id], strategy: DEFAULT_STRATEGY },
+      });
+      expect(recoverRes.statusCode).toBe(201);
+      expect(solveTasks.find((t) => t.id === staleId)?.status).toBe('FAILED');
+    } finally {
+      await app.close();
+    }
+  }, 20_000);
+
+  it('rejects stale recovered v1 draft with 409 without overwriting v2 layout (P0 #7 & P1 #4)', async () => {
+    const env = loadEnv({ NODE_ENV: 'test' });
+    const { pool, plans, readyOrder } = createPlansTestPool(users);
+    const runner: PackingRunner = createWorkerPackingRunner();
+    const app = await buildApp({ env, pool, logger: false, packingRunner: runner });
+
+    try {
+      const plannerToken = await signAccessToken(
+        { sub: plannerId, orgId, role: 'LOAD_PLANNER', username: 'planner_aion' },
+        env.JWT_SECRET,
+      );
+
+      const solveRes = await app.inject({
+        method: 'POST',
+        url: '/api/v1/plans/solve',
+        headers: { authorization: `Bearer ${plannerToken}` },
+        payload: { orderIds: [readyOrder.id], strategy: DEFAULT_STRATEGY },
+      });
+      expect(solveRes.statusCode).toBe(201);
+      const planV1 = (solveRes.json().plans as LoadingPlanCandidate[])[0];
+
+      // User A saves v2
+      const v2Containers: SolvedContainer[] = JSON.parse(JSON.stringify(planV1.containers));
+      const v2Res = await app.inject({
+        method: 'PUT',
+        url: `/api/v1/plans/${planV1.id}/draft`,
+        headers: { authorization: `Bearer ${plannerToken}` },
+        payload: {
+          containers: v2Containers,
+          changeSummary: 'User A v2 update',
+          expectedVersion: 1,
+        },
+      });
+      expect(v2Res.statusCode).toBe(200);
+      expect(v2Res.json().plan.version).toBe(2);
+
+      // User B submits recovered v1 draft with its original baseVersion (expectedVersion = 1)
+      const staleContainers: SolvedContainer[] = JSON.parse(JSON.stringify(planV1.containers));
+      staleContainers[0].containerCode = '40GP';
+      const conflictRes = await app.inject({
+        method: 'PUT',
+        url: `/api/v1/plans/${planV1.id}/draft`,
+        headers: { authorization: `Bearer ${plannerToken}` },
+        payload: {
+          containers: staleContainers,
+          changeSummary: 'Stale v1 draft',
+          expectedVersion: 1,
+        },
+      });
+      expect(conflictRes.statusCode).toBe(409);
+      expect(conflictRes.json().error.code).toBe('OPTIMISTIC_LOCK_CONFLICT');
+
+      const dbPlan = plans.find((p) => p.id === planV1.id)!;
+      expect(dbPlan.version).toBe(2);
+      expect((dbPlan.containers_json as SolvedContainer[])[0].containerCode).toBe(
+        v2Containers[0].containerCode,
+      );
     } finally {
       await app.close();
     }

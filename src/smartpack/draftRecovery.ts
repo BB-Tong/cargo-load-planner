@@ -52,6 +52,8 @@ export function loadDraftFromSession(
       parsed.userId !== userId ||
       parsed.planId !== planId ||
       typeof parsed.baseVersion !== 'number' ||
+      !Number.isInteger(parsed.baseVersion) ||
+      parsed.baseVersion < 1 ||
       typeof parsed.savedAt !== 'string' ||
       !Array.isArray(parsed.containers)
     ) {
@@ -75,4 +77,17 @@ export function clearDraftFromSession(
   } catch {
     // ignore storage quota/security errors
   }
+}
+
+export function getPlanLockVersion(
+  plan: { version?: number; currentVersionNo?: number } | undefined,
+): number {
+  return plan?.version ?? plan?.currentVersionNo ?? 1;
+}
+
+export function isDraftVersionStale(
+  draftBaseVersion: number,
+  currentPlanVersion: number,
+): boolean {
+  return draftBaseVersion !== currentPlanVersion;
 }

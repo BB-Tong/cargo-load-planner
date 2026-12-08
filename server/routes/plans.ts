@@ -329,6 +329,62 @@ function resolvePlanUnitIds(plan: PlanRow, units: LoadingUnit[]): string[] {
   return ids.length > 0 ? ids : units.map((u) => u.id);
 }
 
+async function acquireOrderedOrderLocks(
+  client: DbClient,
+  organizationId: string,
+  orderIds: string[],
+): Promise<void> {
+  const uniqueSorted = Array.from(new Set(orderIds)).sort();
+  for (const orderId of uniqueSorted) {
+    await client.query('SELECT pg_advisory_xact_lock(hashtext($1))', [
+      `${organizationId}:order:${orderId}`,
+    ]);
+  }
+}
+
+async function assertOrdersNotSelected(
+  client: DbClient,
+  organizationId: string,
+  orders: Array<Pick<KdOrder, 'id' | 'orderNo' | 'planStatus'>>,
+  excludePlanId?: string,
+): Promise<void> {
+  const selectedOrderNos = orders
+    .filter((o) => o.planStatus === 'SELECTED')
+    .map((o) => o.orderNo);
+  if (selectedOrderNos.length > 0) {
+    throw new AppHttpError(
+      409,
+      'ORDER_ALREADY_SELECTED',
+      `订单 ${selectedOrderNos.join('、')} 已选定装柜方案，请先作废原方案后再操作`,
+    );
+  }
+
+  const orderIds = orders.map((o) => o.id);
+  if (orderIds.length === 0) return;
+
+  const existingRes = excludePlanId
+    ? await client.query<{ id: string; plan_no: string }>(
+        `SELECT id, plan_no FROM loading_plans
+         WHERE organization_id = $1 AND plan_status = 'SELECTED' AND order_ids && $2::text[] AND id <> $3
+         LIMIT 1`,
+        [organizationId, orderIds, excludePlanId],
+      )
+    : await client.query<{ id: string; plan_no: string }>(
+        `SELECT id, plan_no FROM loading_plans
+         WHERE organization_id = $1 AND plan_status = 'SELECTED' AND order_ids && $2::text[]
+         LIMIT 1`,
+        [organizationId, orderIds],
+      );
+
+  if (existingRes.rows.length > 0) {
+    throw new AppHttpError(
+      409,
+      'ORDER_ALREADY_SELECTED',
+      `所选订单已被方案 ${existingRes.rows[0].plan_no} 选定锁定，禁止重复算柜或选定`,
+    );
+  }
+}
+
 async function appendPlanVersionAndTrim(
   client: DbClient,
   params: {
@@ -430,9 +486,12 @@ export function registerPlanRoutes(
   app.post('/api/v1/plans/solve', { preHandler: planWriteGuard }, async (req, reply) => {
     const auth = req.auth!;
     const body = solveSchema.parse(req.body);
+    const uniqueOrderIds = Array.from(new Set(body.orderIds));
     const taskNo = `TASK-${Date.now().toString().slice(-8)}-${crypto.randomBytes(2).toString('hex')}`;
 
     const prep = await withTenantTx(pool, auth.organizationId, async (client) => {
+      await acquireOrderedOrderLocks(client, auth.organizationId, uniqueOrderIds);
+
       const oRes = await client.query<{
         id: string;
         order_no: string;
@@ -454,10 +513,10 @@ export function registerPlanRoutes(
                 set_qty, etd_date, plan_status
          FROM kd_orders
          WHERE organization_id = $1 AND id = ANY($2::text[])`,
-        [auth.organizationId, body.orderIds],
+        [auth.organizationId, uniqueOrderIds],
       );
 
-      if (oRes.rows.length !== body.orderIds.length) {
+      if (oRes.rows.length !== uniqueOrderIds.length) {
         throw new AppHttpError(404, 'ORDER_NOT_FOUND', '部分所选 KD 订单不存在');
       }
 
@@ -491,8 +550,10 @@ export function registerPlanRoutes(
       }
       const batchBrand = orders[0].brandCode;
 
+      await assertOrdersNotSelected(client, auth.organizationId, orders);
+
       const master = await loadMasterContext(client, auth.organizationId);
-      const allUnits = await loadUnitsForOrders(client, auth.organizationId, body.orderIds);
+      const allUnits = await loadUnitsForOrders(client, auth.organizationId, uniqueOrderIds);
       const targetUnits =
         body.unitIds && body.unitIds.length > 0
           ? allUnits.filter((u) => body.unitIds!.includes(u.id))
@@ -531,7 +592,7 @@ export function registerPlanRoutes(
                 is_hazmat, hazmat_class, plan_status
          FROM kd_order_items
          WHERE organization_id = $1 AND order_id = ANY($2::text[])`,
-        [auth.organizationId, body.orderIds],
+        [auth.organizationId, uniqueOrderIds],
       );
 
       const orderItems: KdOrderItem[] = iRes.rows.map((r) => ({
@@ -567,15 +628,27 @@ export function registerPlanRoutes(
         );
       }
 
-      // Concurrency duplicate-solve guard via advisory lock + running task check
-      await client.query("SELECT pg_advisory_xact_lock(hashtext($1))", [
-        `${auth.organizationId}:${body.orderIds.slice().sort().join(',')}`,
-      ]);
+      const staleSec = Math.max(
+        master.thresholds.solve_timeout_sec * 2,
+        master.thresholds.solve_timeout_sec + 30,
+      );
+      await client.query(
+        `UPDATE solve_tasks
+         SET status = 'FAILED',
+             error_message = '算柜任务超时或进程异常中断，已自动清理释放',
+             finished_at = NOW()
+         WHERE organization_id = $1
+           AND status = 'RUNNING'
+           AND order_ids && $2::text[]
+           AND started_at < NOW() - ($3::int * INTERVAL '1 second')`,
+        [auth.organizationId, uniqueOrderIds, staleSec],
+      );
+
       const runningRes = await client.query<{ id: string; task_no: string }>(
         `SELECT id, task_no FROM solve_tasks
          WHERE organization_id = $1 AND status = 'RUNNING' AND order_ids && $2::text[]
          LIMIT 1`,
-        [auth.organizationId, body.orderIds],
+        [auth.organizationId, uniqueOrderIds],
       );
       if (runningRes.rows.length > 0) {
         throw new AppHttpError(
@@ -594,7 +667,7 @@ export function registerPlanRoutes(
           auth.organizationId,
           taskNo,
           batchBrand,
-          body.orderIds,
+          uniqueOrderIds,
           JSON.stringify(body.strategy),
           auth.userId,
         ],
@@ -609,9 +682,9 @@ export function registerPlanRoutes(
       };
     });
 
-    let candidates: LoadingPlanCandidate[];
+    let savedPlans: LoadingPlanCandidate[];
     try {
-      candidates = await packingRunner.solveBatch3(
+      const candidates = await packingRunner.solveBatch3(
         {
           taskNo,
           orders: prep.orders,
@@ -624,121 +697,132 @@ export function registerPlanRoutes(
         },
         prep.master.thresholds.solve_timeout_sec * 1000,
       );
+
+      savedPlans = await withTenantTx(pool, auth.organizationId, async (client) => {
+        await acquireOrderedOrderLocks(client, auth.organizationId, uniqueOrderIds);
+        const latestOrders = await loadOrdersForPlan(client, auth.organizationId, uniqueOrderIds);
+        await assertOrdersNotSelected(client, auth.organizationId, latestOrders);
+
+        const created: LoadingPlanCandidate[] = [];
+
+        for (const rawPlan of candidates) {
+          const scopedPlanId = `${auth.organizationId}:plan-${crypto.randomUUID().slice(0, 8)}`;
+          const scopedContainers = rawPlan.containers.map((c) => ({
+            ...c,
+            id: `${scopedPlanId}-c${c.containerSeq}`,
+            planId: scopedPlanId,
+          }));
+
+          const pRes = await client.query<PlanRow>(
+            `INSERT INTO loading_plans (
+               id, organization_id, plan_no, task_no, brand_code, kd_mode, dest_country,
+               order_ids, order_nos, candidate_idx, strategy_code, strategy_label,
+               is_recommended, veto_flag, veto_reason, plan_status, total_containers,
+               total_teu, weighted_load_pct, min_ctn_load_pct, total_cargo_kg,
+               unplaced_count, unplaced_unit_ids, containers_json, rule_hits_json,
+               strategy_snapshot_json, current_version_no, created_by, updated_by
+             ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8::text[],$9::text[],$10,$11,$12,$13,$14,$15,'CANDIDATE',$16,$17,$18,$19,$20,$21,$22::text[],$23::jsonb,$24::jsonb,$25::jsonb,1,$26,$26)
+             RETURNING ${PLAN_SELECT_COLS}`,
+            [
+              scopedPlanId,
+              auth.organizationId,
+              rawPlan.planNo,
+              taskNo,
+              prep.batchBrand,
+              rawPlan.kdMode,
+              rawPlan.destCountry,
+              rawPlan.orderIds,
+              rawPlan.orderNos,
+              rawPlan.candidateIdx,
+              rawPlan.strategyCode,
+              rawPlan.strategyLabel,
+              rawPlan.isRecommended,
+              rawPlan.vetoFlag,
+              rawPlan.vetoReason ?? null,
+              rawPlan.totalContainers,
+              rawPlan.totalTeu,
+              rawPlan.weightedLoadPct,
+              rawPlan.minCtnLoadPct,
+              rawPlan.totalCargoKg,
+              rawPlan.unplacedCount,
+              rawPlan.unplacedUnitIds,
+              JSON.stringify(scopedContainers),
+              JSON.stringify(rawPlan.ruleHits),
+              JSON.stringify(rawPlan.strategySnapshot),
+              auth.userId,
+            ],
+          );
+
+          const row = pRes.rows[0];
+          await client.query(
+            `INSERT INTO loading_plan_versions (
+               organization_id, plan_id, brand_code, version_no, change_type, change_summary,
+               metrics_json, containers_json, unplaced_unit_ids, created_by, created_by_name
+             ) VALUES ($1,$2,$3,1,'INITIAL_SOLVE',$4,$5::jsonb,$6::jsonb,$7::text[],$8,$9)`,
+            [
+              auth.organizationId,
+              scopedPlanId,
+              row.brand_code,
+              `智能算柜生成候选方案 v1（${row.strategy_label}）`,
+              JSON.stringify({
+                totalContainers: row.total_containers,
+                totalTeu: row.total_teu,
+                weightedLoadPct: row.weighted_load_pct,
+                minCtnLoadPct: row.min_ctn_load_pct,
+                totalCargoKg: row.total_cargo_kg,
+                unplacedCount: row.unplaced_count,
+              }),
+              JSON.stringify(scopedContainers),
+              row.unplaced_unit_ids,
+              auth.userId,
+              auth.displayName,
+            ],
+          );
+
+          created.push(mapPlanRow(row));
+        }
+
+        await client.query(
+          `UPDATE kd_orders
+           SET plan_status = 'CANDIDATE', version = version + 1, updated_by = $1, updated_at = NOW()
+           WHERE organization_id = $2 AND id = ANY($3::text[]) AND plan_status = 'UNPLANNED'`,
+          [auth.userId, auth.organizationId, uniqueOrderIds],
+        );
+
+        await client.query(
+          `UPDATE solve_tasks SET status = 'COMPLETED', finished_at = NOW() WHERE id = $1`,
+          [prep.taskId],
+        );
+
+        await recordAuditLog(client, {
+          organizationId: auth.organizationId,
+          actorUserId: auth.userId,
+          actorUsername: auth.username,
+          action: 'SOLVE_PLANS',
+          resourceType: 'SOLVE_TASK',
+          resourceId: taskNo,
+          summary: `完成算柜任务 ${taskNo}（订单 ${prep.orders.map((o) => o.orderNo).join(',')}，生成 ${created.length} 套候选方案）`,
+        });
+
+        return created;
+      });
     } catch (err) {
       const isTimeout = err instanceof AppHttpError && err.code === 'SOLVE_TIMEOUT';
       await withTenantTx(pool, auth.organizationId, async (client) => {
         await client.query(
-          `UPDATE solve_tasks SET status = $1, error_message = $2, finished_at = NOW() WHERE id = $3`,
-          [isTimeout ? 'TIMEOUT' : 'FAILED', err instanceof Error ? err.message : '算柜失败', prep.taskId],
+          `UPDATE solve_tasks
+           SET status = $1, error_message = $2, finished_at = NOW()
+           WHERE id = $3 AND organization_id = $4 AND status = 'RUNNING'`,
+          [
+            isTimeout ? 'TIMEOUT' : 'FAILED',
+            err instanceof Error ? err.message : '算柜失败',
+            prep.taskId,
+            auth.organizationId,
+          ],
         );
       }).catch(() => {});
       throw err;
     }
-
-    const savedPlans = await withTenantTx(pool, auth.organizationId, async (client) => {
-      const created: LoadingPlanCandidate[] = [];
-
-      for (const rawPlan of candidates) {
-        const scopedPlanId = `${auth.organizationId}:plan-${crypto.randomUUID().slice(0, 8)}`;
-        const scopedContainers = rawPlan.containers.map((c) => ({
-          ...c,
-          id: `${scopedPlanId}-c${c.containerSeq}`,
-          planId: scopedPlanId,
-        }));
-
-        const pRes = await client.query<PlanRow>(
-          `INSERT INTO loading_plans (
-             id, organization_id, plan_no, task_no, brand_code, kd_mode, dest_country,
-             order_ids, order_nos, candidate_idx, strategy_code, strategy_label,
-             is_recommended, veto_flag, veto_reason, plan_status, total_containers,
-             total_teu, weighted_load_pct, min_ctn_load_pct, total_cargo_kg,
-             unplaced_count, unplaced_unit_ids, containers_json, rule_hits_json,
-             strategy_snapshot_json, current_version_no, created_by, updated_by
-           ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8::text[],$9::text[],$10,$11,$12,$13,$14,$15,'CANDIDATE',$16,$17,$18,$19,$20,$21,$22::text[],$23::jsonb,$24::jsonb,$25::jsonb,1,$26,$26)
-           RETURNING ${PLAN_SELECT_COLS}`,
-          [
-            scopedPlanId,
-            auth.organizationId,
-            rawPlan.planNo,
-            taskNo,
-            prep.batchBrand,
-            rawPlan.kdMode,
-            rawPlan.destCountry,
-            rawPlan.orderIds,
-            rawPlan.orderNos,
-            rawPlan.candidateIdx,
-            rawPlan.strategyCode,
-            rawPlan.strategyLabel,
-            rawPlan.isRecommended,
-            rawPlan.vetoFlag,
-            rawPlan.vetoReason ?? null,
-            rawPlan.totalContainers,
-            rawPlan.totalTeu,
-            rawPlan.weightedLoadPct,
-            rawPlan.minCtnLoadPct,
-            rawPlan.totalCargoKg,
-            rawPlan.unplacedCount,
-            rawPlan.unplacedUnitIds,
-            JSON.stringify(scopedContainers),
-            JSON.stringify(rawPlan.ruleHits),
-            JSON.stringify(rawPlan.strategySnapshot),
-            auth.userId,
-          ],
-        );
-
-        const row = pRes.rows[0];
-        await client.query(
-          `INSERT INTO loading_plan_versions (
-             organization_id, plan_id, brand_code, version_no, change_type, change_summary,
-             metrics_json, containers_json, unplaced_unit_ids, created_by, created_by_name
-           ) VALUES ($1,$2,$3,1,'INITIAL_SOLVE',$4,$5::jsonb,$6::jsonb,$7::text[],$8,$9)`,
-          [
-            auth.organizationId,
-            scopedPlanId,
-            row.brand_code,
-            `智能算柜生成候选方案 v1（${row.strategy_label}）`,
-            JSON.stringify({
-              totalContainers: row.total_containers,
-              totalTeu: row.total_teu,
-              weightedLoadPct: row.weighted_load_pct,
-              minCtnLoadPct: row.min_ctn_load_pct,
-              totalCargoKg: row.total_cargo_kg,
-              unplacedCount: row.unplaced_count,
-            }),
-            JSON.stringify(scopedContainers),
-            row.unplaced_unit_ids,
-            auth.userId,
-            auth.displayName,
-          ],
-        );
-
-        created.push(mapPlanRow(row));
-      }
-
-      await client.query(
-        `UPDATE kd_orders
-         SET plan_status = 'CANDIDATE', version = version + 1, updated_by = $1, updated_at = NOW()
-         WHERE organization_id = $2 AND id = ANY($3::text[]) AND plan_status = 'UNPLANNED'`,
-        [auth.userId, auth.organizationId, body.orderIds],
-      );
-
-      await client.query(
-        `UPDATE solve_tasks SET status = 'COMPLETED', finished_at = NOW() WHERE id = $1`,
-        [prep.taskId],
-      );
-
-      await recordAuditLog(client, {
-        organizationId: auth.organizationId,
-        actorUserId: auth.userId,
-        actorUsername: auth.username,
-        action: 'SOLVE_PLANS',
-        resourceType: 'SOLVE_TASK',
-        resourceId: taskNo,
-        summary: `完成算柜任务 ${taskNo}（订单 ${prep.orders.map((o) => o.orderNo).join(',')}，生成 ${created.length} 套候选方案）`,
-      });
-
-      return created;
-    });
 
     return reply.status(201).send({ taskNo, plans: savedPlans });
   });
@@ -768,8 +852,14 @@ export function registerPlanRoutes(
           throw new AppHttpError(409, 'OPTIMISTIC_LOCK_CONFLICT', '方案已被他人更新，请刷新最新数据');
         }
 
+        await acquireOrderedOrderLocks(client, auth.organizationId, plan.order_ids);
+
         const master = await loadMasterContext(client, auth.organizationId);
         const orders = await loadOrdersForPlan(client, auth.organizationId, plan.order_ids);
+        if (orders.length !== plan.order_ids.length) {
+          throw new AppHttpError(404, 'ORDER_NOT_FOUND', '部分关联 KD 订单不存在');
+        }
+        await assertOrdersNotSelected(client, auth.organizationId, orders, plan.id);
         const units = await loadUnitsForOrders(client, auth.organizationId, plan.order_ids);
         const planUnitIds = resolvePlanUnitIds(plan, units);
 
@@ -1318,8 +1408,14 @@ export function registerPlanRoutes(
           throw new AppHttpError(404, 'VERSION_NOT_FOUND', `未找到版本 v${targetVersionNo} 快照`);
         }
 
+        await acquireOrderedOrderLocks(client, auth.organizationId, plan.order_ids);
+
         const master = await loadMasterContext(client, auth.organizationId);
         const orders = await loadOrdersForPlan(client, auth.organizationId, plan.order_ids);
+        if (orders.length !== plan.order_ids.length) {
+          throw new AppHttpError(404, 'ORDER_NOT_FOUND', '部分关联 KD 订单不存在');
+        }
+        await assertOrdersNotSelected(client, auth.organizationId, orders, plan.id);
         const units = await loadUnitsForOrders(client, auth.organizationId, plan.order_ids);
         const snapUnitIds = Array.from(
           new Set([
@@ -1428,8 +1524,14 @@ export function registerPlanRoutes(
           throw new AppHttpError(409, 'OPTIMISTIC_LOCK_CONFLICT', '方案已被他人更新，请刷新后重试');
         }
 
+        await acquireOrderedOrderLocks(client, auth.organizationId, plan.order_ids);
+
         const master = await loadMasterContext(client, auth.organizationId);
         const orders = await loadOrdersForPlan(client, auth.organizationId, plan.order_ids);
+        if (orders.length !== plan.order_ids.length) {
+          throw new AppHttpError(404, 'ORDER_NOT_FOUND', '部分关联 KD 订单不存在');
+        }
+        await assertOrdersNotSelected(client, auth.organizationId, orders, plan.id);
         const units = await loadUnitsForOrders(client, auth.organizationId, plan.order_ids);
         const planUnitIds = resolvePlanUnitIds(plan, units);
         const validated = revalidateDraftContainers({
@@ -1497,8 +1599,11 @@ export function registerPlanRoutes(
         await client.query(
           `UPDATE loading_plans
            SET plan_status = 'UNSELECTED', version = version + 1, updated_by = $1, updated_at = NOW()
-           WHERE organization_id = $2 AND task_no = $3 AND id <> $4 AND plan_status = 'CANDIDATE'`,
-          [auth.userId, auth.organizationId, plan.task_no, plan.id],
+           WHERE organization_id = $2
+             AND id <> $3
+             AND plan_status = 'CANDIDATE'
+             AND (task_no = $4 OR order_ids && $5::text[])`,
+          [auth.userId, auth.organizationId, plan.id, plan.task_no, plan.order_ids],
         );
 
         await client.query(
