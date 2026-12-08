@@ -24,6 +24,7 @@ import {
 } from './seedData';
 import type {
   ActualLoadingRecord,
+  AuthUser,
   BearingLevel,
   BrandCode,
   ConcreteBrandCode,
@@ -67,6 +68,10 @@ export interface SmartPackState {
 
   hydrated: boolean;
   loadingData: boolean;
+  dataEpoch: number;
+  activeScopeKey: string | null;
+  hydratedScopeKey: string | null;
+  hydrateError: string | null;
   ruleConfigVersion: number;
   thresholds: SystemThresholds | null;
   planVersions: PlanVersionSummary[];
@@ -107,6 +112,8 @@ export interface SmartPackState {
 
   hydrateAll: () => Promise<void>;
   resetBusinessData: () => void;
+  syncAuthScope: (user: AuthUser) => void;
+  clearAuthScope: () => void;
 
   createOrder: (payload: {
     orderNo: string;
@@ -228,6 +235,34 @@ function buildDraftForPlan(plan: LoadingPlanCandidate | undefined): Editor3DDraf
   };
 }
 
+export function buildUserScopeKey(
+  user: Pick<AuthUser, 'organizationId' | 'userId' | 'role' | 'allowedBrands'>,
+): string {
+  return `${user.organizationId}:${user.userId}:${user.role}:${[...user.allowedBrands].sort().join(',')}`;
+}
+
+const EMPTY_BUSINESS_SNAPSHOT = {
+  hydrated: false,
+  loadingData: false,
+  hydratedScopeKey: null as string | null,
+  hydrateError: null as string | null,
+  planVersions: [] as PlanVersionSummary[],
+  loadingVersions: false,
+  planConflictBanner: null as { planId: string; message: string } | null,
+  savingDraft: false,
+  orders: [] as KdOrder[],
+  items: [] as KdOrderItem[],
+  units: [] as LoadingUnit[],
+  plans: [] as LoadingPlanCandidate[],
+  activeTaskNo: '',
+  activePlanId: '',
+  lastPrecheckIssues: [] as PrecheckIssue[],
+  editorDraft: null as Editor3DDraft | null,
+  inboundLogs: [] as InboundLog[],
+  outboundLogs: [] as EsbOutboundLog[],
+  actualRecords: [] as ActualLoadingRecord[],
+};
+
 export const useSmartPackStore = create<SmartPackState>((set, get) => ({
   activePage: 'orders',
   activeRole: 'LOAD_PLANNER',
@@ -237,6 +272,10 @@ export const useSmartPackStore = create<SmartPackState>((set, get) => ({
 
   hydrated: false,
   loadingData: false,
+  dataEpoch: 0,
+  activeScopeKey: null,
+  hydratedScopeKey: null,
+  hydrateError: null,
   ruleConfigVersion: 1,
   thresholds: null,
   planVersions: [],
@@ -265,43 +304,78 @@ export const useSmartPackStore = create<SmartPackState>((set, get) => ({
 
   setPage: (page) => set({ activePage: page }),
   setRole: (role) => set({ activeRole: role }),
-  setBrandFilter: (brand) => set({ brandFilter: brand }),
+  setBrandFilter: (brand) =>
+    set((s) =>
+      s.brandFilter === brand
+        ? {}
+        : {
+            ...EMPTY_BUSINESS_SNAPSHOT,
+            dataEpoch: s.dataEpoch + 1,
+            brandFilter: brand,
+          },
+    ),
   showToast: (text, kind = 'ok') => set({ toast: { id: Date.now(), text, kind } }),
   clearToast: () => set({ toast: null }),
 
   resetBusinessData: () =>
-    set({
-      hydrated: false,
-      loadingData: false,
-      planVersions: [],
-      loadingVersions: false,
-      planConflictBanner: null,
-      savingDraft: false,
-      orders: [],
-      items: [],
-      units: [],
-      plans: [],
-      activeTaskNo: '',
-      activePlanId: '',
-      lastPrecheckIssues: [],
-      editorDraft: null,
-      inboundLogs: [],
-      outboundLogs: [],
-      actualRecords: [],
-    }),
+    set((s) => ({
+      ...EMPTY_BUSINESS_SNAPSHOT,
+      dataEpoch: s.dataEpoch + 1,
+    })),
+
+  syncAuthScope: (user) => {
+    const nextScope = buildUserScopeKey(user);
+    const defaultBrand: BrandCode =
+      user.role === 'BIZ_ADMIN' || user.allowedBrands.length > 1
+        ? 'ALL'
+        : user.allowedBrands[0] ?? 'GAC_AION';
+    set((s) => {
+      const scopeChanged = s.activeScopeKey !== nextScope;
+      return {
+        ...(scopeChanged ? EMPTY_BUSINESS_SNAPSHOT : {}),
+        dataEpoch: scopeChanged ? s.dataEpoch + 1 : s.dataEpoch,
+        activeScopeKey: nextScope,
+        currentUserId: user.userId,
+        activeRole: user.role,
+        brandFilter: defaultBrand,
+        activePage: s.activePage === 'admin' && user.role !== 'BIZ_ADMIN' ? 'orders' : s.activePage,
+      };
+    });
+  },
+
+  clearAuthScope: () =>
+    set((s) => ({
+      ...EMPTY_BUSINESS_SNAPSHOT,
+      dataEpoch: s.dataEpoch + 1,
+      currentUserId: null,
+      activeScopeKey: null,
+    })),
 
   hydrateAll: async () => {
-    const brand = get().brandFilter;
-    set({ loadingData: true });
+    const reqScope = get().activeScopeKey;
+    const reqBrand = get().brandFilter;
+    const reqEpoch = get().dataEpoch + 1;
+    set({ dataEpoch: reqEpoch, loadingData: true, hydrateError: null });
     try {
       const [masterRes, ordersRes, plansRes, intRes] = await Promise.all([
         masterApi.getAll(),
-        ordersApi.list(brand),
-        plansApi.list(brand),
-        integrationApi.overview(brand),
+        ordersApi.list(reqBrand),
+        plansApi.list(reqBrand),
+        integrationApi.overview(reqBrand),
       ]);
 
+      if (
+        get().dataEpoch !== reqEpoch ||
+        get().activeScopeKey !== reqScope ||
+        get().brandFilter !== reqBrand
+      ) {
+        return;
+      }
+
       set((s) => {
+        if (s.dataEpoch !== reqEpoch || s.activeScopeKey !== reqScope || s.brandFilter !== reqBrand) {
+          return {};
+        }
         const nextPlans = plansRes.plans;
         const stillHasActive = nextPlans.some((p) => p.id === s.activePlanId);
         const preferredPlan = stillHasActive
@@ -314,6 +388,8 @@ export const useSmartPackStore = create<SmartPackState>((set, get) => ({
 
         return {
           hydrated: true,
+          hydratedScopeKey: reqScope,
+          hydrateError: null,
           loadingData: false,
           containers: masterRes.containers.length > 0 ? masterRes.containers : SEED_CONTAINERS,
           parts: masterRes.parts,
@@ -335,7 +411,19 @@ export const useSmartPackStore = create<SmartPackState>((set, get) => ({
         };
       });
     } catch (err) {
-      set({ loadingData: false });
+      if (
+        get().dataEpoch !== reqEpoch ||
+        get().activeScopeKey !== reqScope ||
+        get().brandFilter !== reqBrand
+      ) {
+        return;
+      }
+      const message = err instanceof ApiError || err instanceof Error ? err.message : '业务数据加载失败';
+      set({
+        ...EMPTY_BUSINESS_SNAPSHOT,
+        loadingData: false,
+        hydrateError: message,
+      });
       if (err instanceof ApiError && err.status !== 401) {
         get().showToast(err.message, 'err');
       }

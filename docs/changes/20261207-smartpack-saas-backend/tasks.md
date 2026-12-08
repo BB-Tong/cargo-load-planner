@@ -344,7 +344,7 @@
 ---
 
 #### `R2-P0-8`：同标签页换账号的数据隔离（复审 P0 #6）
-- [ ] **状态**：待执行
+- [x] **状态**：已完成
 - **允许改动文件**：`src/smartpack/{authStore.ts,store.ts,SmartPackApp.tsx,pages/Workbench3DPage.tsx}` + 前端单测
 - **禁止触碰**：`src/scene/coords.ts`、后端 `server/`、`deploy/`
 - **完成标准**：在 `authStore.ts`、`store.ts` 和工作台加载入口处理身份或授权变化，清理业务内存并忽略旧请求的迟到响应。用两个不同授权账号验证会话过期后换人登录，在慢网和加载失败时均看不到旧方案或托盘；原用户重新登录仍能恢复自己的离线草稿。

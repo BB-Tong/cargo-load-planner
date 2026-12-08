@@ -1,7 +1,7 @@
 import { create } from 'zustand';
 import { ApiError, authApi, setSessionExpiredHandler } from './api/client';
 import { useSmartPackStore } from './store';
-import type { AuthUser, BrandCode } from './types';
+import type { AuthUser } from './types';
 
 export interface AuthState {
   status: 'loading' | 'authenticated' | 'unauthenticated';
@@ -17,16 +17,7 @@ export interface AuthState {
 }
 
 function syncSmartPackScopeFromUser(user: AuthUser) {
-  const defaultBrand: BrandCode =
-    user.role === 'BIZ_ADMIN' || user.allowedBrands.length > 1
-      ? 'ALL'
-      : user.allowedBrands[0] ?? 'GAC_AION';
-  useSmartPackStore.setState((state) => ({
-    currentUserId: user.userId,
-    activeRole: user.role,
-    brandFilter: defaultBrand,
-    activePage: state.activePage === 'admin' && user.role !== 'BIZ_ADMIN' ? 'orders' : state.activePage,
-  }));
+  useSmartPackStore.getState().syncAuthScope(user);
 }
 
 export const useAuthStore = create<AuthState>((set) => ({
@@ -42,6 +33,7 @@ export const useAuthStore = create<AuthState>((set) => ({
       syncSmartPackScopeFromUser(user);
       set({ status: 'authenticated', user, sessionExpiredNotice: null });
     } catch {
+      useSmartPackStore.getState().clearAuthScope();
       set({ status: 'unauthenticated', user: null });
     }
   },
@@ -66,8 +58,7 @@ export const useAuthStore = create<AuthState>((set) => ({
     } catch {
       // ignore network error on logout
     }
-    useSmartPackStore.getState().resetBusinessData();
-    useSmartPackStore.setState({ currentUserId: null });
+    useSmartPackStore.getState().clearAuthScope();
     set({ status: 'unauthenticated', user: null, error: null });
   },
 
@@ -85,6 +76,7 @@ export const useAuthStore = create<AuthState>((set) => ({
   },
 
   markSessionExpired: (message) => {
+    useSmartPackStore.getState().clearAuthScope();
     set({
       status: 'unauthenticated',
       user: null,

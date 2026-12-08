@@ -11,7 +11,7 @@ import { LoginPage } from './pages/LoginPage';
 import { MasterDataPage } from './pages/MasterDataPage';
 import { OrdersPage } from './pages/OrdersPage';
 import { Workbench3DPage } from './pages/Workbench3DPage';
-import { useSmartPackStore } from './store';
+import { buildUserScopeKey, useSmartPackStore } from './store';
 import type { BrandCode, NavPageId } from './types';
 
 function LogoMark() {
@@ -28,19 +28,30 @@ function LogoMark() {
 export function SmartPackApp() {
   const { t, locale, setLocale } = useI18n();
   const { status, user, checkSession, logout } = useAuthStore();
-  const { activePage, brandFilter, toast, setPage, setBrandFilter, clearToast, hydrateAll } =
-    useSmartPackStore();
+  const {
+    activePage,
+    brandFilter,
+    toast,
+    hydrated,
+    hydratedScopeKey,
+    hydrateError,
+    setPage,
+    setBrandFilter,
+    clearToast,
+    hydrateAll,
+  } = useSmartPackStore();
   const [changePwOpen, setChangePwOpen] = useState(false);
+  const currentScopeKey = user ? buildUserScopeKey(user) : null;
 
   useEffect(() => {
     void checkSession();
   }, [checkSession]);
 
   useEffect(() => {
-    if (status === 'authenticated' && user) {
+    if (status === 'authenticated' && user && currentScopeKey) {
       void hydrateAll();
     }
-  }, [status, user?.userId, brandFilter, hydrateAll]);
+  }, [status, currentScopeKey, brandFilter, hydrateAll]);
 
   useEffect(() => {
     if (!toast) return;
@@ -178,11 +189,29 @@ export function SmartPackApp() {
 
       {/* Main Content */}
       <main className="min-h-0 flex-1 overflow-y-auto p-3">
-        {activePage === 'workbench' && <Workbench3DPage />}
-        {activePage === 'orders' && <OrdersPage />}
-        {activePage === 'master' && <MasterDataPage />}
-        {activePage === 'integration' && <IntegrationAndSystemPage />}
-        {activePage === 'admin' && user.role === 'BIZ_ADMIN' && <AdminSystemPage />}
+        {!hydrated || !currentScopeKey || hydratedScopeKey !== currentScopeKey ? (
+          hydrateError ? (
+            <div className="mx-auto mt-12 max-w-md rounded-card border border-bad/30 bg-card p-6 text-center shadow-card">
+              <div className="text-sm font-semibold text-bad">当前账号数据加载失败</div>
+              <p className="mt-1 text-xs text-muted">{hydrateError}</p>
+              <Button className="mt-4" size="sm" variant="primary" onClick={() => void hydrateAll()}>
+                重新加载
+              </Button>
+            </div>
+          ) : (
+            <div className="flex min-h-[240px] items-center justify-center text-sm text-muted">
+              {t('sp.auth.checkingSession')}
+            </div>
+          )
+        ) : (
+          <>
+            {activePage === 'workbench' && <Workbench3DPage />}
+            {activePage === 'orders' && <OrdersPage />}
+            {activePage === 'master' && <MasterDataPage />}
+            {activePage === 'integration' && <IntegrationAndSystemPage />}
+            {activePage === 'admin' && user.role === 'BIZ_ADMIN' && <AdminSystemPage />}
+          </>
+        )}
       </main>
 
       <ShellDialogs />

@@ -34,6 +34,9 @@ export function Workbench3DPage() {
   const {
     activeRole,
     currentUserId,
+    hydrated,
+    activeScopeKey,
+    hydratedScopeKey,
     plans,
     activeTaskNo,
     activePlanId,
@@ -98,6 +101,15 @@ export function Workbench3DPage() {
         <Button className="mt-4" variant="primary" onClick={() => setPage('orders')}>
           前往订单与打托
         </Button>
+      </Card>
+    );
+  }
+
+  if (!hydrated || !activeScopeKey || hydratedScopeKey !== activeScopeKey) {
+    return (
+      <Card className="p-8 text-center">
+        <div className="text-sm font-semibold text-ink">正在同步当前账号的装柜工作台…</div>
+        <p className="mt-1 text-xs text-muted">完成当前身份与授权范围校验后显示方案数据。</p>
       </Card>
     );
   }
