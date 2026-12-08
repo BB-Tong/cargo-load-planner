@@ -388,6 +388,22 @@ function createPlansTestPool(users: MockUser[]) {
       p.version = Number(p.version) + 1;
       return { rows: [p] as T[], rowCount: 1 };
     }
+    if (q.startsWith('UPDATE loading_plans SET plan_status = $1, containers_json = $2::jsonb')) {
+      const p = plans.find((x) => x.id === values[11] && x.version === values[13]);
+      if (!p) return { rows: [], rowCount: 0 };
+      p.plan_status = values[0];
+      p.containers_json = JSON.parse(String(values[1]));
+      p.total_containers = values[2];
+      p.total_teu = values[3];
+      p.weighted_load_pct = values[4];
+      p.min_ctn_load_pct = values[5];
+      p.total_cargo_kg = values[6];
+      p.unplaced_count = values[7];
+      p.unplaced_unit_ids = values[8];
+      p.current_version_no = values[9];
+      p.version = Number(p.version) + 1;
+      return { rows: [p] as T[], rowCount: 1 };
+    }
     if (q.startsWith("UPDATE loading_plans SET plan_status = 'UNSELECTED'")) {
       if (q.includes('order_ids && $5::text[]')) {
         const excludeId = String(values[2]);
@@ -435,6 +451,17 @@ function createPlansTestPool(users: MockUser[]) {
       return { rows: [], rowCount: 1 };
     }
     if (q.startsWith("UPDATE loading_units SET plan_status = 'PLANNED'")) {
+      return { rows: [], rowCount: 1 };
+    }
+    if (q.startsWith("UPDATE loading_units SET plan_status = 'UNPLANNED'")) {
+      const unitIds = values[2] as string[];
+      for (const u of units) {
+        if (unitIds.includes(u.id)) {
+          u.plan_status = 'UNPLANNED';
+          u.current_plan_id = null;
+          u.current_container_id = null;
+        }
+      }
       return { rows: [], rowCount: 1 };
     }
     if (q.startsWith('INSERT INTO loading_plan_versions')) {
@@ -1822,6 +1849,185 @@ describe('plans solver worker, 3D revalidation, versioning, rollback & RBAC', ()
         payload: { expectedVersion: v2Plan.version },
       });
       expect(compliantSelect.statusCode).toBe(200);
+    } finally {
+      await app.close();
+    }
+  }, 20_000);
+
+  it('validates draft structure, blocks tampered status/unknown/duplicate containers, empty select, and voided step export (R2-P0-4)', async () => {
+    const env = loadEnv({ NODE_ENV: 'test' });
+    const { pool, readyOrder, aionItOrder } = createPlansTestPool(users);
+    const runner: PackingRunner = createWorkerPackingRunner();
+    const app = await buildApp({ env, pool, logger: false, packingRunner: runner });
+
+    try {
+      const plannerToken = await signAccessToken(
+        { sub: plannerId, orgId, role: 'LOAD_PLANNER', username: 'planner_aion' },
+        env.JWT_SECRET,
+      );
+
+      const solveRes = await app.inject({
+        method: 'POST',
+        url: '/api/v1/plans/solve',
+        headers: { authorization: `Bearer ${plannerToken}` },
+        payload: { orderIds: [readyOrder.id], strategy: DEFAULT_STRATEGY },
+      });
+      expect(solveRes.statusCode).toBe(201);
+      const plan = (solveRes.json().plans as LoadingPlanCandidate[])[0];
+      expect(plan.containers.length).toBeGreaterThanOrEqual(2);
+
+      // 1. Non-finite / malformed coordinate payload -> 400 VALIDATION_ERROR
+      const badCoordsDraft = JSON.parse(JSON.stringify(plan.containers)) as Array<Record<string, unknown>>;
+      ((badCoordsDraft[0].placements as Array<Record<string, unknown>>)[0]).posXMm = 'not-a-number';
+      const badCoordsRes = await app.inject({
+        method: 'PUT',
+        url: `/api/v1/plans/${plan.id}/draft`,
+        headers: { authorization: `Bearer ${plannerToken}` },
+        payload: { containers: badCoordsDraft, expectedVersion: plan.version },
+      });
+      expect(badCoordsRes.statusCode).toBe(400);
+      expect(badCoordsRes.json().error.code).toBe('VALIDATION_ERROR');
+
+      // 2. Duplicate container ID -> 422 DUPLICATE_CONTAINER
+      const dupContainers = [
+        plan.containers[0],
+        { ...plan.containers[0], containerSeq: 2 },
+      ];
+      const dupCtnRes = await app.inject({
+        method: 'PUT',
+        url: `/api/v1/plans/${plan.id}/draft`,
+        headers: { authorization: `Bearer ${plannerToken}` },
+        payload: { containers: dupContainers, expectedVersion: plan.version },
+      });
+      expect(dupCtnRes.statusCode).toBe(422);
+      expect(dupCtnRes.json().error.code).toBe('DUPLICATE_CONTAINER');
+
+      // 3. Unknown / forged container ID -> 422 UNKNOWN_CONTAINER
+      const unknownCtnContainers = [
+        { ...plan.containers[0], id: 'forged-container-id' },
+        ...plan.containers.slice(1),
+      ];
+      const unknownCtnRes = await app.inject({
+        method: 'PUT',
+        url: `/api/v1/plans/${plan.id}/draft`,
+        headers: { authorization: `Bearer ${plannerToken}` },
+        payload: { containers: unknownCtnContainers, expectedVersion: plan.version },
+      });
+      expect(unknownCtnRes.statusCode).toBe(422);
+      expect(unknownCtnRes.json().error.code).toBe('UNKNOWN_CONTAINER');
+
+      // 4. Forging status: 'VOIDED' on an active container with overlapping placements -> 422 INVALID_CONTAINER_STATUS
+      const forgedVoided = JSON.parse(JSON.stringify(plan.containers)) as SolvedContainer[];
+      forgedVoided[0].status = 'VOIDED';
+      forgedVoided[0].placements[0].posXMm = 99999;
+      const forgedVoidedRes = await app.inject({
+        method: 'PUT',
+        url: `/api/v1/plans/${plan.id}/draft`,
+        headers: { authorization: `Bearer ${plannerToken}` },
+        payload: { containers: forgedVoided, expectedVersion: plan.version },
+      });
+      expect(forgedVoidedRes.statusCode).toBe(422);
+      expect(forgedVoidedRes.json().error.code).toBe('INVALID_CONTAINER_STATUS');
+
+      // 5. External unit ID from another order not in plan -> 422 UNKNOWN_UNIT
+      const externalUnitDraft = JSON.parse(JSON.stringify(plan.containers)) as SolvedContainer[];
+      externalUnitDraft[0].placements[0].unitId = `unit-${aionItOrder.id}-ext`;
+      const extUnitRes = await app.inject({
+        method: 'PUT',
+        url: `/api/v1/plans/${plan.id}/draft`,
+        headers: { authorization: `Bearer ${plannerToken}` },
+        payload: { containers: externalUnitDraft, expectedVersion: plan.version },
+      });
+      expect(extUnitRes.statusCode).toBe(422);
+      expect(extUnitRes.json().error.code).toBe('UNKNOWN_UNIT');
+
+      // 6. Valid draft with scrambled client loadStepNo -> 200 and server-derived sequential 1..N steps
+      const scrambledStepsDraft = JSON.parse(JSON.stringify(plan.containers)) as SolvedContainer[];
+      scrambledStepsDraft[0].placements.forEach((p, idx) => {
+        p.loadStepNo = 999 - idx;
+      });
+      const validDraftRes = await app.inject({
+        method: 'PUT',
+        url: `/api/v1/plans/${plan.id}/draft`,
+        headers: { authorization: `Bearer ${plannerToken}` },
+        payload: { containers: scrambledStepsDraft, expectedVersion: plan.version },
+      });
+      expect(validDraftRes.statusCode).toBe(200);
+      const v2Plan = validDraftRes.json().plan as LoadingPlanCandidate;
+      expect(v2Plan.containers[0].placements.map((p) => p.loadStepNo)).toEqual(
+        v2Plan.containers[0].placements.map((_, i) => i + 1),
+      );
+
+      // 7. Empty active container in draft -> select blocked with 422 and steps.csv blocked with 422
+      const emptyActiveDraft = JSON.parse(JSON.stringify(v2Plan.containers)) as SolvedContainer[];
+      const emptyTargetCtnId = emptyActiveDraft[emptyActiveDraft.length - 1].id;
+      emptyActiveDraft[emptyActiveDraft.length - 1].placements = [];
+      const saveEmptyCtnRes = await app.inject({
+        method: 'PUT',
+        url: `/api/v1/plans/${plan.id}/draft`,
+        headers: { authorization: `Bearer ${plannerToken}` },
+        payload: { containers: emptyActiveDraft, expectedVersion: v2Plan.version },
+      });
+      expect(saveEmptyCtnRes.statusCode).toBe(200);
+      const v3Plan = saveEmptyCtnRes.json().plan as LoadingPlanCandidate;
+
+      const emptySelectRes = await app.inject({
+        method: 'POST',
+        url: `/api/v1/plans/${plan.id}/select`,
+        headers: { authorization: `Bearer ${plannerToken}` },
+        payload: { expectedVersion: v3Plan.version },
+      });
+      expect(emptySelectRes.statusCode).toBe(422);
+
+      const emptyCsvRes = await app.inject({
+        method: 'GET',
+        url: `/api/v1/plans/${plan.id}/containers/${encodeURIComponent(emptyTargetCtnId)}/steps.csv`,
+        headers: { authorization: `Bearer ${plannerToken}` },
+      });
+      expect(emptyCsvRes.statusCode).toBe(422);
+
+      // 8. Restore non-empty layout, select plan, void container 2 -> voided container steps.csv returns 409, active container 1 returns 200
+      const restoreDraftRes = await app.inject({
+        method: 'PUT',
+        url: `/api/v1/plans/${plan.id}/draft`,
+        headers: { authorization: `Bearer ${plannerToken}` },
+        payload: { containers: v2Plan.containers, expectedVersion: v3Plan.version },
+      });
+      expect(restoreDraftRes.statusCode).toBe(200);
+      const v4Plan = restoreDraftRes.json().plan as LoadingPlanCandidate;
+
+      const selectOkRes = await app.inject({
+        method: 'POST',
+        url: `/api/v1/plans/${plan.id}/select`,
+        headers: { authorization: `Bearer ${plannerToken}` },
+        payload: { expectedVersion: v4Plan.version },
+      });
+      expect(selectOkRes.statusCode).toBe(200);
+      const selectedPlan = selectOkRes.json().plan as LoadingPlanCandidate;
+
+      const voidCtnRes = await app.inject({
+        method: 'POST',
+        url: `/api/v1/plans/${plan.id}/void-containers`,
+        headers: { authorization: `Bearer ${plannerToken}` },
+        payload: { containerIds: [selectedPlan.containers[1].id], expectedVersion: selectedPlan.version },
+      });
+      expect(voidCtnRes.statusCode).toBe(200);
+
+      const voidedCsvRes = await app.inject({
+        method: 'GET',
+        url: `/api/v1/plans/${plan.id}/containers/${encodeURIComponent(selectedPlan.containers[1].id)}/steps.csv`,
+        headers: { authorization: `Bearer ${plannerToken}` },
+      });
+      expect(voidedCsvRes.statusCode).toBe(409);
+      expect(voidedCsvRes.json().error.code).toBe('CONTAINER_VOIDED');
+
+      const activeCsvRes = await app.inject({
+        method: 'GET',
+        url: `/api/v1/plans/${plan.id}/containers/${encodeURIComponent(selectedPlan.containers[0].id)}/steps.csv`,
+        headers: { authorization: `Bearer ${plannerToken}` },
+      });
+      expect(activeCsvRes.statusCode).toBe(200);
+      expect(activeCsvRes.headers['content-type']).toContain('text/csv');
     } finally {
       await app.close();
     }

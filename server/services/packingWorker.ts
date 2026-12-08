@@ -145,8 +145,32 @@ export function computePlanMetrics(
   };
 }
 
+export interface DraftPlacementInput {
+  unitId: string;
+  posXMm: number;
+  posYMm: number;
+  posZMm: number;
+  rotated90?: boolean;
+  pinned?: boolean;
+  braceNote?: string;
+}
+
+export interface DraftContainerInput {
+  id: string;
+  containerCode: string;
+  status?: SolvedContainer['status'];
+  orderId?: string | null;
+  orderNo?: string;
+  virtualCtnNo?: string | null;
+  planId?: string;
+  containerSeq?: number;
+  placements: DraftPlacementInput[];
+}
+
 export function revalidateDraftContainers(params: {
-  draftContainers: SolvedContainer[];
+  draftContainers: DraftContainerInput[];
+  existingContainers?: SolvedContainer[];
+  planId?: string;
   planUnitIds: string[];
   units: LoadingUnit[];
   containerSpecs: ContainerTypeSpec[];
@@ -163,6 +187,8 @@ export function revalidateDraftContainers(params: {
 } {
   const {
     draftContainers,
+    existingContainers,
+    planId,
     planUnitIds,
     units,
     containerSpecs,
@@ -177,25 +203,55 @@ export function revalidateDraftContainers(params: {
   const unitMap = new Map(units.map((u) => [u.id, u]));
   const allowedUnitSet = new Set(planUnitIds);
   const seenUnitIds = new Set<string>();
+  const seenContainerIds = new Set<string>();
+  const existingById = existingContainers ? new Map(existingContainers.map((c) => [c.id, c])) : null;
 
   const revalidated: SolvedContainer[] = [];
   const resolvedRuleByCtnId = new Map<string, OceanDestRule | undefined>();
 
   for (const ctn of draftContainers) {
+    if (seenContainerIds.has(ctn.id)) {
+      throw new AppHttpError(422, 'DUPLICATE_CONTAINER', `存在重复的集装箱 ID：${ctn.id}`);
+    }
+    seenContainerIds.add(ctn.id);
+
+    const serverCtn = existingById?.get(ctn.id);
+    if (existingById && !serverCtn) {
+      throw new AppHttpError(422, 'UNKNOWN_CONTAINER', `未知或越权的集装箱 ID：${ctn.id}`);
+    }
+
+    if (ctn.status !== undefined && serverCtn && ctn.status !== serverCtn.status) {
+      throw new AppHttpError(
+        422,
+        'INVALID_CONTAINER_STATUS',
+        '草稿保存禁止篡改集装箱状态，请使用专用作废接口',
+      );
+    }
+
+    const effectiveStatus: SolvedContainer['status'] = serverCtn
+      ? serverCtn.status
+      : (ctn.status ?? 'WAIT_OP');
+
+    if (effectiveStatus === 'VOIDED') {
+      if (serverCtn) {
+        revalidated.push(serverCtn);
+      }
+      continue;
+    }
+
     const spec = containerSpecs.find((s) => s.code === ctn.containerCode);
     if (!spec) {
       throw new AppHttpError(400, 'INVALID_CONTAINER_CODE', `未知的柜型代码：${ctn.containerCode}`);
     }
 
-    if (ctn.status === 'VOIDED') {
-      revalidated.push(ctn);
-      continue;
-    }
-
+    const containerSeq = revalidated.length + 1;
     const normalizedPlacements: Placement3D[] = ctn.placements.map((p, idx) => {
+      if (!Number.isFinite(p.posXMm) || !Number.isFinite(p.posYMm) || !Number.isFinite(p.posZMm)) {
+        throw new AppHttpError(422, 'INVALID_PLACEMENT_COORDINATES', `托盘 ${p.unitId} 包含非法坐标`);
+      }
       const authUnit = unitMap.get(p.unitId);
       if (!authUnit || !allowedUnitSet.has(p.unitId)) {
-        throw new AppHttpError(422, 'UNKNOWN_UNIT', `托盘 ${p.unitCode} 不属于当前方案`);
+        throw new AppHttpError(422, 'UNKNOWN_UNIT', `托盘 ${p.unitId} 不属于当前方案`);
       }
       if (seenUnitIds.has(p.unitId)) {
         throw new AppHttpError(422, 'DUPLICATE_UNIT', `托盘 ${authUnit.unitCode} 在多个柜中重复出现`);
@@ -205,26 +261,30 @@ export function revalidateDraftContainers(params: {
       const rotated = Boolean(p.rotated90) && authUnit.allowYaw90;
       const sizeXMm = rotated ? authUnit.widthMm : authUnit.lengthMm;
       const sizeYMm = rotated ? authUnit.lengthMm : authUnit.widthMm;
+      const posZMm = Math.round(p.posZMm);
 
       return {
-        ...p,
+        unitId: authUnit.id,
         unitCode: authUnit.unitCode,
         unitName: authUnit.unitName,
         partSummary: authUnit.partSummary,
         orderId: authUnit.orderId,
         orderNo: authUnit.orderNo,
-        loadStepNo: p.loadStepNo || idx + 1,
+        loadStepNo: idx + 1,
         posXMm: Math.round(p.posXMm),
         posYMm: Math.round(p.posYMm),
-        posZMm: Math.round(p.posZMm),
+        posZMm,
         sizeXMm,
         sizeYMm,
         sizeZMm: authUnit.heightMm,
         rotated90: rotated,
+        layerNo: posZMm < 20 ? 1 : posZMm < 1150 ? 2 : 3,
         grossWeightKg: authUnit.grossWeightKg,
         bearingLevel: authUnit.bearingLevel,
         isHazmat: authUnit.isHazmat,
         ...(authUnit.hazmatClass ? { hazmatClass: authUnit.hazmatClass } : {}),
+        ...(p.pinned !== undefined ? { pinned: p.pinned } : {}),
+        ...(p.braceNote !== undefined ? { braceNote: p.braceNote } : {}),
       };
     });
 
@@ -241,34 +301,61 @@ export function revalidateDraftContainers(params: {
         throw new AppHttpError(
           422,
           'PHYSICAL_VALIDATION_FAILED',
-          `第 ${ctn.containerSeq} 柜托盘 ${p.unitCode} 违反物理约束：${chk.reasons[0]}`,
+          `第 ${containerSeq} 柜托盘 ${p.unitCode} 违反物理约束：${chk.reasons[0]}`,
           { containerId: ctn.id, unitId: p.unitId, reasons: chk.reasons },
         );
       }
     }
+
+    const sequencedPlacements = [...normalizedPlacements]
+      .sort(
+        (a, b) =>
+          a.posXMm - b.posXMm ||
+          a.posZMm - b.posZMm ||
+          a.posYMm - b.posYMm ||
+          b.grossWeightKg - a.grossWeightKg,
+      )
+      .map((p, idx) => ({
+        ...p,
+        loadStepNo: idx + 1,
+        layerNo: p.posZMm < 20 ? 1 : p.posZMm < 1150 ? 2 : 3,
+      }));
+
+    const ctnOrderIds = Array.from(new Set(sequencedPlacements.map((p) => p.orderId)));
+    const ctnOrderNos = Array.from(new Set(sequencedPlacements.map((p) => p.orderNo)));
+    const derivedOrderId =
+      ctnOrderIds.length === 1
+        ? ctnOrderIds[0]
+        : ctnOrderIds.length > 1
+          ? null
+          : (serverCtn?.orderId ?? ctn.orderId ?? null);
+    const derivedOrderNo =
+      ctnOrderNos.length > 0
+        ? ctnOrderNos.join('+')
+        : (serverCtn?.orderNo ?? ctn.orderNo ?? '');
 
     const containerDestRule = oceanRules
       ? resolveOceanDestRuleForContainer({
           containerCode: spec.code,
           destRules: oceanRules,
           orders,
-          placements: normalizedPlacements,
-          fallbackOrderId: ctn.orderId,
+          placements: sequencedPlacements,
+          fallbackOrderId: derivedOrderId,
           fallbackDestCountry,
         })
       : destRule;
     resolvedRuleByCtnId.set(ctn.id, containerDestRule);
 
-    const evalRes = evaluateContainer(normalizedPlacements, spec, rule, repack, containerDestRule);
+    const evalRes = evaluateContainer(sequencedPlacements, spec, rule, repack, containerDestRule);
     const hardFailures = getHardConstraintFailures(evalRes.checks);
     if (hardFailures.length > 0) {
       throw new AppHttpError(
         422,
         'HARD_CONSTRAINT_FAILED',
-        `第 ${ctn.containerSeq} 柜（${spec.code}）未通过硬约束校验：${hardFailures.map((f) => `${f.label}(${f.actualText}，要求 ${f.thresholdText})`).join('；')}`,
+        `第 ${containerSeq} 柜（${spec.code}）未通过硬约束校验：${hardFailures.map((f) => `${f.label}(${f.actualText}，要求 ${f.thresholdText})`).join('；')}`,
         {
           containerId: ctn.id,
-          containerSeq: ctn.containerSeq,
+          containerSeq,
           containerCode: spec.code,
           failures: hardFailures,
         },
@@ -276,15 +363,30 @@ export function revalidateDraftContainers(params: {
     }
 
     revalidated.push({
-      ...ctn,
-      unitCount: normalizedPlacements.length,
+      id: ctn.id,
+      planId: serverCtn?.planId ?? ctn.planId ?? planId ?? '',
+      orderId: derivedOrderId,
+      orderNo: derivedOrderNo,
+      virtualCtnNo: serverCtn?.virtualCtnNo ?? ctn.virtualCtnNo ?? null,
+      containerSeq,
+      containerCode: spec.code,
+      status: effectiveStatus,
+      hasHazmat: evalRes.hasHazmat,
+      unitCount: sequencedPlacements.length,
       cargoWeightKg: evalRes.cargoWeightKg,
       usedVolumeM3: evalRes.usedVolumeM3,
       volumeLoadPct: evalRes.volumeLoadPct,
-      hasHazmat: evalRes.hasHazmat,
-      placements: normalizedPlacements,
+      placements: sequencedPlacements,
       checks: evalRes.checks,
     });
+  }
+
+  if (existingContainers) {
+    for (const ec of existingContainers) {
+      if (ec.status === 'VOIDED' && !seenContainerIds.has(ec.id)) {
+        revalidated.push(ec);
+      }
+    }
   }
 
   const metrics = computePlanMetrics(revalidated, containerSpecs, planUnitIds);

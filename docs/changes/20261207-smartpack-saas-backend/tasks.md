@@ -304,7 +304,7 @@
 ---
 
 #### `R2-P0-4`：草稿输入结构校验、选定与步骤导出（原 P0 #4，复审 P0 #3）
-- [ ] **状态**：待执行
+- [x] **状态**：已完成
 - **允许改动文件**：`server/routes/{plans.ts,plans.test.ts}`、`server/services/packingWorker.ts`
 - **禁止触碰**：`src/smartpack/engine.ts` 物理公式、`src/scene/`、`src/smartpack/pages/`、`deploy/`
 - **完成标准**：在 `server/routes/plans.ts` 和 `server/services/packingWorker.ts` 校验摆放结构与有限坐标，柜身份、状态和步骤由服务端确定。验证重复柜、外部托盘和非法状态均无法持久化，空活动柜不能充当选定依据，已废止柜不能导出施工步骤；保留合法草稿、选定和导出的成功对照。

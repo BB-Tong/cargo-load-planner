@@ -60,8 +60,25 @@ const solveSchema = z.object({
   }),
 });
 
+const draftPlacementSchema = z.object({
+  unitId: z.string().trim().min(1),
+  posXMm: z.number().finite(),
+  posYMm: z.number().finite(),
+  posZMm: z.number().finite(),
+  rotated90: z.boolean().optional().default(false),
+  pinned: z.boolean().optional(),
+  braceNote: z.string().max(256).optional(),
+});
+
+const draftContainerSchema = z.object({
+  id: z.string().trim().min(1),
+  containerCode: z.string().trim().min(1),
+  status: z.enum(['WAIT_OP', 'OPERATED', 'VOIDED']).optional(),
+  placements: z.array(draftPlacementSchema),
+});
+
 const saveDraftSchema = z.object({
-  containers: z.array(z.unknown()).min(1, '至少需要保留一个集装箱'),
+  containers: z.array(draftContainerSchema).min(1, '至少需要保留一个集装箱'),
   changeSummary: z.string().trim().max(200).optional(),
   expectedVersion: z.number().int().min(1),
 });
@@ -864,7 +881,9 @@ export function registerPlanRoutes(
         const planUnitIds = resolvePlanUnitIds(plan, units);
 
         const validated = revalidateDraftContainers({
-          draftContainers: body.containers as SolvedContainer[],
+          draftContainers: body.containers,
+          existingContainers: plan.containers_json,
+          planId: plan.id,
           planUnitIds,
           units,
           containerSpecs: master.containerSpecs,
@@ -1536,6 +1555,8 @@ export function registerPlanRoutes(
         const planUnitIds = resolvePlanUnitIds(plan, units);
         const validated = revalidateDraftContainers({
           draftContainers: plan.containers_json,
+          existingContainers: plan.containers_json,
+          planId: plan.id,
           planUnitIds,
           units,
           containerSpecs: master.containerSpecs,
@@ -1546,8 +1567,17 @@ export function registerPlanRoutes(
           orders,
           fallbackDestCountry: plan.dest_country,
         });
-        if (validated.metrics.totalContainers === 0) {
-          throw new AppHttpError(422, 'NO_ACTIVE_CONTAINERS', '方案没有有效的可用集装箱，无法选定');
+        const activeContainers = validated.containers.filter((c) => c.status !== 'VOIDED');
+        const nonEmptyActive = activeContainers.filter((c) => c.placements.length > 0);
+        if (nonEmptyActive.length === 0) {
+          throw new AppHttpError(422, 'NO_ACTIVE_CONTAINERS', '方案没有实际装入托盘的有效集装箱，无法选定');
+        }
+        if (activeContainers.some((c) => c.placements.length === 0)) {
+          throw new AppHttpError(
+            422,
+            'EMPTY_ACTIVE_CONTAINER',
+            '存在未装入任何托盘的活动集装箱，请先移除空柜或重新算柜后再选定',
+          );
         }
 
         const stampedContainers = validated.containers.map((c, idx) => ({
@@ -1869,6 +1899,12 @@ export function registerPlanRoutes(
         }
         const ctn = plan.containers_json.find((c) => c.id === req.params.containerId);
         if (!ctn) throw new AppHttpError(404, 'CONTAINER_NOT_FOUND', '未找到目标集装箱');
+        if (ctn.status === 'VOIDED') {
+          throw new AppHttpError(409, 'CONTAINER_VOIDED', '已作废集装箱禁止导出装柜作业步骤表');
+        }
+        if (ctn.placements.length === 0) {
+          throw new AppHttpError(422, 'EMPTY_CONTAINER', '空集装箱无装载托盘，无法导出装柜作业步骤表');
+        }
         return buildContainerStepsCsv(ctn, plan.order_nos);
       });
 
