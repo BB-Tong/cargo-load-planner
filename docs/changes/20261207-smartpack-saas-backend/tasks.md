@@ -159,3 +159,106 @@
   - `npm run typecheck && npm test && npm run build && npm run build:server`
   - Docker Compose 启动与端到端冒烟验证
 - **Commit 建议**：`chore(20261207-smartpack-saas-backend): add fullstack docker compose deployment and e2e rls verification`
+
+---
+
+## 审查修复阶段（基于 `review-01.md`｜含决策 A2 & B1）
+
+> **修复纪律**：每次只执行 1 个 `Fix Slice`，先补可复现测试再做最小修复；跑通门禁立刻 `git commit`；5 片全部清零后必须**新开干净会话**重跑 Step 4（`review-02.md`）复审。
+
+### Fix Slice 1：生产安全凭据、Compose 空库初始化与自动续期修复（P0 #1、P0 #11 + P1 #3、P1 #5）
+- [x] **状态**：已完成
+- **本片目标**：根除生产默认管理员弱密码与占位 JWT 密钥风险，打通非默认密码下的 Compose 空库首次健康启动，修复 Access Token 过期清掉 Refresh Cookie 导致续期必败的问题，并防护 `migrate.ts --down` 误删生产业务表。
+- **允许改动文件**：
+  - `deploy/{deploy.sh,docker-compose.yml,.env.example,postgres-init.sql}`
+  - `server/config/env.ts`、`server/db/{seed.ts,migrate.ts}`
+  - `server/middleware/auth.ts`、`server/auth/jwt.ts`、`server/routes/auth.test.ts`（及相关启动/迁移单测）
+- **禁止触碰**：暂不修改 `src/smartpack/` 业务组件及 `server/routes/{orders.ts,plans.ts}`。
+- **完成标准（接入闭环）**：
+  - 生产环境拒绝默认管理员密码与 `.env.example` 占位 JWT 密钥（fail-fast 启动报错）；空库由环境变量注入初始凭据，且待改密会话在服务端被限制仅可访问改密与登出接口；
+  - `postgres-init.sql` 与 `docker-compose.yml` 从同一部署配置读取数据库应用角色与密码；
+  - Access Token 过期返回 `401` 时保留 Refresh Cookie，补测“业务请求 401 → `/auth/refresh` → 重试成功”；
+  - 限制 `migrate.ts --down` 仅可在非生产/空库或显式确认下用于临时环境，防止误删业务表。
+- **必跑验证命令**：
+  - `npm run typecheck && npm test && npm run build:server`
+  - 非默认数据库密码下的 Compose 空库首次启动与 `/api/v1/health` 验证
+- **Commit 建议**：`fix(20261207-smartpack-saas-backend): enforce production secrets, db init creds and token refresh`
+
+---
+
+### Fix Slice 2：品牌与订单多租户隔离加固（P0 #2、P0 #3）
+- [ ] **状态**：待开始
+- **本片目标**：封堵双品牌混批算柜导致的单号/托盘跨品牌泄露，以及改订单品牌后子明细与托盘仍停留在旧品牌授权范围的隔离漏洞。
+- **允许改动文件**：
+  - `server/routes/{plans.ts,orders.ts}`
+  - `server/routes/{plans.test.ts,orders.test.ts}`
+- **禁止触碰**：暂不修改前端 `src/smartpack/`、物理装载公式或并发锁逻辑。
+- **完成标准（接入闭环）**：
+  - 算柜与新建候选接口在服务端校验整批订单同属单一品牌，混品牌批次直接拒绝并返回明确错误（`400`/`422`）；
+  - 订单已关联明细、托盘或方案时禁止修改 `kd_orders.brand_code`；读取和修改明细/托盘时统一联查校验父订单归属品牌；
+  - 补全单测：双品牌账号提交混品牌算柜被拒、有子记录时改订单品牌被拒、跨品牌读写托盘返回 `403`。
+- **必跑验证命令**：
+  - `npm run typecheck && npm test && npm run build:server`
+- **Commit 建议**：`fix(20261207-smartpack-saas-backend): enforce single-brand batch and parent-order brand isolation`
+
+---
+
+### Fix Slice 3：装柜物理硬约束复验、托盘唯一性与混柜装载率统一（P0 #4、P0 #5、P0 #6）
+- [ ] **状态**：待开始
+- **本片目标**：确保草稿保存与方案选定均在服务端按逐柜规则拦截超限方案，单柜重算保证全方案托盘不重不漏，并统一前后端混柜装载率计算公式。
+- **允许改动文件**：
+  - `src/smartpack/engine.ts`、`src/smartpack/engine.test.ts`
+  - `server/services/packingWorker.ts`、`server/routes/plans.ts`、`server/routes/plans.test.ts`
+- **禁止触碰**：暂不修改 `src/scene/`、`src/smartpack/store.ts` 及前端页面。
+- **完成标准（接入闭环）**：
+  - 服务端逐柜按各自柜型、目的国与船司解析规则执行复验；保存草稿与**选定方案**前若存在 VGM、地板载荷、公路轴荷等硬约束失败，一律拦截并返回 `422`；
+  - 单柜重算提交前校验完整方案的托盘归属与唯一性，跨柜转移在同一数据库事务内同步更新两柜并重算指标；
+  - 初算、保存、重算与历史快照统一复用同一容积加权装载率函数；补测验证 `40HQ 90% + 20GP 30%` 恒等于 `71.81%`、混柜多目的国规则拦截与跨柜无重复托盘。
+- **必跑验证命令**：
+  - `npm run typecheck && npm test && npm run build && npm run build:server`
+- **Commit 建议**：`fix(20261207-smartpack-saas-backend): enforce physics hard checks, pallet uniqueness and volume-weighted utilization`
+
+---
+
+### Fix Slice 4：并发锁防重复选定、Worker 僵死清理与前端草稿乐观锁闭环（P0 #7、P0 #8 + P1 #4）
+- [ ] **状态**：待开始
+- **本片目标**：修复恢复旧草稿静默覆盖他人新版本的并发漏洞，封堵重复选定同一订单与交叉批次绕过排他锁的问题，并清理异常卡死的 `RUNNING` 任务状态。
+- **允许改动文件**：
+  - `src/smartpack/store.ts`、`src/smartpack/draftRecovery.ts`、`src/smartpack/draftRecovery.test.ts`
+  - `server/routes/plans.ts`、`server/routes/plans.test.ts`
+- **禁止触碰**：暂不修改 `src/scene/` 坐标系与 3D 渲染层。
+- **完成标准（接入闭环）**：
+  - 前端创建、刷新与恢复草稿均保留并校验其原始基准 `baseVersion`，保存时始终以该基准版本号提交；发生版本分歧返回 `409` 并保留用户当前草稿不被清空；
+  - 算柜与选定入口在事务内复核订单有效占用并拒绝已选定订单；排他锁按排序后的 `order_id` 有序加锁防交叉批次绕过与死锁；Worker 落库失败或中断异常时确保清理 `RUNNING` 状态以允许重试；
+  - 补强 `plans.test.ts`：严格断言生成 3 套不同候选、交叉批次互斥、已选定订单不可重复选定、旧草稿 `409` 冲突。
+- **必跑验证命令**：
+  - `npm run typecheck && npm test && npm run build && npm run build:server`
+- **Commit 建议**：`fix(20261207-smartpack-saas-backend): fix draft baseVersion lock, order lock ordering and solver cleanup`
+
+---
+
+### Fix Slice 5：产品/CI 拍板收口（决策 A2 & B1）与中英双语补全（P0 #9、P0 #10 + P1 #1）
+- [ ] **状态**：待开始
+- **本片目标**：落地产品与发布策略拍板（A2 不兼容旧纯前端数据并修订提案；B1 将 GitHub Actions 改为纯 CI 门禁停用 Pages 发布），并补齐登录/改密界面的中英双语翻译。
+- **允许改动文件**：
+  - `docs/changes/20261207-smartpack-saas-backend/proposal.md`
+  - `.github/workflows/deploy.yml`
+  - `src/smartpack/pages/LoginPage.tsx`、`src/smartpack/components/ChangePasswordModal.tsx`、`src/smartpack/api/client.ts`
+  - `src/i18n/{zh.ts,en.ts,i18n.test.ts}`
+- **禁止触碰**：不改动服务端业务逻辑与 3D 视口。
+- **完成标准（接入闭环）**：
+  - **决策 A2**：更新 `proposal.md` 明确将“旧版纯前端 JSON、LocalStorage 方案与 `#plan=` 分享链接兼容”列为 Non-Goals，统一以全栈后端为唯一方案入口；
+  - **决策 B1**：更新 `.github/workflows/deploy.yml` 仅保留 `npm ci / typecheck / test / build / build:server` 纯 CI 门禁，移除 GitHub Pages 静态发布步骤（生产部署统一走 `deploy/` Docker Compose）；
+  - 将 `LoginPage.tsx`、`ChangePasswordModal.tsx` 中硬编码的中文组织切换提示、改密报错和按钮文案迁入 `src/i18n/{zh.ts,en.ts}`，客户端按稳定错误码翻译 API 错误，`i18n.test.ts` 与全量构建通过。
+- **必跑验证命令**：
+  - `npm run typecheck && npm test && npm run build && npm run build:server`
+- **Commit 建议**：`chore(20261207-smartpack-saas-backend): align ci workflow, non-goals and i18n copy`
+
+---
+
+### 明确延后项（本轮不混修，防止引入额外回归）
+- **P1 #2（`DragController.tsx` 3D 拖动 `useFrame` 写 Zustand）**：为原基准既有行为、非本次后端接入引入，合并上线后单开独立前端性能切片优化。
+- **P2（`plans.ts` 版本列表多查 `containers_json`）**：上线后按需做小查询优化。
+
+### 复审卡点
+- `Fix Slice 1 ~ 5` 全部勾选并提交后，**新开干净会话**使用 `prompts/04-adversarial-review.md` 对照 `review-01.md` 进行第 2 轮对抗性复审（产出 `review-02.md`），确认 P0 清零后再过 `checklists/saas-release-checklist.md` 并合并。

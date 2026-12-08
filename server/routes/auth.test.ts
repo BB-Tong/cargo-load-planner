@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import { SignJWT } from 'jose';
 import { describe, expect, it } from 'vitest';
 import { buildApp } from '../app';
 import { hashPassword, verifyPassword } from '../auth/password';
@@ -55,6 +56,10 @@ function createAuthTestPool(orgId: string, initialUsers: StoredUser[]): DbPool {
     }
     if (q.includes('FROM users WHERE id = $1 AND organization_id = $2')) {
       const found = users.filter((u) => u.id === values[0] && u.organization_id === values[1]);
+      return { rows: found as unknown as T[], rowCount: found.length };
+    }
+    if (q.includes('FROM users WHERE organization_id = $1 ORDER BY created_at ASC')) {
+      const found = users.filter((u) => u.organization_id === values[0]);
       return { rows: found as unknown as T[], rowCount: found.length };
     }
     if (q.startsWith('UPDATE users SET last_login_at = NOW()')) {
@@ -145,6 +150,23 @@ function createAuthTestPool(orgId: string, initialUsers: StoredUser[]): DbPool {
 
 function cookieHeaderFromRes(res: { cookies: Array<{ name: string; value: string }> }): string {
   return res.cookies.filter((c) => c.value).map((c) => `${c.name}=${c.value}`).join('; ');
+}
+
+function applySetCookiesToJar(
+  jar: Map<string, string>,
+  cookies: Array<{ name: string; value: string; maxAge?: number }>,
+): void {
+  for (const c of cookies) {
+    if (!c.value || c.maxAge === 0) {
+      jar.delete(c.name);
+    } else {
+      jar.set(c.name, c.value);
+    }
+  }
+}
+
+function serializeCookieJar(jar: Map<string, string>): string {
+  return [...jar.entries()].map(([k, v]) => `${k}=${v}`).join('; ');
 }
 
 describe('auth routes & scrypt password security', () => {
@@ -285,6 +307,173 @@ describe('auth routes & scrypt password security', () => {
         headers: { cookie: newCookies },
       });
       expect(postLogoutRefresh.statusCode).toBe(401);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('locks down business/admin APIs until must_change_password is cleared (P0 #1)', async () => {
+    const orgId = '11111111-1111-4111-8111-111111111111';
+    const userId = '22222222-2222-4222-8222-222222222222';
+    const passHash = await hashPassword('InitPass@2026');
+
+    const pool = createAuthTestPool(orgId, [
+      {
+        id: userId,
+        organization_id: orgId,
+        username: 'admin',
+        display_name: '系统管理员',
+        password_hash: passHash,
+        role_code: 'BIZ_ADMIN',
+        allowed_brands: ['GAC_AION', 'GAC_TRUMPCHI'],
+        status: 'ACTIVE',
+        must_change_password: true,
+        last_login_at: null,
+        version: 1,
+        created_at: new Date().toISOString(),
+        updated_at: new Date().toISOString(),
+      },
+    ]);
+
+    const app = await buildApp({ env: loadEnv({ NODE_ENV: 'test' }), pool, logger: false });
+    try {
+      const loginRes = await app.inject({
+        method: 'POST',
+        url: '/api/v1/auth/login',
+        payload: { username: 'admin', password: 'InitPass@2026' },
+      });
+      expect(loginRes.statusCode).toBe(200);
+      const cookies = cookieHeaderFromRes(loginRes);
+
+      const meRes = await app.inject({
+        method: 'GET',
+        url: '/api/v1/auth/me',
+        headers: { cookie: cookies },
+      });
+      expect(meRes.statusCode).toBe(200);
+      expect(meRes.json().user.mustChangePassword).toBe(true);
+
+      const blockedAdmin = await app.inject({
+        method: 'GET',
+        url: '/api/v1/admin/users',
+        headers: { cookie: cookies },
+      });
+      expect(blockedAdmin.statusCode).toBe(403);
+      expect(blockedAdmin.json().error.code).toBe('PASSWORD_CHANGE_REQUIRED');
+
+      const blockedOrders = await app.inject({
+        method: 'GET',
+        url: '/api/v1/orders',
+        headers: { cookie: cookies },
+      });
+      expect(blockedOrders.statusCode).toBe(403);
+      expect(blockedOrders.json().error.code).toBe('PASSWORD_CHANGE_REQUIRED');
+
+      const changeRes = await app.inject({
+        method: 'POST',
+        url: '/api/v1/auth/change-password',
+        headers: { cookie: cookies },
+        payload: { currentPassword: 'InitPass@2026', newPassword: 'RotatedStrong@2026' },
+      });
+      expect(changeRes.statusCode).toBe(200);
+      expect(changeRes.json().user.mustChangePassword).toBe(false);
+
+      const newCookies = cookieHeaderFromRes(changeRes);
+      const allowedAdmin = await app.inject({
+        method: 'GET',
+        url: '/api/v1/admin/users',
+        headers: { cookie: newCookies },
+      });
+      expect(allowedAdmin.statusCode).toBe(200);
+      expect(Array.isArray(allowedAdmin.json().users)).toBe(true);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('preserves refresh cookie when access token expires so 401 -> /auth/refresh -> retry succeeds (P1 #3)', async () => {
+    const orgId = '11111111-1111-4111-8111-111111111111';
+    const userId = '22222222-2222-4222-8222-222222222222';
+    const passHash = await hashPassword('StrongAdmin@2026');
+    const env = loadEnv({ NODE_ENV: 'test' });
+
+    const pool = createAuthTestPool(orgId, [
+      {
+        id: userId,
+        organization_id: orgId,
+        username: 'admin',
+        display_name: '系统管理员',
+        password_hash: passHash,
+        role_code: 'BIZ_ADMIN',
+        allowed_brands: ['GAC_AION', 'GAC_TRUMPCHI'],
+        status: 'ACTIVE',
+        must_change_password: false,
+        last_login_at: null,
+        version: 1,
+        created_at: new Date().toISOString(),
+        updated_at: new Date().toISOString(),
+      },
+    ]);
+
+    const app = await buildApp({ env, pool, logger: false });
+    try {
+      const loginRes = await app.inject({
+        method: 'POST',
+        url: '/api/v1/auth/login',
+        payload: { username: 'admin', password: 'StrongAdmin@2026' },
+      });
+      expect(loginRes.statusCode).toBe(200);
+
+      const jar = new Map<string, string>();
+      applySetCookiesToJar(jar, loginRes.cookies);
+      expect(jar.has('sp_access_token')).toBe(true);
+      expect(jar.has('sp_refresh_token')).toBe(true);
+
+      const expiredAccess = await new SignJWT({
+        orgId,
+        role: 'BIZ_ADMIN',
+        username: 'admin',
+      })
+        .setProtectedHeader({ alg: 'HS256' })
+        .setSubject(userId)
+        .setIssuedAt()
+        .setExpirationTime(Math.floor(Date.now() / 1000) - 60)
+        .sign(new TextEncoder().encode(env.JWT_SECRET));
+
+      jar.set('sp_access_token', expiredAccess);
+
+      const expiredCall = await app.inject({
+        method: 'GET',
+        url: '/api/v1/admin/users',
+        headers: { cookie: serializeCookieJar(jar) },
+      });
+      expect(expiredCall.statusCode).toBe(401);
+      expect(expiredCall.json().error.code).toBe('TOKEN_INVALID');
+
+      // Must NOT clear sp_refresh_token when access token expires
+      const clearedRefresh = expiredCall.cookies.find((c) => c.name === 'sp_refresh_token');
+      expect(clearedRefresh).toBeUndefined();
+
+      applySetCookiesToJar(jar, expiredCall.cookies);
+      expect(jar.has('sp_refresh_token')).toBe(true);
+
+      const refreshRes = await app.inject({
+        method: 'POST',
+        url: '/api/v1/auth/refresh',
+        headers: { cookie: serializeCookieJar(jar) },
+      });
+      expect(refreshRes.statusCode).toBe(200);
+      applySetCookiesToJar(jar, refreshRes.cookies);
+      expect(jar.has('sp_access_token')).toBe(true);
+      expect(jar.has('sp_refresh_token')).toBe(true);
+
+      const retryRes = await app.inject({
+        method: 'GET',
+        url: '/api/v1/admin/users',
+        headers: { cookie: serializeCookieJar(jar) },
+      });
+      expect(retryRes.statusCode).toBe(200);
+      expect(Array.isArray(retryRes.json().users)).toBe(true);
     } finally {
       await app.close();
     }

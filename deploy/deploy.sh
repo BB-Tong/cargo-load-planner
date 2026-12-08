@@ -21,6 +21,38 @@ if ! docker info >/dev/null 2>&1; then
   exit 1
 fi
 
+gen_hex() {
+  local bytes="$1"
+  if command -v openssl >/dev/null 2>&1; then
+    openssl rand -hex "$bytes"
+  else
+    LC_ALL=C tr -dc 'a-f0-9' </dev/urandom | head -c "$((bytes * 2))"
+  fi
+}
+
+read_env_var() {
+  local key="$1"
+  local fallback="${2:-}"
+  local val
+  val="$(grep -E "^${key}=" "${ENV_FILE}" | tail -n 1 | cut -d '=' -f2- || true)"
+  if [[ -z "${val}" ]]; then
+    echo "${fallback}"
+  else
+    echo "${val}"
+  fi
+}
+
+is_placeholder_secret() {
+  local val="$1"
+  if [[ -z "${val}" ]]; then
+    return 0
+  fi
+  if [[ "${val}" =~ (replace[-_]?with|change[-_]?me|dev-only-jwt-secret) ]] || [[ "${val}" == "Admin@123456" ]]; then
+    return 0
+  fi
+  return 1
+}
+
 if [[ ! -f "${ENV_FILE}" ]]; then
   if [[ ! -f "${ENV_EXAMPLE}" ]]; then
     echo "Error: ${ENV_EXAMPLE} not found." >&2
@@ -28,25 +60,57 @@ if [[ ! -f "${ENV_FILE}" ]]; then
   fi
   cp "${ENV_EXAMPLE}" "${ENV_FILE}"
 
-  if command -v openssl >/dev/null 2>&1; then
-    GENERATED_SECRET="$(openssl rand -hex 24)"
-  else
-    GENERATED_SECRET="$(LC_ALL=C tr -dc 'a-f0-9' </dev/urandom | head -c 48)"
-  fi
+  GENERATED_JWT="$(gen_hex 24)"
+  GENERATED_PG_ADMIN_PW="$(gen_hex 16)"
+  GENERATED_PG_APP_PW="$(gen_hex 16)"
+  GENERATED_ADMIN_PW="Sp26$(gen_hex 10)"
 
   TMP_ENV="${ENV_FILE}.tmp"
-  sed "s|^JWT_SECRET=.*|JWT_SECRET=${GENERATED_SECRET}|" "${ENV_FILE}" > "${TMP_ENV}"
+  sed \
+    -e "s|^JWT_SECRET=.*|JWT_SECRET=${GENERATED_JWT}|" \
+    -e "s|^POSTGRES_ADMIN_PASSWORD=.*|POSTGRES_ADMIN_PASSWORD=${GENERATED_PG_ADMIN_PW}|" \
+    -e "s|^POSTGRES_APP_PASSWORD=.*|POSTGRES_APP_PASSWORD=${GENERATED_PG_APP_PW}|" \
+    -e "s|^DEFAULT_ADMIN_PASSWORD=.*|DEFAULT_ADMIN_PASSWORD=${GENERATED_ADMIN_PW}|" \
+    "${ENV_FILE}" > "${TMP_ENV}"
   mv "${TMP_ENV}" "${ENV_FILE}"
   chmod 600 "${ENV_FILE}"
-  echo "Created ${ENV_FILE} from .env.example with a generated JWT_SECRET."
-  echo "Please review passwords in ${ENV_FILE} before exposing to production."
+  echo "Created ${ENV_FILE} from .env.example with generated random secrets."
+  echo "Generated initial BIZ_ADMIN password written to ${ENV_FILE} (must be changed on first login)."
 fi
 
-# Read WEB_PORT & DEFAULT_ADMIN_USERNAME safely for summary output
-WEB_PORT="$(grep -E '^WEB_PORT=' "${ENV_FILE}" | tail -n 1 | cut -d '=' -f2- || echo "8080")"
-WEB_PORT="${WEB_PORT:-8080}"
-DEFAULT_ADMIN_USERNAME="$(grep -E '^DEFAULT_ADMIN_USERNAME=' "${ENV_FILE}" | tail -n 1 | cut -d '=' -f2- || echo "admin")"
-DEFAULT_ADMIN_USERNAME="${DEFAULT_ADMIN_USERNAME:-admin}"
+# Validate required secrets in deploy/.env before launching production stack
+JWT_SECRET_VAL="$(read_env_var JWT_SECRET)"
+PG_ADMIN_PW_VAL="$(read_env_var POSTGRES_ADMIN_PASSWORD)"
+PG_APP_PW_VAL="$(read_env_var POSTGRES_APP_PASSWORD)"
+ADMIN_PW_VAL="$(read_env_var DEFAULT_ADMIN_PASSWORD)"
+
+for var_name in JWT_SECRET POSTGRES_ADMIN_PASSWORD POSTGRES_APP_PASSWORD DEFAULT_ADMIN_PASSWORD; do
+  case "${var_name}" in
+    JWT_SECRET) var_val="${JWT_SECRET_VAL}" ;;
+    POSTGRES_ADMIN_PASSWORD) var_val="${PG_ADMIN_PW_VAL}" ;;
+    POSTGRES_APP_PASSWORD) var_val="${PG_APP_PW_VAL}" ;;
+    DEFAULT_ADMIN_PASSWORD) var_val="${ADMIN_PW_VAL}" ;;
+  esac
+  if is_placeholder_secret "${var_val}"; then
+    echo "Error: ${var_name} in ${ENV_FILE} is empty or still uses a placeholder/default value." >&2
+    exit 1
+  fi
+done
+
+if [[ "${#JWT_SECRET_VAL}" -lt 32 ]]; then
+  echo "Error: JWT_SECRET in ${ENV_FILE} must be at least 32 characters." >&2
+  exit 1
+fi
+
+if [[ "${#ADMIN_PW_VAL}" -lt 8 ]]; then
+  echo "Error: DEFAULT_ADMIN_PASSWORD in ${ENV_FILE} must be at least 8 characters." >&2
+  exit 1
+fi
+
+WEB_PORT="$(read_env_var WEB_PORT 8080)"
+DEFAULT_ADMIN_USERNAME="$(read_env_var DEFAULT_ADMIN_USERNAME admin)"
+POSTGRES_ADMIN_USER="$(read_env_var POSTGRES_ADMIN_USER smartpack_admin)"
+POSTGRES_DB="$(read_env_var POSTGRES_DB smartpack)"
 
 echo "Building and starting SmartPack KD full-stack containers..."
 docker compose --env-file "${ENV_FILE}" -f "${COMPOSE_FILE}" up -d --build
@@ -78,10 +142,10 @@ else
 fi
 echo "  URL:            http://${HOST_IP}:${WEB_PORT}/"
 echo "  API Health:     http://${HOST_IP}:${WEB_PORT}/api/v1/health"
-echo "  Initial Admin:  ${DEFAULT_ADMIN_USERNAME} (update default password on first login)"
+echo "  Initial Admin:  ${DEFAULT_ADMIN_USERNAME} (password stored in ${ENV_FILE}; must be changed on first login)"
 echo ""
 echo "Useful commands:"
 echo "  Status:         docker compose --env-file \"${ENV_FILE}\" -f \"${COMPOSE_FILE}\" ps"
 echo "  Logs:           docker compose --env-file \"${ENV_FILE}\" -f \"${COMPOSE_FILE}\" logs -f api web"
 echo "  Stop:           docker compose --env-file \"${ENV_FILE}\" -f \"${COMPOSE_FILE}\" down"
-echo "  DB Backup:      docker compose --env-file \"${ENV_FILE}\" -f \"${COMPOSE_FILE}\" exec -T postgres pg_dump -U smartpack_admin smartpack > smartpack-backup.sql"
+echo "  DB Backup:      docker compose --env-file \"${ENV_FILE}\" -f \"${COMPOSE_FILE}\" exec -T postgres pg_dump -U ${POSTGRES_ADMIN_USER} ${POSTGRES_DB} > smartpack-backup.sql"

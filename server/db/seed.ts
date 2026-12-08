@@ -8,13 +8,14 @@ import {
   SEED_REPACK_CONFIG,
 } from '../../src/smartpack/seedData';
 import { hashPassword } from '../auth/password';
-import { loadEnv, type AppEnv } from '../config/env';
+import { assertSafeProductionAdminPassword, loadEnv, type AppEnv } from '../config/env';
 import { createPool, withTenantTx, withTx, type DbPool } from './pool';
 
 export async function runInitialSeed(
   pool: DbPool,
   env: AppEnv,
 ): Promise<{ organizationId: string; adminCreated: boolean }> {
+  assertSafeProductionAdminPassword(env);
   const orgId = await withTx(pool, async (client) => {
     await client.query(
       `INSERT INTO organizations (code, name, status)
@@ -113,7 +114,14 @@ async function main() {
   }
 }
 
-if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+export function isSeedCliEntry(argv1: string | undefined, moduleUrl: string): boolean {
+  if (!argv1) return false;
+  const resolvedArgv = path.resolve(argv1);
+  if (resolvedArgv !== fileURLToPath(moduleUrl)) return false;
+  return /^seed\.(ts|mts|js|mjs)$/.test(path.basename(resolvedArgv));
+}
+
+if (isSeedCliEntry(process.argv[1], import.meta.url)) {
   main().catch((err) => {
     console.error('Seed failed:', err);
     process.exit(1);

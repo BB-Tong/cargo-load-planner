@@ -61,16 +61,27 @@ describe('PostgreSQL RLS schema, deployment suite & tenant tx guards', () => {
     const dockerfileApi = fs.readFileSync(path.join(ROOT_DIR, 'deploy/Dockerfile.api'), 'utf8');
     const dockerfileWeb = fs.readFileSync(path.join(ROOT_DIR, 'deploy/Dockerfile.web'), 'utf8');
     const envExample = fs.readFileSync(path.join(ROOT_DIR, 'deploy/.env.example'), 'utf8');
+    const deploySh = fs.readFileSync(path.join(ROOT_DIR, 'deploy/deploy.sh'), 'utf8');
     const gitignore = fs.readFileSync(path.join(ROOT_DIR, '.gitignore'), 'utf8');
 
-    expect(pgInit).toContain('CREATE ROLE smartpack_app');
+    expect(pgInit).toContain('\\getenv');
+    expect(pgInit).toContain('POSTGRES_APP_USER');
+    expect(pgInit).toContain('POSTGRES_APP_PASSWORD');
+    expect(pgInit).toContain('CREATE ROLE %I');
+    expect(pgInit).toContain('PASSWORD %L');
     expect(pgInit).toContain('NOSUPERUSER');
     expect(pgInit).toContain('NOBYPASSRLS');
+    expect(pgInit).not.toContain("PASSWORD 'smartpack_app_change_me'");
 
     expect(compose).toContain('postgres:16-alpine');
     expect(compose).toContain('AUTO_MIGRATE_ON_BOOT: "true"');
     expect(compose).toContain('smartpack_app');
+    expect(compose).toContain('POSTGRES_APP_USER');
+    expect(compose).toContain('POSTGRES_APP_PASSWORD');
     expect(compose).toContain('service_healthy');
+    expect(compose).not.toContain('Admin@123456');
+    expect(compose).not.toContain('smartpack_app_change_me');
+    expect(compose).not.toContain('change_me_admin_password');
 
     expect(nginxConf).toContain('location /api/');
     expect(nginxConf).toContain('proxy_pass http://api:3001;');
@@ -86,6 +97,12 @@ describe('PostgreSQL RLS schema, deployment suite & tenant tx guards', () => {
 
     expect(envExample).toContain('POSTGRES_APP_USER=smartpack_app');
     expect(envExample).toContain('JWT_SECRET=');
+    expect(envExample).not.toContain('Admin@123456');
+
+    expect(deploySh).toContain('POSTGRES_ADMIN_PASSWORD');
+    expect(deploySh).toContain('POSTGRES_APP_PASSWORD');
+    expect(deploySh).toContain('DEFAULT_ADMIN_PASSWORD');
+    expect(deploySh).toContain('JWT_SECRET');
 
     expect(gitignore).toMatch(/^release\/$/m);
     expect(gitignore).toMatch(/^\.env$/m);

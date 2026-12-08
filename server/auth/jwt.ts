@@ -76,6 +76,15 @@ export function setAuthCookies(
   });
 }
 
+export function clearAccessCookie(reply: FastifyReply, env: AppEnv): void {
+  reply.clearCookie(ACCESS_COOKIE, {
+    httpOnly: true,
+    sameSite: 'lax' as const,
+    secure: env.COOKIE_SECURE,
+    path: '/api',
+  });
+}
+
 export function clearAuthCookies(reply: FastifyReply, env: AppEnv): void {
   const baseOpts = {
     httpOnly: true,

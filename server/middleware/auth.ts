@@ -2,6 +2,7 @@ import type { FastifyReply, FastifyRequest } from 'fastify';
 import {
   ACCESS_COOKIE,
   ALL_BRANDS,
+  clearAccessCookie,
   clearAuthCookies,
   verifyAccessToken,
   type AppRoleCode,
@@ -75,6 +76,12 @@ export function assertBrandAllowed(auth: AuthContext, brandCode: string): void {
   }
 }
 
+const PASSWORD_CHANGE_ALLOWED_PATHS = new Set([
+  '/api/v1/auth/change-password',
+  '/api/v1/auth/logout',
+  '/api/v1/auth/me',
+]);
+
 export function createAuthGuards(env: AppEnv, pool: DbPool): AuthGuards {
   const requireAuth = async (req: FastifyRequest, reply: FastifyReply) => {
     const cookieToken = req.cookies?.[ACCESS_COOKIE];
@@ -93,12 +100,12 @@ export function createAuthGuards(env: AppEnv, pool: DbPool): AuthGuards {
     try {
       claims = await verifyAccessToken(rawToken, env.JWT_SECRET);
     } catch {
-      clearAuthCookies(reply, env);
+      clearAccessCookie(reply, env);
       throw new AppHttpError(401, 'TOKEN_INVALID', '登录态已失效或过期，请重新登录');
     }
 
     if (!UUID_RE.test(claims.orgId) || !UUID_RE.test(claims.sub)) {
-      clearAuthCookies(reply, env);
+      clearAccessCookie(reply, env);
       throw new AppHttpError(401, 'TOKEN_INVALID', '无效的登录凭证');
     }
 
@@ -126,12 +133,20 @@ export function createAuthGuards(env: AppEnv, pool: DbPool): AuthGuards {
       allowedBrands: normalizeAllowedBrands(user.allowed_brands),
       mustChangePassword: user.must_change_password,
     };
+
+    const routePath = req.routeOptions?.url ?? req.url.split('?')[0];
+    if (user.must_change_password && !PASSWORD_CHANGE_ALLOWED_PATHS.has(routePath)) {
+      throw new AppHttpError(403, 'PASSWORD_CHANGE_REQUIRED', '首次登录或密码重置后必须先修改密码');
+    }
   };
 
   const requireRoles = (...roles: AppRoleCode[]) => {
     return async (req: FastifyRequest, _reply: FastifyReply) => {
       if (!req.auth) {
         throw new AppHttpError(401, 'UNAUTHORIZED', '请先登录系统');
+      }
+      if (req.auth.mustChangePassword) {
+        throw new AppHttpError(403, 'PASSWORD_CHANGE_REQUIRED', '首次登录或密码重置后必须先修改密码');
       }
       if (!roles.includes(req.auth.role)) {
         throw new AppHttpError(403, 'FORBIDDEN', '当前角色无权执行此操作');

@@ -4,6 +4,7 @@ import { describe, expect, it } from 'vitest';
 import { buildApp } from './app';
 import { loadEnv } from './config/env';
 import { withTenantTx, type DbClient, type DbPool } from './db/pool';
+import { runInitialSeed } from './db/seed';
 
 const TENANT_TABLES = [
   'users',
@@ -42,10 +43,110 @@ describe('Slice 1 server foundation', () => {
     const prodEnv = loadEnv({
       NODE_ENV: 'production',
       JWT_SECRET: 'a-very-strong-production-secret-key-at-least-32-chars',
-      DATABASE_URL: 'postgres://smartpack_app:pw@db:5432/smartpack',
+      DATABASE_URL: 'postgres://smartpack_app:StrongDbPass2026@db:5432/smartpack',
+      DEFAULT_ADMIN_PASSWORD: 'ProdInit#9xK2mQ7v',
     });
     expect(prodEnv.COOKIE_SECURE).toBe(true);
     expect(prodEnv.DATABASE_ADMIN_URL).toBe(prodEnv.DATABASE_URL);
+
+    // Rejects placeholder/default JWT secrets in production
+    expect(() =>
+      loadEnv({
+        NODE_ENV: 'production',
+        JWT_SECRET: 'replace-with-32-plus-char-random-secret',
+        DATABASE_URL: 'postgres://smartpack_app:StrongDbPass2026@db:5432/smartpack',
+        DEFAULT_ADMIN_PASSWORD: 'ProdInit#9xK2mQ7v',
+      }),
+    ).toThrow(/JWT_SECRET/);
+
+    expect(() =>
+      loadEnv({
+        NODE_ENV: 'production',
+        JWT_SECRET: 'dev-only-jwt-secret-change-in-production-32chars',
+        DATABASE_URL: 'postgres://smartpack_app:StrongDbPass2026@db:5432/smartpack',
+        DEFAULT_ADMIN_PASSWORD: 'ProdInit#9xK2mQ7v',
+      }),
+    ).toThrow(/JWT_SECRET/);
+
+    // Rejects missing, default, or placeholder DEFAULT_ADMIN_PASSWORD in production
+    expect(() =>
+      loadEnv({
+        NODE_ENV: 'production',
+        JWT_SECRET: 'a-very-strong-production-secret-key-at-least-32-chars',
+        DATABASE_URL: 'postgres://smartpack_app:StrongDbPass2026@db:5432/smartpack',
+      }),
+    ).toThrow(/DEFAULT_ADMIN_PASSWORD/);
+
+    expect(() =>
+      loadEnv({
+        NODE_ENV: 'production',
+        JWT_SECRET: 'a-very-strong-production-secret-key-at-least-32-chars',
+        DATABASE_URL: 'postgres://smartpack_app:StrongDbPass2026@db:5432/smartpack',
+        DEFAULT_ADMIN_PASSWORD: 'Admin@123456',
+      }),
+    ).toThrow(/DEFAULT_ADMIN_PASSWORD/);
+
+    expect(() =>
+      loadEnv({
+        NODE_ENV: 'production',
+        JWT_SECRET: 'a-very-strong-production-secret-key-at-least-32-chars',
+        DATABASE_URL: 'postgres://smartpack_app:StrongDbPass2026@db:5432/smartpack',
+        DEFAULT_ADMIN_PASSWORD: 'replace-with-strong-initial-admin-password',
+      }),
+    ).toThrow(/DEFAULT_ADMIN_PASSWORD/);
+
+    // Rejects omitted or placeholder/dev DATABASE_URL credentials in production
+    expect(() =>
+      loadEnv({
+        NODE_ENV: 'production',
+        JWT_SECRET: 'a-very-strong-production-secret-key-at-least-32-chars',
+        DEFAULT_ADMIN_PASSWORD: 'ProdInit#9xK2mQ7v',
+      }),
+    ).toThrow(/DATABASE_URL/);
+
+    for (const weakDbPass of [
+      'smartpack_app_dev',
+      'smartpack_app_change_me',
+      'change_me_admin_password',
+      'replace-with-strong-db-app-password',
+    ]) {
+      expect(() =>
+        loadEnv({
+          NODE_ENV: 'production',
+          JWT_SECRET: 'a-very-strong-production-secret-key-at-least-32-chars',
+          DATABASE_URL: `postgres://smartpack_app:${weakDbPass}@db:5432/smartpack`,
+          DEFAULT_ADMIN_PASSWORD: 'ProdInit#9xK2mQ7v',
+        }),
+      ).toThrow(/DATABASE_URL/);
+    }
+  });
+
+  it('runInitialSeed refuses default or placeholder admin password in production before inserting admin', async () => {
+    const queries: string[] = [];
+    const fakeClient: DbClient = {
+      async query(text) {
+        queries.push(text);
+        return { rows: [], rowCount: 0 };
+      },
+      release() {},
+    };
+    const fakePool: DbPool = {
+      async query() {
+        return { rows: [], rowCount: 0 };
+      },
+      async connect() {
+        return fakeClient;
+      },
+    };
+
+    const forgedProdEnv = {
+      ...loadEnv({ NODE_ENV: 'test' }),
+      NODE_ENV: 'production' as const,
+      DEFAULT_ADMIN_PASSWORD: 'Admin@123456',
+    };
+
+    await expect(runInitialSeed(fakePool, forgedProdEnv)).rejects.toThrow(/DEFAULT_ADMIN_PASSWORD/);
+    expect(queries.some((q) => q.includes('INSERT INTO users'))).toBe(false);
   });
 
   it('enables and forces RLS on all 17 tenant tables and provides complete down migration', () => {
