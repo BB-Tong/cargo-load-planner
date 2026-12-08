@@ -3,7 +3,7 @@ import { useEffect, useState } from 'react';
 import { useI18n } from '../i18n';
 import { Button } from '../ui/common/Button';
 import { ShellDialogs } from '../ui/shell/ShellDialogs';
-import { useAuthStore } from './authStore';
+import { useAuthStore, type AuthState } from './authStore';
 import { ChangePasswordModal } from './components/ChangePasswordModal';
 import { AdminSystemPage } from './pages/AdminSystemPage';
 import { IntegrationAndSystemPage } from './pages/IntegrationAndSystemPage';
@@ -12,7 +12,20 @@ import { MasterDataPage } from './pages/MasterDataPage';
 import { OrdersPage } from './pages/OrdersPage';
 import { Workbench3DPage } from './pages/Workbench3DPage';
 import { buildUserScopeKey, useSmartPackStore } from './store';
-import type { BrandCode, NavPageId } from './types';
+import type { AuthUser, BrandCode, NavPageId } from './types';
+
+export function shouldHydrateWorkspace(params: {
+  status: AuthState['status'];
+  user: Pick<AuthUser, 'mustChangePassword'> | null;
+  currentScopeKey: string | null;
+}): boolean {
+  return (
+    params.status === 'authenticated' &&
+    Boolean(params.user) &&
+    !params.user?.mustChangePassword &&
+    Boolean(params.currentScopeKey)
+  );
+}
 
 function LogoMark() {
   return (
@@ -48,10 +61,10 @@ export function SmartPackApp() {
   }, [checkSession]);
 
   useEffect(() => {
-    if (status === 'authenticated' && user && currentScopeKey) {
+    if (shouldHydrateWorkspace({ status, user, currentScopeKey })) {
       void hydrateAll();
     }
-  }, [status, currentScopeKey, brandFilter, hydrateAll]);
+  }, [status, user?.mustChangePassword, currentScopeKey, brandFilter, hydrateAll]);
 
   useEffect(() => {
     if (!toast) return;
@@ -189,7 +202,12 @@ export function SmartPackApp() {
 
       {/* Main Content */}
       <main className="min-h-0 flex-1 overflow-y-auto p-3">
-        {!hydrated || !currentScopeKey || hydratedScopeKey !== currentScopeKey ? (
+        {user.mustChangePassword ? (
+          <div className="mx-auto mt-12 max-w-md rounded-card border border-line bg-card p-6 text-center shadow-card">
+            <div className="text-sm font-semibold text-ink">{t('sp.auth.changePassword')}</div>
+            <p className="mt-1 text-xs text-muted">{t('sp.auth.firstLoginNotice')}</p>
+          </div>
+        ) : !hydrated || !currentScopeKey || hydratedScopeKey !== currentScopeKey ? (
           hydrateError ? (
             <div className="mx-auto mt-12 max-w-md rounded-card border border-bad/30 bg-card p-6 text-center shadow-card">
               <div className="text-sm font-semibold text-bad">当前账号数据加载失败</div>

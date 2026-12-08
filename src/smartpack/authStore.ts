@@ -66,6 +66,8 @@ export const useAuthStore = create<AuthState>((set) => ({
     set({ error: null });
     try {
       const { user } = await authApi.changePassword({ currentPassword, newPassword });
+      syncSmartPackScopeFromUser(user);
+      useSmartPackStore.setState({ hydrateError: null });
       set({ user, error: null });
       return true;
     } catch (err) {
