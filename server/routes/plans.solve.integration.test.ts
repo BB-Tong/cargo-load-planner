@@ -1,0 +1,375 @@
+import crypto from 'node:crypto';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { DEFAULT_STRATEGY, SEED_CONTAINERS, SEED_LOADING_RULE, SEED_OCEAN_RULES, SEED_REPACK_CONFIG } from '../../src/smartpack/seedData';
+import type { LoadingPlanCandidate } from '../../src/smartpack/types';
+import { buildApp } from '../app';
+import { signAccessToken } from '../auth/jwt';
+import { loadEnv } from '../config/env';
+import { runMigrations } from '../db/migrate';
+import { createPool, withTenantTx, withTx, type DbPool } from '../db/pool';
+import { createWorkerPackingRunner, type PackingRunner } from '../services/packingWorker';
+
+const hasLivePg = Boolean(
+  process.env.TEST_DATABASE_ADMIN_URL && process.env.TEST_DATABASE_URL,
+);
+
+function createDeferred<T = void>() {
+  let resolve!: (value: T) => void;
+  let reject!: (err: unknown) => void;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+describe.skipIf(!hasLivePg)(
+  'Live PostgreSQL solve_tasks write authority & mutual exclusion (R2-P0-6)',
+  () => {
+    const adminUrl = process.env.TEST_DATABASE_ADMIN_URL ?? '';
+    const appUrl = process.env.TEST_DATABASE_URL ?? '';
+    const adminPool = createPool(adminUrl);
+    const appPool = createPool(appUrl);
+    const env = loadEnv({
+      ...process.env,
+      NODE_ENV: 'test',
+      DATABASE_URL: appUrl,
+      DATABASE_ADMIN_URL: adminUrl,
+    });
+
+    let orgId = '';
+    let plannerId = '';
+    let plannerToken = '';
+    const orderIds: string[] = [];
+
+    beforeAll(async () => {
+      await runMigrations(adminPool);
+      const suffix = `${Date.now()}-${crypto.randomBytes(3).toString('hex')}`;
+      orgId = await withTx(adminPool, async (client) => {
+        const res = await client.query<{ id: string }>(
+          'INSERT INTO organizations (code, name) VALUES ($1, $2) RETURNING id',
+          [`SOLVE_ORG_${suffix}`, 'Solve Concurrency Org'],
+        );
+        return res.rows[0].id;
+      });
+
+      await withTenantTx(adminPool, orgId, async (client) => {
+        await client.query(
+          'INSERT INTO system_thresholds (organization_id, solve_timeout_sec) VALUES ($1, 30) ON CONFLICT (organization_id) DO NOTHING',
+          [orgId],
+        );
+        for (const c of SEED_CONTAINERS) {
+          await client.query(
+            `INSERT INTO container_type_specs (organization_id, code, spec_json)
+             VALUES ($1, $2, $3::jsonb) ON CONFLICT (organization_id, code) DO NOTHING`,
+            [orgId, c.code, JSON.stringify(c)],
+          );
+        }
+        for (const r of SEED_OCEAN_RULES) {
+          await client.query(
+            `INSERT INTO ocean_dest_rules (id, organization_id, dest_country, shipping_line, container_code, rule_json)
+             VALUES ($1, $2, $3, $4, $5, $6::jsonb)`,
+            [`${orgId}:${r.id}`, orgId, r.destCountry, r.shippingLine, r.containerCode, JSON.stringify(r)],
+          );
+        }
+        await client.query(
+          `INSERT INTO org_rule_configs (organization_id, loading_rule_json, repack_config_json)
+           VALUES ($1, $2::jsonb, $3::jsonb) ON CONFLICT (organization_id) DO NOTHING`,
+          [orgId, JSON.stringify(SEED_LOADING_RULE), JSON.stringify(SEED_REPACK_CONFIG)],
+        );
+
+        const uRes = await client.query<{ id: string }>(
+          `INSERT INTO users (
+             organization_id, username, display_name, password_hash,
+             role_code, allowed_brands, status, must_change_password
+           ) VALUES ($1, $2, $3, $4, 'LOAD_PLANNER', ARRAY['GAC_AION']::TEXT[], 'ACTIVE', FALSE)
+           RETURNING id`,
+          [orgId, `planner_solve_${suffix}`, '算柜测试计划员', 'scrypt$test$00'],
+        );
+        plannerId = uRes.rows[0].id;
+
+        for (const idx of [1, 2, 3]) {
+          const oid = `${orgId}:ord-${idx}`;
+          const oNo = `PG-SOLVE-${suffix}-${idx}`;
+          orderIds.push(oid);
+          await client.query(
+            `INSERT INTO kd_orders (
+               id, organization_id, order_no, order_batch_no, prod_batch_no, ship_batch_no,
+               brand_code, kd_mode, dest_country, dest_country_name, shipping_line,
+               vehicle_model, set_qty, etd_date, plan_status
+             ) VALUES ($1,$2,$3,$4,$5,$6,'GAC_AION','SKD','KH','柬埔寨','*','AION Y',20,'2026-12-30','UNPLANNED')`,
+            [oid, orgId, oNo, `OB-${idx}`, `PB-${idx}`, `SB-${idx}`],
+          );
+          const uid = `${orgId}:unit-${idx}`;
+          await client.query(
+            `INSERT INTO loading_units (
+               id, organization_id, order_id, order_no, brand_code, unit_code, unit_name,
+               part_summary, length_mm, width_mm, height_mm, gross_weight_kg,
+               bearing_level, bearing_source, allow_yaw_90, allow_side_lying, load_priority, is_hazmat
+             ) VALUES ($1,$2,$3,$4,'GAC_AION',$5,'测试托盘','部件',1200,1000,900,600,'A','MANUAL',TRUE,FALSE,1,FALSE)`,
+            [uid, orgId, oid, oNo, `PLT-PG-${idx}`],
+          );
+          await client.query(
+            `INSERT INTO kd_order_items (
+               id, organization_id, order_id, brand_code, line_no, part_no, part_name,
+               req_qty, packed_qty, pallet_no, loading_unit_id, with_rack_flag, bearing_level, is_hazmat
+             ) VALUES ($1,$2,$3,'GAC_AION','10',$4,'测试托盘',1,1,$4,$5,FALSE,'A',FALSE)`,
+            [`${orgId}:item-${idx}`, orgId, oid, `PLT-PG-${idx}`, uid],
+          );
+        }
+      });
+
+      plannerToken = await signAccessToken(
+        { sub: plannerId, orgId, role: 'LOAD_PLANNER', username: `planner_solve_${suffix}` },
+        env.JWT_SECRET,
+      );
+    });
+
+    afterAll(async () => {
+      if (orgId) {
+        await withTenantTx(adminPool, orgId, async (client) => {
+          await client.query('DELETE FROM loading_plans WHERE organization_id = $1', [orgId]);
+          await client.query('DELETE FROM solve_tasks WHERE organization_id = $1', [orgId]);
+          await client.query('DELETE FROM kd_orders WHERE organization_id = $1', [orgId]);
+          await client.query('DELETE FROM ocean_dest_rules WHERE organization_id = $1', [orgId]);
+          await client.query('DELETE FROM container_type_specs WHERE organization_id = $1', [orgId]);
+          await client.query('DELETE FROM org_rule_configs WHERE organization_id = $1', [orgId]);
+          await client.query('DELETE FROM audit_logs WHERE organization_id = $1', [orgId]);
+          await client.query('DELETE FROM system_thresholds WHERE organization_id = $1', [orgId]);
+          await client.query('DELETE FROM users WHERE organization_id = $1', [orgId]);
+        });
+        await withTx(adminPool, async (client) => {
+          await client.query('DELETE FROM organizations WHERE id = $1', [orgId]);
+        });
+      }
+      await appPool.end();
+      await adminPool.end();
+    });
+
+    async function resetOrderState(targetOrderIds: string[]) {
+      await withTenantTx(adminPool, orgId, async (client) => {
+        await client.query('DELETE FROM loading_plans WHERE organization_id = $1', [orgId]);
+        await client.query('DELETE FROM solve_tasks WHERE organization_id = $1', [orgId]);
+        await client.query(
+          `UPDATE kd_orders SET plan_status = 'UNPLANNED', version = 1 WHERE organization_id = $1 AND id = ANY($2::text[])`,
+          [orgId, targetOrderIds],
+        );
+        await client.query(
+          `UPDATE loading_units SET plan_status = 'UNPLANNED', current_plan_id = NULL, current_container_id = NULL WHERE organization_id = $1 AND order_id = ANY($2::text[])`,
+          [orgId, targetOrderIds],
+        );
+      });
+    }
+
+    it('enforces overlapping-batch lock, stale task superseding, and solve vs repack-order mutual exclusion in PostgreSQL', async () => {
+      await resetOrderState(orderIds);
+      const realRunner = createWorkerPackingRunner();
+
+      let mode: 'passthrough' | 'gate-next' = 'passthrough';
+      let paused = createDeferred();
+      let gate = createDeferred();
+
+      const runner: PackingRunner = {
+        async solveBatch3(params, timeoutMs) {
+          if (mode === 'gate-next') {
+            mode = 'passthrough';
+            paused.resolve();
+            await gate.promise;
+          }
+          return realRunner.solveBatch3(params, timeoutMs);
+        },
+        repackSingle: realRunner.repackSingle,
+      };
+
+      const app = await buildApp({ env, pool: appPool, logger: false, packingRunner: runner });
+      try {
+        // 1. Overlapping batch [ord1, ord2] vs [ord2, ord3] -> second rejected with 409 SOLVE_ALREADY_RUNNING
+        mode = 'gate-next';
+        paused = createDeferred();
+        gate = createDeferred();
+        const batch1Promise = app.inject({
+          method: 'POST',
+          url: '/api/v1/plans/solve',
+          headers: { authorization: `Bearer ${plannerToken}` },
+          payload: { orderIds: [orderIds[0], orderIds[1]], strategy: DEFAULT_STRATEGY },
+        });
+        await paused.promise;
+
+        const batch2Overlap = await app.inject({
+          method: 'POST',
+          url: '/api/v1/plans/solve',
+          headers: { authorization: `Bearer ${plannerToken}` },
+          payload: { orderIds: [orderIds[1], orderIds[2]], strategy: DEFAULT_STRATEGY },
+        });
+        expect(batch2Overlap.statusCode).toBe(409);
+        expect(batch2Overlap.json().error.code).toBe('SOLVE_ALREADY_RUNNING');
+
+        gate.resolve();
+        const batch1Res = await batch1Promise;
+        expect(batch1Res.statusCode).toBe(201);
+
+        // 2. Stale late solve task superseded by newer task -> FAILED task never flips to COMPLETED or writes plans
+        await resetOrderState(orderIds);
+        mode = 'gate-next';
+        paused = createDeferred();
+        gate = createDeferred();
+        const stalePromise = app.inject({
+          method: 'POST',
+          url: '/api/v1/plans/solve',
+          headers: { authorization: `Bearer ${plannerToken}` },
+          payload: { orderIds: [orderIds[0]], strategy: DEFAULT_STRATEGY },
+        });
+        await paused.promise;
+
+        await withTenantTx(adminPool, orgId, async (client) => {
+          await client.query(
+            `UPDATE solve_tasks SET started_at = NOW() - INTERVAL '120 seconds' WHERE organization_id = $1 AND status = 'RUNNING'`,
+            [orgId],
+          );
+        });
+
+        const freshRes = await app.inject({
+          method: 'POST',
+          url: '/api/v1/plans/solve',
+          headers: { authorization: `Bearer ${plannerToken}` },
+          payload: { orderIds: [orderIds[0]], strategy: DEFAULT_STRATEGY },
+        });
+        expect(freshRes.statusCode).toBe(201);
+        const freshTaskNo = freshRes.json().taskNo as string;
+        const freshPlans = freshRes.json().plans as LoadingPlanCandidate[];
+
+        gate.resolve();
+        const lateRes = await stalePromise;
+        expect(lateRes.statusCode).toBe(409);
+        expect(lateRes.json().error.code).toBe('SOLVE_TASK_SUPERSEDED');
+
+        const pgCheck1 = await withTenantTx(appPool, orgId, async (client) => {
+          const tRes = await client.query<{ task_no: string; status: string }>(
+            'SELECT task_no, status FROM solve_tasks ORDER BY started_at ASC',
+          );
+          const pRes = await client.query<{ id: string; task_no: string }>(
+            'SELECT id, task_no FROM loading_plans',
+          );
+          const vRes = await client.query<{ plan_id: string; version_no: number }>(
+            'SELECT plan_id, version_no FROM loading_plan_versions',
+          );
+          return { tasks: tRes.rows, plans: pRes.rows, versions: vRes.rows };
+        });
+        expect(pgCheck1.tasks).toHaveLength(2);
+        expect(pgCheck1.tasks[0].status).toBe('FAILED');
+        expect(pgCheck1.tasks[1]).toEqual({ task_no: freshTaskNo, status: 'COMPLETED' });
+        expect(pgCheck1.plans).toHaveLength(3);
+        expect(pgCheck1.plans.every((p) => p.task_no === freshTaskNo)).toBe(true);
+        expect(pgCheck1.versions).toHaveLength(3);
+
+        // 3. Concurrent repack-order vs solve on same order -> mutual exclusion (409 SOLVE_ALREADY_RUNNING)
+        mode = 'gate-next';
+        paused = createDeferred();
+        gate = createDeferred();
+        const repackPromise = app.inject({
+          method: 'POST',
+          url: `/api/v1/plans/${freshPlans[0].id}/repack-order`,
+          headers: { authorization: `Bearer ${plannerToken}` },
+          payload: { expectedVersion: freshPlans[0].version },
+        });
+        await paused.promise;
+
+        const concurrentSolve = await app.inject({
+          method: 'POST',
+          url: '/api/v1/plans/solve',
+          headers: { authorization: `Bearer ${plannerToken}` },
+          payload: { orderIds: [orderIds[0]], strategy: DEFAULT_STRATEGY },
+        });
+        expect(concurrentSolve.statusCode).toBe(409);
+        expect(concurrentSolve.json().error.code).toBe('SOLVE_ALREADY_RUNNING');
+
+        gate.resolve();
+        const repackRes = await repackPromise;
+        expect(repackRes.statusCode).toBe(200);
+        expect(repackRes.json().plan.version).toBe(2);
+
+        const pgCheck2 = await withTenantTx(appPool, orgId, async (client) => {
+          const tRes = await client.query<{ status: string }>(
+            'SELECT status FROM solve_tasks ORDER BY started_at ASC',
+          );
+          const vRes = await client.query<{ version_no: number }>(
+            'SELECT version_no FROM loading_plan_versions WHERE plan_id = $1 ORDER BY version_no ASC',
+            [freshPlans[0].id],
+          );
+          return { statuses: tRes.rows.map((r) => r.status), versions: vRes.rows.map((r) => r.version_no) };
+        });
+        expect(pgCheck2.statuses).toEqual(['FAILED', 'COMPLETED', 'COMPLETED']);
+        expect(pgCheck2.versions).toEqual([1, 2]);
+      } finally {
+        gate.resolve();
+        await app.close();
+      }
+    }, 30_000);
+
+    it('marks solve_tasks FAILED on post-worker DB failure and succeeds on retry in PostgreSQL', async () => {
+      await resetOrderState(orderIds);
+      const realRunner = createWorkerPackingRunner();
+
+      let failOnce = true;
+      const basePool: DbPool = appPool;
+      const proxyPool: DbPool = {
+        query: <T = Record<string, unknown>>(text: string, values?: unknown[]) =>
+          basePool.query<T>(text, values),
+        async connect() {
+          const client = await basePool.connect();
+          return {
+            async query<T = Record<string, unknown>>(text: string, values?: unknown[]) {
+              if (failOnce && text.includes('INSERT INTO loading_plans')) {
+                failOnce = false;
+                throw new Error('Injected PG persistence failure after worker');
+              }
+              return client.query<T>(text, values);
+            },
+            release() {
+              client.release();
+            },
+          };
+        },
+        end: () => appPool.end(),
+      };
+
+      const app = await buildApp({ env, pool: proxyPool, logger: false, packingRunner: realRunner });
+      try {
+        const failRes = await app.inject({
+          method: 'POST',
+          url: '/api/v1/plans/solve',
+          headers: { authorization: `Bearer ${plannerToken}` },
+          payload: { orderIds: [orderIds[0]], strategy: DEFAULT_STRATEGY },
+        });
+        expect(failRes.statusCode).toBe(500);
+
+        const afterFail = await withTenantTx(appPool, orgId, async (client) => {
+          const tRes = await client.query<{ status: string }>('SELECT status FROM solve_tasks');
+          const pRes = await client.query('SELECT id FROM loading_plans');
+          return { taskStatuses: tRes.rows.map((r) => r.status), planCount: pRes.rows.length };
+        });
+        expect(afterFail).toEqual({ taskStatuses: ['FAILED'], planCount: 0 });
+
+        const retryRes = await app.inject({
+          method: 'POST',
+          url: '/api/v1/plans/solve',
+          headers: { authorization: `Bearer ${plannerToken}` },
+          payload: { orderIds: [orderIds[0]], strategy: DEFAULT_STRATEGY },
+        });
+        expect(retryRes.statusCode).toBe(201);
+        expect(retryRes.json().plans).toHaveLength(3);
+
+        const afterRetry = await withTenantTx(appPool, orgId, async (client) => {
+          const tRes = await client.query<{ status: string }>(
+            'SELECT status FROM solve_tasks ORDER BY started_at ASC',
+          );
+          const pRes = await client.query('SELECT id FROM loading_plans');
+          return { taskStatuses: tRes.rows.map((r) => r.status), planCount: pRes.rows.length };
+        });
+        expect(afterRetry).toEqual({ taskStatuses: ['FAILED', 'COMPLETED'], planCount: 3 });
+      } finally {
+        await app.close();
+      }
+    }, 30_000);
+  },
+);

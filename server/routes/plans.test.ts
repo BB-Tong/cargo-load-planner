@@ -189,9 +189,19 @@ function createPlansTestPool(users: MockUser[]) {
     values: unknown[] = [],
     holder: symbol = Symbol('pool'),
     held: Set<string> = new Set(),
+    rollbackStack: Array<() => void> = [],
   ): Promise<QueryResultLike<T>> => {
     const q = sql.replace(/\s+/g, ' ').trim();
-    if (q === 'COMMIT' || q === 'ROLLBACK') {
+    if (q === 'COMMIT') {
+      rollbackStack.length = 0;
+      releaseHeldLocks(holder, held);
+      return { rows: [], rowCount: 0 };
+    }
+    if (q === 'ROLLBACK') {
+      while (rollbackStack.length > 0) {
+        const undo = rollbackStack.pop();
+        undo?.();
+      }
       releaseHeldLocks(holder, held);
       return { rows: [], rowCount: 0 };
     }
@@ -288,13 +298,20 @@ function createPlansTestPool(users: MockUser[]) {
       const t = solveTasks.find(
         (x) => x.id === taskId && (!q.includes("status = 'RUNNING'") || x.status === 'RUNNING'),
       );
-      if (t) {
-        t.status = q.includes("status = 'COMPLETED'") ? 'COMPLETED' : String(values[0]);
-        if (!q.includes("status = 'COMPLETED'") && typeof values[1] === 'string') {
-          t.error_message = values[1];
-        }
+      if (!t) {
+        return { rows: [], rowCount: 0 };
       }
-      return { rows: [], rowCount: t ? 1 : 0 };
+      const prevStatus = t.status;
+      const prevErr = t.error_message;
+      rollbackStack.push(() => {
+        t.status = prevStatus;
+        t.error_message = prevErr;
+      });
+      t.status = q.includes("status = 'COMPLETED'") ? 'COMPLETED' : String(values[0]);
+      if (!q.includes("status = 'COMPLETED'") && typeof values[1] === 'string') {
+        t.error_message = values[1];
+      }
+      return { rows: [{ id: t.id }] as unknown as T[], rowCount: 1 };
     }
     if (q.startsWith('INSERT INTO loading_plans')) {
       if (failNextPlanInsert) {
@@ -515,8 +532,9 @@ function createPlansTestPool(users: MockUser[]) {
     async connect(): Promise<DbClient> {
       const holder = Symbol('client');
       const held = new Set<string>();
+      const rollbackStack: Array<() => void> = [];
       return {
-        query: (sql, values) => runQueryWithClient(sql, values, holder, held),
+        query: (sql, values) => runQueryWithClient(sql, values, holder, held, rollbackStack),
         release() {
           releaseHeldLocks(holder, held);
         },
@@ -2157,6 +2175,116 @@ describe('plans solver worker, 3D revalidation, versioning, rollback & RBAC', ()
       expect(storedPlan.version).toBe(savedPlan.version);
       expect(JSON.stringify(storedPlan.containers_json)).toBe(beforeSnapshot);
     } finally {
+      await app.close();
+    }
+  }, 20_000);
+
+  it('rejects superseded stale solve tasks and enforces mutual exclusion between solve and repack-order (R2-P0-6)', async () => {
+    const env = loadEnv({ NODE_ENV: 'test' });
+    const { pool, solveTasks, plans, versions, readyOrder } = createPlansTestPool(users);
+    const realRunner = createWorkerPackingRunner();
+
+    let pauseTask1!: () => void;
+    const task1Paused = new Promise<void>((resolve) => {
+      pauseTask1 = resolve;
+    });
+    let releaseTask1!: () => void;
+    const task1Gate = new Promise<void>((resolve) => {
+      releaseTask1 = resolve;
+    });
+    let pauseRepack!: () => void;
+    const repackPaused = new Promise<void>((resolve) => {
+      pauseRepack = resolve;
+    });
+    let releaseRepack!: () => void;
+    const repackGate = new Promise<void>((resolve) => {
+      releaseRepack = resolve;
+    });
+
+    let callIdx = 0;
+    const gatedRunner: PackingRunner = {
+      async solveBatch3(params, timeoutMs) {
+        callIdx++;
+        if (callIdx === 1) {
+          pauseTask1();
+          await task1Gate;
+        }
+        if (callIdx === 3) {
+          pauseRepack();
+          await repackGate;
+        }
+        return realRunner.solveBatch3(params, timeoutMs);
+      },
+      repackSingle: realRunner.repackSingle,
+    };
+
+    const app = await buildApp({ env, pool, logger: false, packingRunner: gatedRunner });
+    try {
+      const plannerToken = await signAccessToken(
+        { sub: plannerId, orgId, role: 'LOAD_PLANNER', username: 'planner_aion' },
+        env.JWT_SECRET,
+      );
+
+      // Part A: Stale task superseded by Task 2 while Task 1 worker is still running -> Task 1 cannot revert FAILED -> COMPLETED or write plans
+      const task1Promise = app.inject({
+        method: 'POST',
+        url: '/api/v1/plans/solve',
+        headers: { authorization: `Bearer ${plannerToken}` },
+        payload: { orderIds: [readyOrder.id], strategy: DEFAULT_STRATEGY },
+      });
+      await task1Paused;
+
+      // Age Task 1 past stale cutoff and trigger Task 2 (claims lock, marks Task 1 FAILED, completes Task 2)
+      expect(solveTasks).toHaveLength(1);
+      solveTasks[0].started_at = new Date(Date.now() - 120_000);
+
+      const task2Res = await app.inject({
+        method: 'POST',
+        url: '/api/v1/plans/solve',
+        headers: { authorization: `Bearer ${plannerToken}` },
+        payload: { orderIds: [readyOrder.id], strategy: DEFAULT_STRATEGY },
+      });
+      expect(task2Res.statusCode).toBe(201);
+      const task2No = task2Res.json().taskNo as string;
+      const task2Plans = task2Res.json().plans as LoadingPlanCandidate[];
+      expect(task2Plans).toHaveLength(3);
+
+      // Release late Task 1 -> must fail with 409 SOLVE_TASK_SUPERSEDED and leave only Task 2's 3 plans/versions
+      releaseTask1();
+      const task1Res = await task1Promise;
+      expect(task1Res.statusCode).toBe(409);
+      expect(task1Res.json().error.code).toBe('SOLVE_TASK_SUPERSEDED');
+      expect(solveTasks[0].status).toBe('FAILED');
+      expect(solveTasks[1].status).toBe('COMPLETED');
+      expect(plans).toHaveLength(3);
+      expect(plans.every((p) => p.task_no === task2No)).toBe(true);
+      expect(versions).toHaveLength(3);
+
+      // Part B: repack-order must acquire exclusive solve_tasks lock -> concurrent solve on same order gets 409 SOLVE_ALREADY_RUNNING
+      const repackPromise = app.inject({
+        method: 'POST',
+        url: `/api/v1/plans/${task2Plans[0].id}/repack-order`,
+        headers: { authorization: `Bearer ${plannerToken}` },
+        payload: { expectedVersion: task2Plans[0].version },
+      });
+      await repackPaused;
+
+      const concurrentSolveRes = await app.inject({
+        method: 'POST',
+        url: '/api/v1/plans/solve',
+        headers: { authorization: `Bearer ${plannerToken}` },
+        payload: { orderIds: [readyOrder.id], strategy: DEFAULT_STRATEGY },
+      });
+      expect(concurrentSolveRes.statusCode).toBe(409);
+      expect(concurrentSolveRes.json().error.code).toBe('SOLVE_ALREADY_RUNNING');
+
+      releaseRepack();
+      const repackRes = await repackPromise;
+      expect(repackRes.statusCode).toBe(200);
+      expect(repackRes.json().plan.version).toBe(2);
+    } finally {
+      releaseTask1();
+      releaseRepack();
       await app.close();
     }
   }, 20_000);
