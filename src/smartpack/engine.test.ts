@@ -267,4 +267,108 @@ describe('smartpack pure engine (Node environment)', () => {
     };
     expect(getHardConstraintFailures(axleHardChecks).map((i) => i.code)).toEqual(['AXLE']);
   });
+
+  it('computes exact continuous 1m running floor load peak and preserves precision before comparison (R2-P0-2)', () => {
+    const c20 = SEED_CONTAINERS.find((c) => c.code === '20GP')!;
+    const makePallet = (unitId: string, posXMm: number, sizeXMm: number, grossWeightKg: number): Placement3D => ({
+      unitId,
+      unitCode: `PLT-${unitId}`,
+      unitName: 'Test Pallet',
+      partSummary: 'Part',
+      orderId: 'ord-1',
+      orderNo: 'O-1',
+      loadStepNo: 1,
+      posXMm,
+      posYMm: 0,
+      posZMm: 0,
+      sizeXMm,
+      sizeYMm: 1000,
+      sizeZMm: 900,
+      rotated90: false,
+      layerNo: 1,
+      grossWeightKg,
+      bearingLevel: 'A',
+      isHazmat: false,
+    });
+
+    // 20GP regression: 100mm start, 1000mm length, 4800kg -> exact 4800 kg/m > 4500 kg/m
+    const offGridOver = evaluateContainer([makePallet('u1', 100, 1000, 4800)], c20, SEED_LOADING_RULE, SEED_REPACK_CONFIG);
+    expect(offGridOver.checks.floorPeakKgPerM).toBe(4800);
+    expect(offGridOver.checks.items.find((i) => i.code === 'FLOOR_LOAD')?.status).toBe('FAIL');
+    expect(getHardConstraintFailures(offGridOver.checks).map((i) => i.code)).toContain('FLOOR_LOAD');
+
+    // Sub-kilogram excess must fail before display rounding
+    const subKgOver = evaluateContainer([makePallet('u2', 100, 1000, 4500.4)], c20, SEED_LOADING_RULE, SEED_REPACK_CONFIG);
+    expect(subKgOver.checks.floorPeakKgPerM).toBe(4500.4);
+    expect(subKgOver.checks.items.find((i) => i.code === 'FLOOR_LOAD')?.status).toBe('FAIL');
+    expect(getHardConstraintFailures(subKgOver.checks).map((i) => i.code)).toContain('FLOOR_LOAD');
+
+    // Exact 4500 kg/m limit must pass
+    const exactLimit = evaluateContainer([makePallet('u3', 100, 1000, 4500)], c20, SEED_LOADING_RULE, SEED_REPACK_CONFIG);
+    expect(exactLimit.checks.floorPeakKgPerM).toBe(4500);
+    expect(exactLimit.checks.items.find((i) => i.code === 'FLOOR_LOAD')?.status).toBe('PASS');
+    expect(getHardConstraintFailures(exactLimit.checks)).toHaveLength(0);
+
+    // Adjacent short pallets spanning an off-grid 1m window [150, 1150]
+    const pairOver = evaluateContainer(
+      [makePallet('u4a', 150, 500, 2300), makePallet('u4b', 650, 500, 2300)],
+      c20,
+      SEED_LOADING_RULE,
+      SEED_REPACK_CONFIG,
+    );
+    expect(pairOver.checks.floorPeakKgPerM).toBe(4600);
+    expect(getHardConstraintFailures(pairOver.checks).map((i) => i.code)).toContain('FLOOR_LOAD');
+
+    const pairExact = evaluateContainer(
+      [makePallet('u5a', 150, 500, 2250), makePallet('u5b', 650, 500, 2250)],
+      c20,
+      SEED_LOADING_RULE,
+      SEED_REPACK_CONFIG,
+    );
+    expect(pairExact.checks.floorPeakKgPerM).toBe(4500);
+    expect(getHardConstraintFailures(pairExact.checks)).toHaveLength(0);
+  });
+
+  it('enforces container maxPayloadKg independently of VGM as a hard constraint (R2-P0-2)', () => {
+    const c20LowPayload = {
+      ...SEED_CONTAINERS.find((c) => c.code === '20GP')!,
+      maxPayloadKg: 1000,
+    };
+    const makePallet = (grossWeightKg: number): Placement3D => ({
+      unitId: 'u-payload',
+      unitCode: 'PLT-PAY',
+      unitName: 'Payload Test',
+      partSummary: 'Part',
+      orderId: 'ord-1',
+      orderNo: 'O-1',
+      loadStepNo: 1,
+      posXMm: 100,
+      posYMm: 0,
+      posZMm: 0,
+      sizeXMm: 1000,
+      sizeYMm: 1000,
+      sizeZMm: 900,
+      rotated90: false,
+      layerNo: 1,
+      grossWeightKg,
+      bearingLevel: 'A',
+      isHazmat: false,
+    });
+
+    // 1100 kg exceeds maxPayloadKg 1000 kg while VGM (2230 + 31 + 1100 = 3361 kg) is well under 24000 kg
+    const overPayload = evaluateContainer([makePallet(1100)], c20LowPayload, SEED_LOADING_RULE, SEED_REPACK_CONFIG);
+    expect(overPayload.checks.items.find((i) => i.code === 'VGM')?.status).toBe('PASS');
+    expect(overPayload.checks.items.find((i) => i.code === 'PAYLOAD')?.status).toBe('FAIL');
+    expect(getHardConstraintFailures(overPayload.checks).map((i) => i.code)).toEqual(['PAYLOAD']);
+
+    // Sub-kilogram payload excess must also fail before rounding
+    const subKgPayload = evaluateContainer([makePallet(1000.4)], c20LowPayload, SEED_LOADING_RULE, SEED_REPACK_CONFIG);
+    expect(subKgPayload.checks.items.find((i) => i.code === 'PAYLOAD')?.status).toBe('FAIL');
+    expect(getHardConstraintFailures(subKgPayload.checks).map((i) => i.code)).toContain('PAYLOAD');
+
+    // Exact 1000 kg limit must pass
+    const exactPayload = evaluateContainer([makePallet(1000)], c20LowPayload, SEED_LOADING_RULE, SEED_REPACK_CONFIG);
+    expect(exactPayload.checks.items.find((i) => i.code === 'PAYLOAD')?.status).toBe('PASS');
+    expect(getHardConstraintFailures(exactPayload.checks)).toHaveLength(0);
+  });
 });

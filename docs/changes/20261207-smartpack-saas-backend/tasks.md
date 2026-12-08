@@ -1,5 +1,7 @@
 # 原子切片执行清单（Tasks）：SmartPack KD 独立闭环全栈后端、认证权限与数据固化
 
+> **当前状态（第 2 轮复审，`7543b6f`）**：P0 未清零，暂缓进入发布自检与合并。Slice 1–8 和 Fix Slice 1–5 的勾选记录已提交的实现。后续工作见文末[第 2 轮复审修复任务](#第-2-轮复审修复任务)。[复审报告](review-02.md)
+
 > **执行规则**：
 > 1. 每次只执行 **1 个切片**，严禁跳过验证直接做下一片。
 > 2. 每个切片结束后必须**接通上下游**（禁止留下未被调用的孤立代码/死代码）。
@@ -260,5 +262,201 @@
 - **P1 #2（`DragController.tsx` 3D 拖动 `useFrame` 写 Zustand）**：为原基准既有行为、非本次后端接入引入，合并上线后单开独立前端性能切片优化。
 - **P2（`plans.ts` 版本列表多查 `containers_json`）**：上线后按需做小查询优化。
 
-### 复审卡点
-- `Fix Slice 1 ~ 5` 全部勾选并提交后，**新开干净会话**使用 `prompts/04-adversarial-review.md` 对照 `review-01.md` 进行第 2 轮对抗性复审（产出 `review-02.md`），确认 P0 清零后再过 `checklists/saas-release-checklist.md` 并合并。
+## 第 2 轮复审修复任务
+
+第一轮已关闭 P0 #1、#2、#6、#7、#9（A2）、#10（B1）及 P1 #3。仍需核销 P0 #3、#4、#5、#8、#11 和 P1 #1、#4、#5。下文“原”指第一轮编号，“复审”指第二轮报告**第二部分**各级内的编号。原 P1 #2 和版本列表查询优化继续按上方延后项处理。[逐项核销与独立发现](review-02.md)
+
+每个复选框为一个切片（统一编号 `R2-P0-1`～`R2-P0-10`、`R2-P1-1`～`R2-P1-7`、`R2-P2-1`）。涉及代码的切片先补对应回归用例，接通业务入口，再执行 `npm run typecheck && npm test && npm run build && npm run build:server`。涉及实库、部署或浏览器的验收，在对应环境记录运行结果后勾选。
+
+### P0 · 阻断上线
+
+#### `R2-P0-1`：订单改品牌与子记录写入（原 P0 #3）
+- [x] **状态**：已完成（提交 `dfe7832`，已在远端 PostgreSQL 16 双连接实库验证通过）
+- **允许改动文件**：`server/routes/{orders.ts,orders.test.ts,orders.concurrency.integration.test.ts}`
+- **禁止触碰**：`server/routes/plans.ts`、`src/`、`deploy/`、`server/db/`
+- **完成标准**：在 `server/routes/orders.ts` 让改品牌、手工加托盘和 CSV 追加先锁同一父订单，再校验当前归属。用 PostgreSQL 两个连接覆盖两种提交顺序；先追加则改品牌被拒，先改品牌则旧授权写入被拒，核对父子记录最终品牌。
+- **必跑验证命令**：实库双连接并发测试 + `npm run typecheck && npm test && npm run build && npm run build:server`
+- **Commit 建议**：`fix(20261207-smartpack-saas-backend): serialize order brand change and child writes with row locks`
+
+---
+
+#### `R2-P0-2`：地板峰值与柜体净载荷（原 P0 #4，复审 P0 #1）
+- [x] **状态**：已完成
+- **允许改动文件**：`src/smartpack/{engine.ts,engine.test.ts}`、`server/routes/plans.test.ts`（仅当共享复验接入需调整时改 `server/services/packingWorker.ts` / `server/routes/plans.ts`）
+- **禁止触碰**：`src/scene/`、`src/smartpack/store.ts`、`src/smartpack/pages/`、`deploy/`、`server/routes/orders.ts`
+- **完成标准**：
+  - 在共享引擎 `evaluateContainer` 按连续 1 m 窗口（货物端点及端点减窗口长度）求精确地板集中载荷峰值，比较前保留精度；
+  - 将柜体净载荷（`cargoWeightKg <= container.maxPayloadKg`）作为独立硬约束纳入 `HARD_CONTAINER_CHECK_CODES`（与 VGM 独立判定）；
+  - 锁定 `20GP` 回归样例：起点 `100 mm`、长 `1,000 mm`、重 `4,800 kg` 托盘得到 `4,800 kg/m`（超过 `4,500 kg/m`）；`maxPayloadKg = 1,000 kg` 时 `1,100 kg` 失败；覆盖等于限值的合法布局，以及超限草稿保存和选定均返回 `422`。
+- **必跑验证命令**：`npm run typecheck && npm test && npm run build && npm run build:server`
+- **Commit 建议**：`fix(20261207-smartpack-saas-backend): enforce exact 1m floor-load peak and max payload hard check`
+
+---
+
+#### `R2-P0-3`：逐柜航线硬约束 `maxCogEccentricMm` / `allowCoLoad`（原 P0 #4，复审 P0 #2）
+- [ ] **状态**：待执行
+- **允许改动文件**：`src/smartpack/{engine.ts,engine.test.ts}`、`server/services/packingWorker.ts`、`server/routes/{plans.ts,plans.test.ts}`
+- **禁止触碰**：`src/scene/`、`src/smartpack/store.ts`、`src/smartpack/pages/`、`deploy/`、`server/routes/orders.ts`
+- **完成标准**：在 `src/smartpack/engine.ts` 明确并执行 `maxCogEccentricMm` 与 `allowCoLoad`。用同品牌不同订单、不同船司和偏心临界值，验证初算遵守限制，保存与选定拒绝违规布局。
+- **必跑验证命令**：`npm run typecheck && npm test && npm run build && npm run build:server`
+- **Commit 建议**：`fix(20261207-smartpack-saas-backend): enforce per-container maxCogEccentricMm and allowCoLoad constraints`
+
+---
+
+#### `R2-P0-4`：草稿输入结构校验、选定与步骤导出（原 P0 #4，复审 P0 #3）
+- [ ] **状态**：待执行
+- **允许改动文件**：`server/routes/{plans.ts,plans.test.ts}`、`server/services/packingWorker.ts`
+- **禁止触碰**：`src/smartpack/engine.ts` 物理公式、`src/scene/`、`src/smartpack/pages/`、`deploy/`
+- **完成标准**：在 `server/routes/plans.ts` 和 `server/services/packingWorker.ts` 校验摆放结构与有限坐标，柜身份、状态和步骤由服务端确定。验证重复柜、外部托盘和非法状态均无法持久化，空活动柜不能充当选定依据，已废止柜不能导出施工步骤；保留合法草稿、选定和导出的成功对照。
+- **必跑验证命令**：`npm run typecheck && npm test && npm run build && npm run build:server`
+- **Commit 建议**：`fix(20261207-smartpack-saas-backend): validate draft payload structure, non-empty selection and active step export`
+
+---
+
+#### `R2-P0-5`：跨柜转移后的托盘集合（原 P0 #5）
+- [ ] **状态**：待执行
+- **允许改动文件**：`server/routes/{plans.ts,plans.test.ts}`、`server/services/packingWorker.ts`
+- **禁止触碰**：`server/routes/orders.ts`、`src/scene/`、`src/smartpack/store.ts`、`deploy/`
+- **完成标准**：单柜重排取走支撑件时，核对来源柜重排前后其余托盘的集合。若发生非预期脱落，整次操作返回 `422`，两柜布局、方案版本均保持原值。成功转移时逐托核对来源、去向与唯一性。
+- **必跑验证命令**：`npm run typecheck && npm test && npm run build && npm run build:server`
+- **Commit 建议**：`fix(20261207-smartpack-saas-backend): prevent silent pallet drop on source container repack`
+
+---
+
+#### `R2-P0-6`：算柜任务写入权与整单重排互斥（原 P0 #8，复审 P0 #4）
+- [ ] **状态**：待执行
+- **允许改动文件**：`server/routes/{plans.ts,plans.test.ts}` + 实库算柜任务并发集成测试
+- **禁止触碰**：前端 `src/`、`deploy/`、`server/routes/orders.ts`
+- **完成标准**：初算与整单重排共用按订单有序加锁和任务状态检查。实库覆盖交叉批次、两入口并发、超龄任务迟到、Worker 后落库失败再重试；验收时读取任务、候选和版本表，确认仅有效任务能提交且失败任务不能恢复为 `COMPLETED`。
+- **必跑验证命令**：远端 PostgreSQL 实库测试 + `npm run typecheck && npm test && npm run build && npm run build:server`
+- **Commit 建议**：`fix(20261207-smartpack-saas-backend): guard solve and repack-order writes with active task handoff`
+
+---
+
+#### `R2-P0-7`：选定与废止后的订单/方案/托盘占用（原 P0 #8，复审 P0 #5）
+- [ ] **状态**：待执行
+- **允许改动文件**：`server/routes/{plans.ts,plans.test.ts}` + 实库占用状态集成测试
+- **禁止触碰**：前端 `src/`、`deploy/`、`server/routes/orders.ts`
+- **完成标准**：在同一事务中按受影响订单和有效柜更新订单、方案及托盘，仅释放当前方案持有的托盘。覆盖合批整单废止、部分废止、最后一柜废止和重复操作；有有效占用时拒绝重复选定，全部释放后能重新算柜，其他方案占用完整。
+- **必跑验证命令**：远端 PostgreSQL 实库测试 + `npm run typecheck && npm test && npm run build && npm run build:server`
+- **Commit 建议**：`fix(20261207-smartpack-saas-backend): reconcile order, plan and unit occupancy on select and void`
+
+---
+
+#### `R2-P0-8`：同标签页换账号的数据隔离（复审 P0 #6）
+- [ ] **状态**：待执行
+- **允许改动文件**：`src/smartpack/{authStore.ts,store.ts,SmartPackApp.tsx,pages/Workbench3DPage.tsx}` + 前端单测
+- **禁止触碰**：`src/scene/coords.ts`、后端 `server/`、`deploy/`
+- **完成标准**：在 `authStore.ts`、`store.ts` 和工作台加载入口处理身份或授权变化，清理业务内存并忽略旧请求的迟到响应。用两个不同授权账号验证会话过期后换人登录，在慢网和加载失败时均看不到旧方案或托盘；原用户重新登录仍能恢复自己的离线草稿。
+- **必跑验证命令**：`npm run typecheck && npm test && npm run build && npm run build:server`
+- **Commit 建议**：`fix(20261207-smartpack-saas-backend): isolate in-memory store and stale responses across account switches`
+
+---
+
+#### `R2-P0-9`：非默认数据库凭据的首次启动（原 P0 #11）
+- [ ] **状态**：待执行
+- **允许改动文件**：`deploy/{docker-compose.yml,postgres-init.sql,.env.example,deploy.sh}`、`server/config/env.ts`、`server/db/rls.integration.test.ts`（配置断言）
+- **禁止触碰**：业务路由 `server/routes/`、前端 `src/`，严禁提交 `.env`
+- **完成标准**：统一 Compose、PostgreSQL 初始化和 API 对数据库用户名、密码的处理，正确传递 URI 保留字符。用隔离的空数据卷、非默认运行角色和含 `#` 的测试密码在远端 Docker 实际启动，核对迁移、种子、API 健康检查及一次业务读写，记录结果时隐藏凭据。
+- **必跑验证命令**：远端 Docker Compose 空库启动实测 + `npm run typecheck && npm test && npm run build && npm run build:server`
+- **Commit 建议**：`fix(20261207-smartpack-saas-backend): support reserved password chars and non-default db creds on cold boot`
+
+---
+
+#### `R2-P0-10`：生产 HTTPS 登录与 `Secure` Cookie（复审 P0 #7）
+- [ ] **状态**：待执行
+- **允许改动文件**：`deploy/{docker-compose.yml,nginx.conf,deploy.sh,.env.example}`、`server/auth/jwt.ts`、`server/config/env.ts` + 对应单测
+- **禁止触碰**：业务路由 `server/routes/{orders,plans}.ts`、前端 `src/`
+- **完成标准**：落实生产 TLS 入口及 `Secure` 会话 Cookie。若由外部代理终止 TLS，限制内部 HTTP 端口的可达范围。通过生产入口实际登录、刷新并检查两类 Cookie 的属性，确认明文入口无法提交凭据且容器内部健康探针可用。
+- **必跑验证命令**：远端 Docker TLS 登录实测 + `npm run typecheck && npm test && npm run build && npm run build:server`
+- **Commit 建议**：`fix(20261207-smartpack-saas-backend): enforce production TLS entry and Secure auth cookies`
+
+---
+
+### P1 · 强烈建议上线前修复
+
+#### `R2-P1-1`：实库 RLS 与业务回归（原 P1 #4，复审 P1 #2）
+- [ ] **状态**：待执行
+- **允许改动文件**：`server/db/rls.integration.test.ts`（及必要实库业务回归测试）
+- **禁止触碰**：业务路由与前端代码（除非实库回归暴露真实缺陷）
+- **完成标准**：修复 `server/db/rls.integration.test.ts` 的订单必填字段；配置 `TEST_DATABASE_URL` 与 `TEST_DATABASE_ADMIN_URL`，用非超级用户、无 BYPASSRLS 的运行角色验证同租户写入成功、跨租户不可读、跨租户写入的 SQLSTATE 为 `42501`。复用该环境验证上述交叉批次，以及两窗口保存的旧版本 `409`、硬约束失败 `422` 后数据库布局与版本不变。
+- **必跑验证命令**：远端 PostgreSQL 实库运行 `rls.integration.test.ts` + `npm run typecheck && npm test && npm run build && npm run build:server`
+- **Commit 建议**：`test(20261207-smartpack-saas-backend): fix live pg rls fixtures and verify SQLSTATE 42501 and locking`
+
+---
+
+#### `R2-P1-2`：首次强制改密后的加载（复审 P1 #1）
+- [ ] **状态**：待执行
+- **允许改动文件**：`src/smartpack/{SmartPackApp.tsx,authStore.ts}` + 对应单测
+- **禁止触碰**：`src/scene/`、`server/`、`deploy/`
+- **完成标准**：工作台在改密完成后自动加载授权数据。用已有订单的待改密账号验证首次登录、改密前业务拒绝、改密后无需刷新即可看到订单。
+- **必跑验证命令**：`npm run typecheck && npm test && npm run build && npm run build:server`
+- **Commit 建议**：`fix(20261207-smartpack-saas-backend): hydrate authorized data immediately after forced password change`
+
+---
+
+#### `R2-P1-3`：浏览器与服务端逐柜规则一致（复审 P1 #3）
+- [ ] **状态**：待执行
+- **允许改动文件**：`src/smartpack/{store.ts,components/SmartPackViewport.tsx,engine.ts}` + 对应单测
+- **禁止触碰**：`src/scene/coords.ts`、`deploy/`
+- **完成标准**：将 Store 编辑与 3D 拖拽路径接入共享逐柜规则解析器。对同一布局分别验证多目的国、同一目的国不同船司与不同柜型，核对两端采用的 VGM 限值及判定结果。
+- **必跑验证命令**：`npm run typecheck && npm test && npm run build && npm run build:server`
+- **Commit 建议**：`fix(20261207-smartpack-saas-backend): unify per-container ocean rule resolution between browser and server`
+
+---
+
+#### `R2-P1-4`：并发续期与改密后旧会话失效（复审 P1 #4）
+- [ ] **状态**：待执行
+- **允许改动文件**：`server/routes/{auth.ts,auth.test.ts}`、`server/middleware/auth.ts` + 实库并发续期测试
+- **禁止触碰**：前端 `src/`、`deploy/`
+- **完成标准**：刷新令牌只允许成功吊销旧令牌的事务签发后继。实库并发刷新只产生一个有效后继；改密前签发的 Access Token 在改密后失效，新会话仍可用，并保留已通过的过期续期链路。
+- **必跑验证命令**：远端 PostgreSQL 并发续期测试 + `npm run typecheck && npm test && npm run build && npm run build:server`
+- **Commit 建议**：`fix(20261207-smartpack-saas-backend): enforce atomic refresh token rotation and revoke prior access tokens on password change`
+
+---
+
+#### `R2-P1-5`：认证、订单和草稿双语（原 P1 #1，复审 P1 #5）
+- [ ] **状态**：待执行
+- **允许改动文件**：`src/smartpack/{authStore.ts,api/client.ts,pages/OrdersPage.tsx,store.ts}`、`src/i18n/{zh.ts,en.ts,i18n.test.ts}`
+- **禁止触碰**：`src/scene/`、`server/`、`deploy/`
+- **完成标准**：补齐认证异常兜底、订单空态及操作、草稿恢复提示和业务错误码词典。用英文会话触发 `ORDER_ALREADY_SELECTED`、`HARD_CONSTRAINT_FAILED`，验证柜号和限值细节仍可读；同时检查中文及双语键、参数一致性。
+- **必跑验证命令**：`npm run typecheck && npm test && npm run build && npm run build:server`
+- **Commit 建议**：`fix(20261207-smartpack-saas-backend): localize auth fallbacks, orders empty states, draft prompts and api errors`
+
+---
+
+#### `R2-P1-6`：步骤 CSV 契约（复审 P1 #5）
+- [ ] **状态**：待执行
+- **允许改动文件**：`src/smartpack/{engine.ts,engine.test.ts}`、`server/routes/{plans.ts,plans.test.ts}`
+- **禁止触碰**：`src/scene/`、`deploy/`，保持 `engine.ts` 零 DOM 依赖
+- **完成标准**：明确导出语言，统一所有字段的引号、逗号、换行转义并处理公式型文本。对实际步骤导出执行解析往返，核对列数、货物名称、备注和装载数值，保持 CSV 生成可在 Node 中运行。
+- **必跑验证命令**：`npm run typecheck && npm test && npm run build && npm run build:server`
+- **Commit 建议**：`fix(20261207-smartpack-saas-backend): harden container steps csv escaping and formula injection guard`
+
+---
+
+#### `R2-P1-7`：非生产数据库回退保护（原 P1 #5）
+- [ ] **状态**：待执行
+- **允许改动文件**：`server/db/{migrate.ts,migrate.test.ts}`
+- **禁止触碰**：`0001_init.sql`、业务路由、前端 `src/`
+- **完成标准**：在 `server/db/migrate.ts` 按卸载脚本的完整受影响表检查数据，明确临时库标识并在同一事务内防止检查后发生并发写入。仅有主数据、配置或集成日志的库也应触发保护；在专用临时库验证允许路径，保留生产环境硬拦截断言。
+- **必跑验证命令**：`npm run typecheck && npm test && npm run build && npm run build:server`
+- **Commit 建议**：`fix(20261207-smartpack-saas-backend): protect all tables and serialize non-prod rollback check`
+
+---
+
+### P2 · 可延后优化
+
+#### `R2-P2-1`：发布清单对齐 A2、B1（复审 P2）
+- [ ] **状态**：待执行
+- **允许改动文件**：`checklists/saas-release-checklist.md`
+- **禁止触碰**：`src/`、`server/`、`deploy/`
+- **完成标准**：调整 [SaaS 发布清单](../../../checklists/saas-release-checklist.md) 的适用范围，以全栈 API、业务 CSV 往返和 Compose 回滚覆盖本产品。旧前端方案兼容与 Pages 发布继续按已拍板决策核销。
+- **必跑验证命令**：核对清单与 `proposal.md` / `deploy/` 口径一致
+- **Commit 建议**：`docs(20261207-smartpack-saas-backend): align saas release checklist with A2 and B1 decisions`
+
+### 第 3 轮复审与放行
+
+- **第 2 轮验证基线**：四道命令通过，Vitest 351 项通过、1 项实库 RLS 跳过；无预构建 Worker 的专项测试 11 项通过。Compose 空库、实库事务、浏览器显存和提案五组端到端验收仍缺运行记录。[验证边界](review-02.md)
+- [ ] 修复提交完成后，新开干净会话运行 [对抗性复审](../../../prompts/04-adversarial-review.md)，以 `7543b6f...HEAD` 核对增量并复查完整变更，将逐项结论、实库与 Compose 证据记录在同目录 `review-03.md`。
+- [ ] 第 3 轮确认 P0 清零、实库验证和非默认凭据空库启动通过后，进入发布自检；在清单和提案五组场景验收中补齐浏览器与端到端记录，通过后方可合并。

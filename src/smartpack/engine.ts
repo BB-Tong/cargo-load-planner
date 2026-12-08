@@ -20,7 +20,48 @@ import type {
 
 const BEARING_RANK: Record<BearingLevel, number> = { A: 1, B: 2, C: 3, D: 4 };
 
-export const HARD_CONTAINER_CHECK_CODES = new Set(['VGM', 'FLOOR_LOAD', 'HAZMAT', 'AXLE']);
+const WEIGHT_CMP_EPSILON = 1e-9;
+
+export const HARD_CONTAINER_CHECK_CODES = new Set(['VGM', 'PAYLOAD', 'FLOOR_LOAD', 'HAZMAT', 'AXLE']);
+
+/**
+ * Compute exact peak running floor load (kg/m) over any continuous 1m window along container X.
+ * Because the load profile is piecewise-linear in window start x, the maximum must occur at 0,
+ * maxStart, or at a placement endpoint `start` / `end` / `start - windowMm` / `end - windowMm`.
+ */
+export function computePeakRunningFloorLoadKgPerM(
+  placements: Array<Pick<Placement3D, 'posXMm' | 'sizeXMm' | 'grossWeightKg'>>,
+  containerInnerLengthMm: number,
+  windowMm = 1000,
+): number {
+  if (placements.length === 0) return 0;
+  const maxStart = Math.max(0, containerInnerLengthMm - windowMm);
+  const clampStart = (v: number) => Math.max(0, Math.min(maxStart, v));
+
+  const candidateStarts = new Set<number>([0, maxStart]);
+  for (const p of placements) {
+    const start = p.posXMm;
+    const end = p.posXMm + p.sizeXMm;
+    candidateStarts.add(clampStart(start));
+    candidateStarts.add(clampStart(end));
+    candidateStarts.add(clampStart(start - windowMm));
+    candidateStarts.add(clampStart(end - windowMm));
+  }
+
+  let peak = 0;
+  for (const x of candidateStarts) {
+    let w = 0;
+    const winEnd = x + windowMm;
+    for (const p of placements) {
+      const ov = Math.max(0, Math.min(p.posXMm + p.sizeXMm, winEnd) - Math.max(p.posXMm, x));
+      if (ov > 0) {
+        w += p.grossWeightKg * (ov / Math.max(1, p.sizeXMm));
+      }
+    }
+    if (w > peak) peak = w;
+  }
+  return peak;
+}
 
 /** Extract container-level hard constraint failures that must block persistence/selection. */
 export function getHardConstraintFailures(
@@ -368,7 +409,8 @@ export function evaluateContainer(
 
   // Dunnage estimation: 25kg base + 6kg per pallet for maritime securing
   const dunnageEstKg = placements.length > 0 ? Math.round(25 + placements.length * 6) : 0;
-  const vgmWeightKg = Math.round(cargoWeightKg + container.tareWeightKg + dunnageEstKg);
+  const rawVgmWeightKg = cargoWeightKg + container.tareWeightKg + dunnageEstKg;
+  const vgmWeightKg = Number(rawVgmWeightKg.toFixed(2));
   const vgmLimitKg =
     destRule?.maxVgmOverrideKg !== null && destRule?.maxVgmOverrideKg !== undefined
       ? Math.min(container.maxGrossVgmKg, destRule.maxVgmOverrideKg)
@@ -410,17 +452,9 @@ export function evaluateContainer(
   );
   const maxEndSharePct = Math.max(segmentSharesPct[0] ?? 0, segmentSharesPct[segCount - 1] ?? 0);
 
-  // Peak 1m running floor load
-  let floorPeakKgPerM = 0;
-  for (let x = 0; x <= container.innerLengthMm - 1000; x += 200) {
-    let w = 0;
-    for (const p of placements) {
-      const ov = Math.max(0, Math.min(p.posXMm + p.sizeXMm, x + 1000) - Math.max(p.posXMm, x));
-      if (ov > 0) w += p.grossWeightKg * (ov / Math.max(1, p.sizeXMm));
-    }
-    floorPeakKgPerM = Math.max(floorPeakKgPerM, w);
-  }
-  floorPeakKgPerM = Math.round(floorPeakKgPerM);
+  // Peak 1m running floor load (exact continuous window evaluation, precision preserved before comparison)
+  const rawFloorPeakKgPerM = computePeakRunningFloorLoadKgPerM(placements, container.innerLengthMm);
+  const floorPeakKgPerM = Number(rawFloorPeakKgPerM.toFixed(2));
 
   // Highway ISO chassis axle simulation (empirical kingpin/tandem balance)
   const cogNorm = cogXMm / container.innerLengthMm; // 0 front, 1 rear
@@ -482,7 +516,16 @@ export function evaluateContainer(
     'VGM 核实总重',
     `${vgmWeightKg.toLocaleString()} kg`,
     `≤ ${vgmLimitKg.toLocaleString()} kg`,
-    vgmWeightKg <= vgmLimitKg ? 'PASS' : 'FAIL',
+    rawVgmWeightKg <= vgmLimitKg + WEIGHT_CMP_EPSILON ? 'PASS' : 'FAIL',
+  );
+
+  const displayCargoWeightKg = Number(cargoWeightKg.toFixed(2));
+  pushCheck(
+    'PAYLOAD',
+    '柜体最大净载荷',
+    `${displayCargoWeightKg.toLocaleString()} kg`,
+    `≤ ${container.maxPayloadKg.toLocaleString()} kg`,
+    cargoWeightKg <= container.maxPayloadKg + WEIGHT_CMP_EPSILON ? 'PASS' : 'FAIL',
   );
 
   pushCheck(
@@ -514,7 +557,7 @@ export function evaluateContainer(
     '地板集中载荷',
     `${floorPeakKgPerM.toLocaleString()} kg/m`,
     `≤ ${container.unitLengthLoadKgPerM.toLocaleString()} kg/m`,
-    floorPeakKgPerM <= container.unitLengthLoadKgPerM ? 'PASS' : 'FAIL',
+    rawFloorPeakKgPerM <= container.unitLengthLoadKgPerM + WEIGHT_CMP_EPSILON ? 'PASS' : 'FAIL',
   );
 
   pushCheck(

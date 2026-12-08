@@ -72,6 +72,7 @@ function createPlansTestPool(users: MockUser[]) {
   ];
   const oceanRules: OceanDestRule[] = [...SEED_OCEAN_RULES];
   const loadingRule: LoadingRuleConfig = { ...SEED_LOADING_RULE };
+  const containerSpecs = SEED_CONTAINERS.map((s) => ({ ...s }));
 
   const thresholds = {
     max_pallets_per_solve: 300,
@@ -212,8 +213,8 @@ function createPlansTestPool(users: MockUser[]) {
     }
     if (q.startsWith('SELECT spec_json FROM container_type_specs')) {
       return {
-        rows: SEED_CONTAINERS.map((s) => ({ spec_json: s })) as unknown as T[],
-        rowCount: SEED_CONTAINERS.length,
+        rows: containerSpecs.map((s) => ({ spec_json: s })) as unknown as T[],
+        rowCount: containerSpecs.length,
       };
     }
     if (q.startsWith('SELECT rule_json FROM ocean_dest_rules')) {
@@ -506,6 +507,7 @@ function createPlansTestPool(users: MockUser[]) {
     units,
     oceanRules,
     loadingRule,
+    containerSpecs,
     acquiredLocks,
     setFailNextPlanInsert: (v: boolean) => {
       failNextPlanInsert = v;
@@ -1529,6 +1531,155 @@ describe('plans solver worker, 3D revalidation, versioning, rollback & RBAC', ()
       expect((dbPlan.containers_json as SolvedContainer[])[0].containerCode).toBe(
         v2Containers[0].containerCode,
       );
+    } finally {
+      await app.close();
+    }
+  }, 20_000);
+
+  it('blocks off-grid 1m floor-load peak and maxPayloadKg violations on draft save and select while allowing exact boundary layouts (R2-P0-2)', async () => {
+    const env = loadEnv({ NODE_ENV: 'test' });
+    const { pool, containerSpecs, units, readyOrder } = createPlansTestPool(users);
+    const runner: PackingRunner = createWorkerPackingRunner();
+    const app = await buildApp({ env, pool, logger: false, packingRunner: runner });
+
+    try {
+      const plannerToken = await signAccessToken(
+        { sub: plannerId, orgId, role: 'LOAD_PLANNER', username: 'planner_aion' },
+        env.JWT_SECRET,
+      );
+
+      const solveRes = await app.inject({
+        method: 'POST',
+        url: '/api/v1/plans/solve',
+        headers: { authorization: `Bearer ${plannerToken}` },
+        payload: { orderIds: [readyOrder.id], strategy: DEFAULT_STRATEGY },
+      });
+      expect(solveRes.statusCode).toBe(201);
+      const plan = (solveRes.json().plans as LoadingPlanCandidate[])[0];
+
+      const basePlacement = plan.containers.flatMap((c) => c.placements)[0];
+      expect(basePlacement).toBeDefined();
+      const targetUnit = units.find((u) => u.id === basePlacement.unitId)!;
+      const c20 = containerSpecs.find((c) => c.code === '20GP')!;
+
+      targetUnit.length_mm = 1000;
+      targetUnit.width_mm = 1000;
+      targetUnit.height_mm = 900;
+      targetUnit.allow_yaw_90 = false;
+
+      const build20gpDraft = (): SolvedContainer[] => [
+        {
+          ...plan.containers[0],
+          containerSeq: 1,
+          containerCode: '20GP',
+          status: 'WAIT_OP',
+          orderId: readyOrder.id,
+          orderNo: readyOrder.orderNo,
+          placements: [
+            {
+              ...basePlacement,
+              posXMm: 100,
+              posYMm: 500,
+              posZMm: 0,
+              sizeXMm: 1000,
+              sizeYMm: 1000,
+              sizeZMm: 900,
+              rotated90: false,
+              loadStepNo: 1,
+            },
+          ],
+        },
+      ];
+
+      // 1. Off-grid 20GP floor-load regression: 4800 kg over 1000 mm starting at 100 mm (> 4500 kg/m) -> draft 422
+      targetUnit.gross_weight_kg = 4800;
+      const floorOverDraft = await app.inject({
+        method: 'PUT',
+        url: `/api/v1/plans/${plan.id}/draft`,
+        headers: { authorization: `Bearer ${plannerToken}` },
+        payload: { containers: build20gpDraft(), expectedVersion: plan.version },
+      });
+      expect(floorOverDraft.statusCode).toBe(422);
+      expect(floorOverDraft.json().error.code).toBe('HARD_CONSTRAINT_FAILED');
+      expect(
+        (floorOverDraft.json().error.details.failures as Array<{ code: string }>).map((f) => f.code),
+      ).toContain('FLOOR_LOAD');
+
+      // 2. Exact 4500 kg/m limit -> draft 200
+      targetUnit.gross_weight_kg = 4500;
+      const floorExactDraft = await app.inject({
+        method: 'PUT',
+        url: `/api/v1/plans/${plan.id}/draft`,
+        headers: { authorization: `Bearer ${plannerToken}` },
+        payload: { containers: build20gpDraft(), expectedVersion: plan.version },
+      });
+      expect(floorExactDraft.statusCode).toBe(200);
+      const v2Plan = floorExactDraft.json().plan as LoadingPlanCandidate;
+      expect(v2Plan.containers[0].checks.floorPeakKgPerM).toBe(4500);
+
+      // 3. Unit weight subsequently increased to 4800 -> select must block with 422 FLOOR_LOAD
+      targetUnit.gross_weight_kg = 4800;
+      const floorOverSelect = await app.inject({
+        method: 'POST',
+        url: `/api/v1/plans/${plan.id}/select`,
+        headers: { authorization: `Bearer ${plannerToken}` },
+        payload: { expectedVersion: v2Plan.version },
+      });
+      expect(floorOverSelect.statusCode).toBe(422);
+      expect(floorOverSelect.json().error.code).toBe('HARD_CONSTRAINT_FAILED');
+      expect(
+        (floorOverSelect.json().error.details.failures as Array<{ code: string }>).map((f) => f.code),
+      ).toContain('FLOOR_LOAD');
+
+      // 4. Independent container maxPayloadKg (1000 kg) vs 1100 kg (VGM still well below 24000 kg) -> draft 422 PAYLOAD
+      c20.maxPayloadKg = 1000;
+      targetUnit.gross_weight_kg = 1100;
+      const payloadOverDraft = await app.inject({
+        method: 'PUT',
+        url: `/api/v1/plans/${plan.id}/draft`,
+        headers: { authorization: `Bearer ${plannerToken}` },
+        payload: { containers: build20gpDraft(), expectedVersion: v2Plan.version },
+      });
+      expect(payloadOverDraft.statusCode).toBe(422);
+      expect(payloadOverDraft.json().error.code).toBe('HARD_CONSTRAINT_FAILED');
+      expect(
+        (payloadOverDraft.json().error.details.failures as Array<{ code: string }>).map((f) => f.code),
+      ).toEqual(['PAYLOAD']);
+
+      // 5. Exact 1000 kg payload limit -> draft 200
+      targetUnit.gross_weight_kg = 1000;
+      const payloadExactDraft = await app.inject({
+        method: 'PUT',
+        url: `/api/v1/plans/${plan.id}/draft`,
+        headers: { authorization: `Bearer ${plannerToken}` },
+        payload: { containers: build20gpDraft(), expectedVersion: v2Plan.version },
+      });
+      expect(payloadExactDraft.statusCode).toBe(200);
+      const v3Plan = payloadExactDraft.json().plan as LoadingPlanCandidate;
+
+      // 6. Unit weight exceeds 1000 kg maxPayloadKg before select -> select 422 PAYLOAD
+      targetUnit.gross_weight_kg = 1100;
+      const payloadOverSelect = await app.inject({
+        method: 'POST',
+        url: `/api/v1/plans/${plan.id}/select`,
+        headers: { authorization: `Bearer ${plannerToken}` },
+        payload: { expectedVersion: v3Plan.version },
+      });
+      expect(payloadOverSelect.statusCode).toBe(422);
+      expect(payloadOverSelect.json().error.code).toBe('HARD_CONSTRAINT_FAILED');
+      expect(
+        (payloadOverSelect.json().error.details.failures as Array<{ code: string }>).map((f) => f.code),
+      ).toEqual(['PAYLOAD']);
+
+      // 7. Restore exact 1000 kg limit -> select 200
+      targetUnit.gross_weight_kg = 1000;
+      const payloadExactSelect = await app.inject({
+        method: 'POST',
+        url: `/api/v1/plans/${plan.id}/select`,
+        headers: { authorization: `Bearer ${plannerToken}` },
+        payload: { expectedVersion: v3Plan.version },
+      });
+      expect(payloadExactSelect.statusCode).toBe(200);
     } finally {
       await app.close();
     }
