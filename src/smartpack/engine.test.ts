@@ -371,4 +371,148 @@ describe('smartpack pure engine (Node environment)', () => {
     expect(exactPayload.checks.items.find((i) => i.code === 'PAYLOAD')?.status).toBe('PASS');
     expect(getHardConstraintFailures(exactPayload.checks)).toHaveLength(0);
   });
+
+  it('enforces per-container allowCoLoad and maxCogEccentricMm in solver and evaluateContainer (R2-P0-3)', () => {
+    const seed = createInitialSeedState();
+    const ordTh = seed.orders.find((o) => o.id === 'ord-aion-001')!;
+    const ordIt = seed.orders.find((o) => o.id === 'ord-aion-002')!;
+    const thUnit = { ...seed.units.find((u) => u.orderId === ordTh.id)!, isHazmat: false, hazmatClass: undefined };
+    const itUnit = { ...seed.units.find((u) => u.orderId === ordIt.id)!, isHazmat: false, hazmatClass: undefined };
+
+    // 1. Solver must keep non-co-load orders in separate containers even when allowOrderMerge=true
+    const plansNoCoLoad = solveBatch3Candidates({
+      taskNo: 'TSK-COLOAD-NO',
+      orders: [ordTh, ordIt],
+      units: [thUnit, itUnit],
+      containers: SEED_CONTAINERS,
+      strategy: { ...DEFAULT_STRATEGY, allowOrderMerge: true },
+      rule: SEED_LOADING_RULE,
+      repack: SEED_REPACK_CONFIG,
+      destRules: SEED_OCEAN_RULES,
+    });
+    for (const plan of plansNoCoLoad) {
+      expect(plan.containers.length).toBeGreaterThanOrEqual(2);
+      for (const ctn of plan.containers) {
+        expect(new Set(ctn.placements.map((p) => p.orderId)).size).toBe(1);
+        expect(getHardConstraintFailures(ctn.checks)).toHaveLength(0);
+      }
+    }
+
+    // 2. When route allowCoLoad=true (KH), solver can merge orders into one container
+    const khOrd1 = { ...ordTh, id: 'ord-kh-1', orderNo: 'KD-KH-1', destCountry: 'KH', shippingLine: 'COSCO' };
+    const khOrd2 = { ...ordIt, id: 'ord-kh-2', orderNo: 'KD-KH-2', destCountry: 'KH', shippingLine: 'MSC' };
+    const khPlans = solveBatch3Candidates({
+      taskNo: 'TSK-COLOAD-YES',
+      orders: [khOrd1, khOrd2],
+      units: [
+        { ...thUnit, id: 'u-kh-1', orderId: khOrd1.id, orderNo: khOrd1.orderNo },
+        { ...itUnit, id: 'u-kh-2', orderId: khOrd2.id, orderNo: khOrd2.orderNo },
+      ],
+      containers: SEED_CONTAINERS,
+      strategy: { ...DEFAULT_STRATEGY, allowOrderMerge: true },
+      rule: SEED_LOADING_RULE,
+      repack: SEED_REPACK_CONFIG,
+      destRules: SEED_OCEAN_RULES,
+    });
+    expect(khPlans[0].containers).toHaveLength(1);
+    expect(new Set(khPlans[0].containers[0].placements.map((p) => p.orderId)).size).toBe(2);
+    expect(getHardConstraintFailures(khPlans[0].containers[0].checks)).toHaveLength(0);
+
+    // 3. Direct evaluateContainer check for allowCoLoad and maxCogEccentricMm millimeter thresholds
+    const c20 = SEED_CONTAINERS.find((c) => c.code === '20GP')!; // center X = 2949, Y = 1176
+    const makePlacement = (unitId: string, orderId: string, posXMm: number, posYMm: number): Placement3D => ({
+      unitId,
+      unitCode: unitId,
+      unitName: 'Test Unit',
+      partSummary: 'Part',
+      orderId,
+      orderNo: orderId,
+      loadStepNo: 1,
+      posXMm,
+      posYMm,
+      posZMm: 0,
+      sizeXMm: 1000,
+      sizeYMm: 1000,
+      sizeZMm: 900,
+      rotated90: false,
+      layerNo: 1,
+      grossWeightKg: 1200,
+      bearingLevel: 'A',
+      isHazmat: false,
+    });
+
+    const ruleNoCoLoad: OceanDestRule = {
+      id: 'or-strict',
+      destCountry: 'IT',
+      destCountryName: '意大利',
+      shippingLine: 'MSC',
+      containerCode: '20GP',
+      maxVgmOverrideKg: null,
+      maxCogEccentricMm: 500,
+      allowCoLoad: false,
+      allowAboveRack: true,
+      ippcWoodNotice: '',
+    };
+
+    const coLoadFail = evaluateContainer(
+      [makePlacement('u1', 'ord-1', 1800, 676), makePlacement('u2', 'ord-2', 3098, 676)],
+      c20,
+      SEED_LOADING_RULE,
+      SEED_REPACK_CONFIG,
+      ruleNoCoLoad,
+    );
+    expect(coLoadFail.checks.items.find((i) => i.code === 'CO_LOAD')?.status).toBe('FAIL');
+    expect(getHardConstraintFailures(coLoadFail.checks).map((i) => i.code)).toContain('CO_LOAD');
+
+    // Exact 500 mm COG eccentricity (center at 2949 + 500 = 3449 -> posX = 2949, posY = 676 -> centerY = 1176) passes
+    const exactEccentric = evaluateContainer(
+      [makePlacement('u-ex', 'ord-1', 2949, 676)],
+      c20,
+      SEED_LOADING_RULE,
+      SEED_REPACK_CONFIG,
+      ruleNoCoLoad,
+    );
+    expect(exactEccentric.checks.items.find((i) => i.code === 'COG_ECCENTRIC')?.status).toBe('PASS');
+    expect(getHardConstraintFailures(exactEccentric.checks)).toHaveLength(0);
+
+    // 501 mm COG eccentricity (posX = 2950) fails
+    const overEccentric = evaluateContainer(
+      [makePlacement('u-ov', 'ord-1', 2950, 676)],
+      c20,
+      SEED_LOADING_RULE,
+      SEED_REPACK_CONFIG,
+      ruleNoCoLoad,
+    );
+    expect(overEccentric.checks.items.find((i) => i.code === 'COG_ECCENTRIC')?.status).toBe('FAIL');
+    expect(getHardConstraintFailures(overEccentric.checks).map((i) => i.code)).toEqual(['COG_ECCENTRIC']);
+
+    // Different shipping lines on same destination resolve different maxCogEccentricMm per container
+    const lineRules: OceanDestRule[] = [
+      { ...ruleNoCoLoad, id: 'or-it-msc', shippingLine: 'MSC', maxCogEccentricMm: 400 },
+      { ...ruleNoCoLoad, id: 'or-it-cosco', shippingLine: 'COSCO', maxCogEccentricMm: 600 },
+    ];
+    const mscRule = resolveOceanDestRuleForContainer({
+      containerCode: '20GP',
+      destRules: lineRules,
+      orders: [{ id: 'ord-msc', destCountry: 'IT', shippingLine: 'MSC' }],
+      placements: [{ orderId: 'ord-msc' }],
+    });
+    const coscoRule = resolveOceanDestRuleForContainer({
+      containerCode: '20GP',
+      destRules: lineRules,
+      orders: [{ id: 'ord-cosco', destCountry: 'IT', shippingLine: 'COSCO' }],
+      placements: [{ orderId: 'ord-cosco' }],
+    });
+    // 450 mm eccentricity fails MSC (400 mm) but passes COSCO (600 mm)
+    expect(
+      getHardConstraintFailures(
+        evaluateContainer([makePlacement('u-m', 'ord-msc', 2899, 676)], c20, SEED_LOADING_RULE, SEED_REPACK_CONFIG, mscRule).checks,
+      ).map((i) => i.code),
+    ).toEqual(['COG_ECCENTRIC']);
+    expect(
+      getHardConstraintFailures(
+        evaluateContainer([makePlacement('u-c', 'ord-cosco', 2899, 676)], c20, SEED_LOADING_RULE, SEED_REPACK_CONFIG, coscoRule).checks,
+      ),
+    ).toHaveLength(0);
+  });
 });

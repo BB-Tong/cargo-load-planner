@@ -294,7 +294,7 @@
 ---
 
 #### `R2-P0-3`：逐柜航线硬约束 `maxCogEccentricMm` / `allowCoLoad`（原 P0 #4，复审 P0 #2）
-- [ ] **状态**：待执行
+- [x] **状态**：已完成
 - **允许改动文件**：`src/smartpack/{engine.ts,engine.test.ts}`、`server/services/packingWorker.ts`、`server/routes/{plans.ts,plans.test.ts}`
 - **禁止触碰**：`src/scene/`、`src/smartpack/store.ts`、`src/smartpack/pages/`、`deploy/`、`server/routes/orders.ts`
 - **完成标准**：在 `src/smartpack/engine.ts` 明确并执行 `maxCogEccentricMm` 与 `allowCoLoad`。用同品牌不同订单、不同船司和偏心临界值，验证初算遵守限制，保存与选定拒绝违规布局。

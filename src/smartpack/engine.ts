@@ -22,7 +22,15 @@ const BEARING_RANK: Record<BearingLevel, number> = { A: 1, B: 2, C: 3, D: 4 };
 
 const WEIGHT_CMP_EPSILON = 1e-9;
 
-export const HARD_CONTAINER_CHECK_CODES = new Set(['VGM', 'PAYLOAD', 'FLOOR_LOAD', 'HAZMAT', 'AXLE']);
+export const HARD_CONTAINER_CHECK_CODES = new Set([
+  'VGM',
+  'PAYLOAD',
+  'FLOOR_LOAD',
+  'COG_ECCENTRIC',
+  'CO_LOAD',
+  'HAZMAT',
+  'AXLE',
+]);
 
 /**
  * Compute exact peak running floor load (kg/m) over any continuous 1m window along container X.
@@ -431,6 +439,10 @@ export function evaluateContainer(
 
   const cogXOffsetPct = Number(((Math.abs(cogXMm - container.innerLengthMm / 2) / container.innerLengthMm) * 100).toFixed(2));
   const cogYOffsetPct = Number(((Math.abs(cogYMm - container.innerWidthMm / 2) / container.innerWidthMm) * 100).toFixed(2));
+  const cogOffsetXMm = Math.abs(cogXMm - container.innerLengthMm / 2);
+  const cogOffsetYMm = Math.abs(cogYMm - container.innerWidthMm / 2);
+  const rawCogEccentricMm = Math.hypot(cogOffsetXMm, cogOffsetYMm);
+  const cogEccentricMm = Number(rawCogEccentricMm.toFixed(1));
 
   // Axial segment weight distribution (default 3 segments)
   const segCount = Math.max(2, container.weightSegments);
@@ -543,6 +555,27 @@ export function evaluateContainer(
     `≤${repack.cogYPassPct}% 通过 / ≤${repack.cogYTolPct}% 容忍`,
     cogYOffsetPct <= repack.cogYPassPct ? 'PASS' : cogYOffsetPct <= repack.cogYTolPct ? 'TOLERATE' : 'FAIL',
   );
+
+  if (destRule?.maxCogEccentricMm !== null && destRule?.maxCogEccentricMm !== undefined) {
+    pushCheck(
+      'COG_ECCENTRIC',
+      '航线重心偏心上限',
+      `${cogEccentricMm.toLocaleString()} mm`,
+      `≤ ${destRule.maxCogEccentricMm.toLocaleString()} mm`,
+      rawCogEccentricMm <= destRule.maxCogEccentricMm + WEIGHT_CMP_EPSILON ? 'PASS' : 'FAIL',
+    );
+  }
+
+  const distinctOrderIds = new Set(placements.map((p) => p.orderId));
+  if (destRule && !destRule.allowCoLoad) {
+    pushCheck(
+      'CO_LOAD',
+      '航线拼柜限制',
+      distinctOrderIds.size <= 1 ? '单订单独立装柜' : `混装 ${distinctOrderIds.size} 笔订单`,
+      '禁止跨订单拼柜 (≤ 1 单/柜)',
+      distinctOrderIds.size <= 1 ? 'PASS' : 'FAIL',
+    );
+  }
 
   pushCheck(
     'END_WEIGHT',
@@ -757,8 +790,162 @@ export function packUnitsIntoSingleContainer(
     }
   }
 
+  // Slice-aware X balancing + rigid-body horizontal centering pass to keep container COG within millimeter eccentricity limits
+  const centerRigid = (items: Placement3D[]): Placement3D[] => {
+    if (items.length === 0 || totalCargoKg <= 0) return items;
+    let minX = Infinity;
+    let maxX = -Infinity;
+    let minY = Infinity;
+    let maxY = -Infinity;
+    let mx = 0;
+    let my = 0;
+    for (const p of items) {
+      minX = Math.min(minX, p.posXMm);
+      maxX = Math.max(maxX, p.posXMm + p.sizeXMm);
+      minY = Math.min(minY, p.posYMm);
+      maxY = Math.max(maxY, p.posYMm + p.sizeYMm);
+      mx += p.grossWeightKg * (p.posXMm + p.sizeXMm / 2);
+      my += p.grossWeightKg * (p.posYMm + p.sizeYMm / 2);
+    }
+    const cogX = mx / totalCargoKg;
+    const cogY = my / totalCargoKg;
+    const dx = Math.round(Math.max(-minX, Math.min(effLen - maxX, container.innerLengthMm / 2 - cogX)));
+    const dy = Math.round(Math.max(-minY, Math.min(effW - maxY, container.innerWidthMm / 2 - cogY)));
+    if (dx === 0 && dy === 0) return items;
+    const shifted = items.map((p) => ({
+      ...p,
+      posXMm: p.posXMm + dx,
+      posYMm: p.posYMm + dy,
+    }));
+    const doorZoneStartMm = container.innerLengthMm * 0.55;
+    const hazmatOk =
+      !hasMixedCargo || shifted.every((p) => !p.isHazmat || p.posXMm + p.sizeXMm >= doorZoneStartMm);
+    const validShift =
+      hazmatOk &&
+      shifted.every(
+        (p) => validateUnitMove(p, shifted, container, rule, repack, opts.crossPalletSupport).ok,
+      );
+    if (!validShift) return items;
+    const oldEcc = Math.hypot(cogX - container.innerLengthMm / 2, cogY - container.innerWidthMm / 2);
+    const newEcc = Math.hypot(cogX + dx - container.innerLengthMm / 2, cogY + dy - container.innerWidthMm / 2);
+    return newEcc < oldEcc ? shifted : items;
+  };
+
+  const computeEcc = (items: Placement3D[]) => {
+    if (items.length === 0 || totalCargoKg <= 0) return 0;
+    let mx = 0;
+    let my = 0;
+    for (const p of items) {
+      mx += p.grossWeightKg * (p.posXMm + p.sizeXMm / 2);
+      my += p.grossWeightKg * (p.posYMm + p.sizeYMm / 2);
+    }
+    return Math.hypot(mx / totalCargoKg - container.innerLengthMm / 2, my / totalCargoKg - container.innerWidthMm / 2);
+  };
+
+  let balancedPlaced = centerRigid(placed);
+  if (placed.length >= 2 && totalCargoKg > 0) {
+    interface XSlice {
+      minX: number;
+      maxX: number;
+      width: number;
+      totalWeight: number;
+      hasHazmat: boolean;
+      items: Placement3D[];
+    }
+    const byX = [...placed].sort((a, b) => a.posXMm - b.posXMm);
+    const slices: XSlice[] = [];
+    for (const item of byX) {
+      const itemMaxX = item.posXMm + item.sizeXMm;
+      const last = slices[slices.length - 1];
+      if (last && item.posXMm < last.maxX) {
+        last.maxX = Math.max(last.maxX, itemMaxX);
+        last.width = last.maxX - last.minX;
+        last.totalWeight += item.grossWeightKg;
+        last.hasHazmat = last.hasHazmat || item.isHazmat;
+        last.items.push(item);
+      } else {
+        slices.push({
+          minX: item.posXMm,
+          maxX: itemMaxX,
+          width: item.sizeXMm,
+          totalWeight: item.grossWeightKg,
+          hasHazmat: item.isHazmat,
+          items: [item],
+        });
+      }
+    }
+
+    if (slices.length >= 2) {
+      const movable = hasMixedCargo ? slices.filter((s) => !s.hasHazmat) : slices;
+      const fixedDoor = hasMixedCargo ? slices.filter((s) => s.hasHazmat) : [];
+      const totalSliceWidth = slices.reduce((sum, s) => sum + s.width, 0);
+      const sliceGap = totalSliceWidth + Math.max(0, slices.length - 1) * gap <= effLen ? gap : 0;
+
+      const layoutSlices = (seqSlices: XSlice[]): Placement3D[] => {
+        const laidOut: Placement3D[] = [];
+        let curX = 0;
+        for (const s of seqSlices) {
+          const shiftX = curX - s.minX;
+          for (const it of s.items) {
+            laidOut.push({ ...it, posXMm: it.posXMm + shiftX });
+          }
+          curX += s.width + sliceGap;
+        }
+        return laidOut;
+      };
+
+      const scoreSeqX = (seqSlices: XSlice[]): number => {
+        const laidOut = layoutSlices(seqSlices);
+        let minX = Infinity;
+        let maxX = -Infinity;
+        let mx = 0;
+        for (const p of laidOut) {
+          minX = Math.min(minX, p.posXMm);
+          maxX = Math.max(maxX, p.posXMm + p.sizeXMm);
+          mx += p.grossWeightKg * (p.posXMm + p.sizeXMm / 2);
+        }
+        const cogX = mx / totalCargoKg;
+        const dx = Math.round(Math.max(-minX, Math.min(effLen - maxX, container.innerLengthMm / 2 - cogX)));
+        return Math.abs(cogX + dx - container.innerLengthMm / 2);
+      };
+
+      let ordered = movable;
+      if (movable.length >= 2) {
+        const byWeight = [...movable].sort((a, b) => b.totalWeight - a.totalWeight);
+        ordered = [byWeight[0]];
+        for (const s of byWeight.slice(1)) {
+          const frontScore = scoreSeqX([s, ...ordered, ...fixedDoor]);
+          const backScore = scoreSeqX([...ordered, s, ...fixedDoor]);
+          ordered = frontScore < backScore ? [s, ...ordered] : [...ordered, s];
+        }
+      }
+
+      const candidate = centerRigid(layoutSlices([...ordered, ...fixedDoor]));
+      const doorZoneStartMm = container.innerLengthMm * 0.55;
+      const withinBounds = candidate.every(
+        (p) => p.posXMm >= 0 && p.posXMm + p.sizeXMm <= effLen && p.posYMm >= 0 && p.posYMm + p.sizeYMm <= effW,
+      );
+      const hazmatOk =
+        !hasMixedCargo || candidate.every((p) => !p.isHazmat || p.posXMm + p.sizeXMm >= doorZoneStartMm);
+      const validMoves =
+        withinBounds &&
+        hazmatOk &&
+        candidate.every((p) => validateUnitMove(p, candidate, container, rule, repack, opts.crossPalletSupport).ok);
+      if (validMoves) {
+        const oldFloorPeak = computePeakRunningFloorLoadKgPerM(balancedPlaced, container.innerLengthMm);
+        const newFloorPeak = computePeakRunningFloorLoadKgPerM(candidate, container.innerLengthMm);
+        if (
+          newFloorPeak <= Math.max(container.unitLengthLoadKgPerM, oldFloorPeak) + WEIGHT_CMP_EPSILON &&
+          computeEcc(candidate) < computeEcc(balancedPlaced)
+        ) {
+          balancedPlaced = candidate;
+        }
+      }
+    }
+  }
+
   // Step 9: Assign physical loading sequence (inside -> out, bottom -> up, heavy -> light)
-  const sequenced = [...placed].sort(
+  const sequenced = [...balancedPlaced].sort(
     (a, b) => a.posXMm - b.posXMm || a.posZMm - b.posZMm || a.posYMm - b.posYMm || b.grossWeightKg - a.grossWeightKg,
   );
   sequenced.forEach((p, idx) => {
@@ -783,6 +970,20 @@ export function solveBatch3Candidates(params: {
 }): LoadingPlanCandidate[] {
   const { taskNo, orders, units, containers, strategy, rule, repack, destRules } = params;
   const primaryOrder = orders[0];
+  const orderMap = new Map(orders.map((o) => [o.id, o]));
+
+  const orderAllowsCoLoad = (orderId: string, ctnCode: string): boolean => {
+    const ord = orderMap.get(orderId);
+    if (!ord) return true;
+    const r = resolveOceanDestRuleForContainer({
+      containerCode: ctnCode,
+      destRules,
+      orders: [ord],
+      fallbackDestCountry: ord.destCountry,
+      fallbackShippingLine: ord.shippingLine,
+    });
+    return r ? r.allowCoLoad : true;
+  };
 
   const availContainers =
     strategy.allowedContainerCodes.length > 0
@@ -851,19 +1052,33 @@ export function solveBatch3Candidates(params: {
         chosenCtn = findContainer(preferOrder[1]);
       }
 
-      // If FORBID hazmat, restrict pool for this container
-      let pool = remaining;
-      if (strategy.hazmatMixMode === 'FORBID') {
-        const firstIsHaz = remaining[0].isHazmat;
-        pool = remaining.filter((u) => u.isHazmat === firstIsHaz);
-      }
+      const filterPoolForContainer = (basePool: LoadingUnit[], ctnCode: string): LoadingUnit[] => {
+        let filtered = basePool;
+        if (strategy.hazmatMixMode === 'FORBID') {
+          const firstIsHaz = filtered[0].isHazmat;
+          filtered = filtered.filter((u) => u.isHazmat === firstIsHaz);
+        }
+        const leadOrderId = filtered[0]?.orderId;
+        if (leadOrderId) {
+          if (!strategy.allowOrderMerge || !orderAllowsCoLoad(leadOrderId, ctnCode)) {
+            filtered = filtered.filter((u) => u.orderId === leadOrderId);
+          } else {
+            filtered = filtered.filter(
+              (u) => u.orderId === leadOrderId || orderAllowsCoLoad(u.orderId, ctnCode),
+            );
+          }
+        }
+        return filtered;
+      };
 
+      const pool = filterPoolForContainer(remaining, chosenCtn.code);
       const packRes = packUnitsIntoSingleContainer(pool, chosenCtn, rule, repack, opts);
       if (packRes.placements.length === 0) {
         // Fallback try largest container if smaller couldn't fit a single item
         const largest = [...availContainers].sort((a, b) => b.volumeM3 - a.volumeM3)[0];
         if (largest && largest.code !== chosenCtn.code) {
-          const retry = packUnitsIntoSingleContainer(pool, largest, rule, repack, opts);
+          const retryPool = filterPoolForContainer(remaining, largest.code);
+          const retry = packUnitsIntoSingleContainer(retryPool, largest, rule, repack, opts);
           if (retry.placements.length > 0) {
             chosenCtn = largest;
             packRes.placements = retry.placements;
@@ -897,11 +1112,13 @@ export function solveBatch3Candidates(params: {
         addTrace(8, null, '海运防晃加固预警', evalRes.checks.braceSuggestions[0], 'WARN', seq);
       }
 
+      const ctnOrderIds = Array.from(new Set(packRes.placements.map((p) => p.orderId)));
+      const ctnOrderNos = Array.from(new Set(packRes.placements.map((p) => p.orderNo)));
       solvedContainers.push({
         id: `${taskNo}-S${idx}-C${seq}`,
         planId: `${taskNo}-P${idx}`,
-        orderId: orders.length === 1 ? primaryOrder.id : null,
-        orderNo: orders.length === 1 ? primaryOrder.orderNo : orders.map((o) => o.orderNo).join('+'),
+        orderId: ctnOrderIds.length === 1 ? ctnOrderIds[0] : null,
+        orderNo: ctnOrderNos.join('+'),
         virtualCtnNo: null,
         containerSeq: seq,
         containerCode: chosenCtn.code,

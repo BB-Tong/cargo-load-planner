@@ -1007,7 +1007,7 @@ describe('plans solver worker, 3D revalidation, versioning, rollback & RBAC', ()
           containerCode: '40HQ',
           orderId: readyOrder.id,
           orderNo: readyOrder.orderNo,
-          placements: [{ ...thPlacement, posXMm: 0, posYMm: 0, posZMm: 0, loadStepNo: 1 }],
+          placements: [{ ...thPlacement, posXMm: 5200, posYMm: 600, posZMm: 0, loadStepNo: 1 }],
         },
         {
           ...plan.containers[1],
@@ -1015,7 +1015,7 @@ describe('plans solver worker, 3D revalidation, versioning, rollback & RBAC', ()
           containerCode: '20GP',
           orderId: aionItOrder.id,
           orderNo: aionItOrder.orderNo,
-          placements: [{ ...itPlacement, posXMm: 0, posYMm: 0, posZMm: 0, loadStepNo: 1 }],
+          placements: [{ ...itPlacement, posXMm: 2200, posYMm: 600, posZMm: 0, loadStepNo: 1 }],
         },
       ];
 
@@ -1118,10 +1118,10 @@ describe('plans solver worker, 3D revalidation, versioning, rollback & RBAC', ()
       const axlePlacements = thUnitsForAxle.map((u, idx) => {
         u.length_mm = 2000;
         u.width_mm = 1100;
-        u.gross_weight_kg = 4200; // 2*4200/2m = 4200 kg/m <= 4500, total 25200kg + 3940 + 61 = 29201 <= 29500
+        u.gross_weight_kg = 4275; // 2*4275/2m = 4275 kg/m <= 4500, total 25650kg <= 26730, VGM 29461 <= 29500
         u.allow_yaw_90 = false;
-        const rowX = 5600 + Math.floor(idx / 2) * 2100;
-        const rowY = (idx % 2) * 1150;
+        const rowX = 3416 + Math.floor(idx / 2) * 2100; // centered around 6516 mm (eccentricity 500 mm <= 600 mm)
+        const rowY = 66 + (idx % 2) * 1120;
         return {
           ...thPlacement,
           unitId: u.id,
@@ -1137,7 +1137,7 @@ describe('plans solver worker, 3D revalidation, versioning, rollback & RBAC', ()
           sizeYMm: 1100,
           sizeZMm: u.height_mm,
           rotated90: false,
-          grossWeightKg: 4200,
+          grossWeightKg: 4275,
           bearingLevel: u.bearing_level,
           isHazmat: u.is_hazmat,
           loadStepNo: idx + 1,
@@ -1146,6 +1146,7 @@ describe('plans solver worker, 3D revalidation, versioning, rollback & RBAC', ()
       const thRearContainers: SolvedContainer[] = [
         {
           ...customContainers[0],
+          containerCode: '40GP',
           placements: axlePlacements,
         },
       ];
@@ -1578,8 +1579,8 @@ describe('plans solver worker, 3D revalidation, versioning, rollback & RBAC', ()
           placements: [
             {
               ...basePlacement,
-              posXMm: 100,
-              posYMm: 500,
+              posXMm: 2500,
+              posYMm: 676,
               posZMm: 0,
               sizeXMm: 1000,
               sizeYMm: 1000,
@@ -1680,6 +1681,147 @@ describe('plans solver worker, 3D revalidation, versioning, rollback & RBAC', ()
         payload: { expectedVersion: v3Plan.version },
       });
       expect(payloadExactSelect.statusCode).toBe(200);
+    } finally {
+      await app.close();
+    }
+  }, 20_000);
+
+  it('blocks allowCoLoad and maxCogEccentricMm violations on draft save and select while allowing compliant layouts (R2-P0-3)', async () => {
+    const env = loadEnv({ NODE_ENV: 'test' });
+    const { pool, oceanRules, units, readyOrder, aionItOrder } = createPlansTestPool(users);
+    const runner: PackingRunner = createWorkerPackingRunner();
+    const app = await buildApp({ env, pool, logger: false, packingRunner: runner });
+
+    try {
+      const plannerToken = await signAccessToken(
+        { sub: plannerId, orgId, role: 'LOAD_PLANNER', username: 'planner_aion' },
+        env.JWT_SECRET,
+      );
+
+      // 1. Initial solve on TH (allowCoLoad=false) + IT (allowCoLoad=false) separates orders per container
+      const solveRes = await app.inject({
+        method: 'POST',
+        url: '/api/v1/plans/solve',
+        headers: { authorization: `Bearer ${plannerToken}` },
+        payload: { orderIds: [readyOrder.id, aionItOrder.id], strategy: DEFAULT_STRATEGY },
+      });
+      expect(solveRes.statusCode).toBe(201);
+      const plan = (solveRes.json().plans as LoadingPlanCandidate[])[0];
+      expect(plan.containers.length).toBeGreaterThanOrEqual(2);
+      for (const c of plan.containers) {
+        expect(new Set(c.placements.map((p) => p.orderId)).size).toBe(1);
+      }
+
+      const thPlacement = plan.containers.flatMap((c) => c.placements).find((p) => p.orderId === readyOrder.id)!;
+      const itPlacement = plan.containers.flatMap((c) => c.placements).find((p) => p.orderId === aionItOrder.id)!;
+      const thUnit = units.find((u) => u.id === thPlacement.unitId)!;
+      const itUnit = units.find((u) => u.id === itPlacement.unitId)!;
+      for (const u of [thUnit, itUnit]) {
+        u.length_mm = 1000;
+        u.width_mm = 1000;
+        u.height_mm = 900;
+        u.gross_weight_kg = 1000;
+        u.allow_yaw_90 = false;
+        u.is_hazmat = false;
+      }
+
+      // 2. Co-loading TH + IT in one container fails draft save with 422 CO_LOAD
+      const coLoadDraftRes = await app.inject({
+        method: 'PUT',
+        url: `/api/v1/plans/${plan.id}/draft`,
+        headers: { authorization: `Bearer ${plannerToken}` },
+        payload: {
+          containers: [
+            {
+              ...plan.containers[0],
+              containerSeq: 1,
+              containerCode: '20GP',
+              status: 'WAIT_OP',
+              placements: [
+                { ...thPlacement, posXMm: 1800, posYMm: 676, posZMm: 0, sizeXMm: 1000, sizeYMm: 1000, sizeZMm: 900, loadStepNo: 1 },
+                { ...itPlacement, posXMm: 3098, posYMm: 676, posZMm: 0, sizeXMm: 1000, sizeYMm: 1000, sizeZMm: 900, loadStepNo: 2 },
+              ],
+            },
+          ],
+          expectedVersion: plan.version,
+        },
+      });
+      expect(coLoadDraftRes.statusCode).toBe(422);
+      expect(coLoadDraftRes.json().error.code).toBe('HARD_CONSTRAINT_FAILED');
+      expect(
+        (coLoadDraftRes.json().error.details.failures as Array<{ code: string }>).map((f) => f.code),
+      ).toContain('CO_LOAD');
+
+      // 3. Separate containers: IT unit placed at 501 mm eccentricity on 20GP (maxCogEccentricMm = 500) -> draft 422 COG_ECCENTRIC
+      const buildSeparate = (itPosXMm: number): SolvedContainer[] => [
+        {
+          ...plan.containers[0],
+          containerSeq: 1,
+          containerCode: '20GP',
+          status: 'WAIT_OP',
+          orderId: readyOrder.id,
+          orderNo: readyOrder.orderNo,
+          placements: [
+            { ...thPlacement, posXMm: 2449, posYMm: 676, posZMm: 0, sizeXMm: 1000, sizeYMm: 1000, sizeZMm: 900, loadStepNo: 1 },
+          ],
+        },
+        {
+          ...plan.containers[1],
+          containerSeq: 2,
+          containerCode: '20GP',
+          status: 'WAIT_OP',
+          orderId: aionItOrder.id,
+          orderNo: aionItOrder.orderNo,
+          placements: [
+            { ...itPlacement, posXMm: itPosXMm, posYMm: 676, posZMm: 0, sizeXMm: 1000, sizeYMm: 1000, sizeZMm: 900, loadStepNo: 1 },
+          ],
+        },
+      ];
+
+      const overEccDraft = await app.inject({
+        method: 'PUT',
+        url: `/api/v1/plans/${plan.id}/draft`,
+        headers: { authorization: `Bearer ${plannerToken}` },
+        payload: { containers: buildSeparate(2950), expectedVersion: plan.version },
+      });
+      expect(overEccDraft.statusCode).toBe(422);
+      expect(overEccDraft.json().error.code).toBe('HARD_CONSTRAINT_FAILED');
+      expect(
+        (overEccDraft.json().error.details.failures as Array<{ code: string }>).map((f) => f.code),
+      ).toEqual(['COG_ECCENTRIC']);
+
+      // 4. Exact 500 mm eccentricity passes draft save (200), then tightening IT rule to 400 mm blocks select (422)
+      const exactEccDraft = await app.inject({
+        method: 'PUT',
+        url: `/api/v1/plans/${plan.id}/draft`,
+        headers: { authorization: `Bearer ${plannerToken}` },
+        payload: { containers: buildSeparate(2949), expectedVersion: plan.version },
+      });
+      expect(exactEccDraft.statusCode).toBe(200);
+      const v2Plan = exactEccDraft.json().plan as LoadingPlanCandidate;
+
+      const itRule = oceanRules.find((r) => r.destCountry === 'IT')!;
+      itRule.maxCogEccentricMm = 400;
+      const tightenedSelect = await app.inject({
+        method: 'POST',
+        url: `/api/v1/plans/${plan.id}/select`,
+        headers: { authorization: `Bearer ${plannerToken}` },
+        payload: { expectedVersion: v2Plan.version },
+      });
+      expect(tightenedSelect.statusCode).toBe(422);
+      expect(tightenedSelect.json().error.code).toBe('HARD_CONSTRAINT_FAILED');
+      expect(
+        (tightenedSelect.json().error.details.failures as Array<{ code: string }>).map((f) => f.code),
+      ).toEqual(['COG_ECCENTRIC']);
+
+      itRule.maxCogEccentricMm = 500;
+      const compliantSelect = await app.inject({
+        method: 'POST',
+        url: `/api/v1/plans/${plan.id}/select`,
+        headers: { authorization: `Bearer ${plannerToken}` },
+        payload: { expectedVersion: v2Plan.version },
+      });
+      expect(compliantSelect.statusCode).toBe(200);
     } finally {
       await app.close();
     }
