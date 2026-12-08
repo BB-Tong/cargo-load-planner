@@ -83,13 +83,24 @@ describe('PostgreSQL RLS schema, deployment suite & tenant tx guards', () => {
     expect(compose).toContain('POSTGRES_ADMIN_USER');
     expect(compose).toContain('POSTGRES_ADMIN_PASSWORD');
     expect(compose).not.toContain('DATABASE_URL: postgres://${');
+    expect(compose).toContain('COOKIE_SECURE: ${COOKIE_SECURE:-true}');
+    expect(compose).toContain('${WEB_HTTPS_PORT:-8443}:443');
+    expect(compose).toContain('127.0.0.1:${WEB_HTTP_PORT:-8080}:80');
+    expect(compose).toContain('/etc/nginx/certs:ro');
     expect(compose).toContain('service_healthy');
     expect(compose).not.toContain('Admin@123456');
     expect(compose).not.toContain('smartpack_app_change_me');
     expect(compose).not.toContain('change_me_admin_password');
 
+    expect(nginxConf).toContain('listen 443 ssl;');
+    expect(nginxConf).toContain('/etc/nginx/certs/tls.crt;');
+    expect(nginxConf).toContain('/etc/nginx/certs/tls.key;');
+    expect(nginxConf).toContain('location = /healthz');
+    expect(nginxConf).toContain('return 426');
+    expect(nginxConf).toContain('HTTPS_REQUIRED');
     expect(nginxConf).toContain('location /api/');
     expect(nginxConf).toContain('proxy_pass http://api:3001;');
+    expect(nginxConf).toContain('proxy_set_header X-Forwarded-Proto https;');
     expect(nginxConf).toContain('client_max_body_size 25m;');
 
     expect(dockerfileApi).toContain('COPY --from=builder /app/dist-server ./dist-server');
@@ -101,6 +112,8 @@ describe('PostgreSQL RLS schema, deployment suite & tenant tx guards', () => {
     expect(dockerfileWeb).toContain('nginx:');
 
     expect(envExample).toContain('POSTGRES_APP_USER=smartpack_app');
+    expect(envExample).toContain('COOKIE_SECURE=true');
+    expect(envExample).toContain('WEB_HTTPS_PORT=8443');
     expect(envExample).toContain('JWT_SECRET=');
     expect(envExample).not.toContain('Admin@123456');
 
@@ -108,6 +121,9 @@ describe('PostgreSQL RLS schema, deployment suite & tenant tx guards', () => {
     expect(deploySh).toContain('POSTGRES_APP_PASSWORD');
     expect(deploySh).toContain('DEFAULT_ADMIN_PASSWORD');
     expect(deploySh).toContain('JWT_SECRET');
+    expect(deploySh).toContain('COOKIE_SECURE');
+    expect(deploySh).toContain('tls.crt');
+    expect(deploySh).toContain('https://');
 
     expect(gitignore).toMatch(/^release\/$/m);
     expect(gitignore).toMatch(/^\.env$/m);

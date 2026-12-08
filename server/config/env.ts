@@ -177,6 +177,14 @@ export function loadEnv(raw: Record<string, string | undefined> = process.env): 
               'Production environment requires DATABASE_ADMIN_URL with non-default database credentials.',
           });
         }
+        if (!val.COOKIE_SECURE) {
+          ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            path: ['COOKIE_SECURE'],
+            message:
+              'Production environment requires COOKIE_SECURE=true (HTTPS TLS entry).',
+          });
+        }
       } else if (
         val.DEFAULT_ADMIN_PASSWORD !== undefined &&
         val.DEFAULT_ADMIN_PASSWORD.length < 8

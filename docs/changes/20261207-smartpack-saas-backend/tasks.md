@@ -364,7 +364,7 @@
 ---
 
 #### `R2-P0-10`：生产 HTTPS 登录与 `Secure` Cookie（复审 P0 #7）
-- [ ] **状态**：待执行
+- [x] **状态**：已完成
 - **允许改动文件**：`deploy/{docker-compose.yml,nginx.conf,deploy.sh,.env.example}`、`server/auth/jwt.ts`、`server/config/env.ts` + 对应单测
 - **禁止触碰**：业务路由 `server/routes/{orders,plans}.ts`、前端 `src/`
 - **完成标准**：落实生产 TLS 入口及 `Secure` 会话 Cookie。若由外部代理终止 TLS，限制内部 HTTP 端口的可达范围。通过生产入口实际登录、刷新并检查两类 Cookie 的属性，确认明文入口无法提交凭据且容器内部健康探针可用。

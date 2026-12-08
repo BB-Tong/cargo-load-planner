@@ -1,7 +1,10 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import cookie from '@fastify/cookie';
+import Fastify from 'fastify';
 import { describe, expect, it } from 'vitest';
 import { buildApp } from './app';
+import { setAuthCookies } from './auth/jwt';
 import { buildPostgresUrl, loadEnv } from './config/env';
 import { withTenantTx, type DbClient, type DbPool } from './db/pool';
 import { runInitialSeed } from './db/seed';
@@ -169,6 +172,57 @@ describe('Slice 1 server foundation', () => {
         POSTGRES_APP_PASSWORD: 'smartpack_app_change_me',
       }),
     ).toThrow(/DATABASE_URL/);
+  });
+
+  it('rejects COOKIE_SECURE=false in production and emits HttpOnly Secure SameSite=Lax cookies (R2-P0-10)', async () => {
+    expect(() =>
+      loadEnv({
+        NODE_ENV: 'production',
+        JWT_SECRET: 'a-very-strong-production-secret-key-at-least-32-chars',
+        DATABASE_URL: 'postgres://smartpack_app:StrongDbPass2026@db:5432/smartpack',
+        DEFAULT_ADMIN_PASSWORD: 'ProdInit#9xK2mQ7v',
+        COOKIE_SECURE: 'false',
+      }),
+    ).toThrow(/COOKIE_SECURE/);
+
+    const prodEnv = loadEnv({
+      NODE_ENV: 'production',
+      JWT_SECRET: 'a-very-strong-production-secret-key-at-least-32-chars',
+      DATABASE_URL: 'postgres://smartpack_app:StrongDbPass2026@db:5432/smartpack',
+      DEFAULT_ADMIN_PASSWORD: 'ProdInit#9xK2mQ7v',
+    });
+    expect(prodEnv.COOKIE_SECURE).toBe(true);
+
+    const fastify = Fastify({ logger: false });
+    await fastify.register(cookie);
+    fastify.get('/test-cookies', async (_req, reply) => {
+      setAuthCookies(reply, prodEnv, 'access.jwt.token', 'refresh.opaque.token');
+      return { ok: true };
+    });
+
+    try {
+      const res = await fastify.inject({ method: 'GET', url: '/test-cookies' });
+      expect(res.statusCode).toBe(200);
+      const setCookieHeaders = res.headers['set-cookie'];
+      const cookies = Array.isArray(setCookieHeaders)
+        ? setCookieHeaders
+        : setCookieHeaders
+          ? [setCookieHeaders]
+          : [];
+      expect(cookies).toHaveLength(2);
+      const accessHeader = cookies.find((c) => c.startsWith('sp_access_token='));
+      const refreshHeader = cookies.find((c) => c.startsWith('sp_refresh_token='));
+      expect(accessHeader).toBeDefined();
+      expect(refreshHeader).toBeDefined();
+      for (const h of [accessHeader!, refreshHeader!]) {
+        expect(h).toContain('HttpOnly');
+        expect(h).toContain('Secure');
+        expect(h).toContain('SameSite=Lax');
+        expect(h).toContain('Path=/api');
+      }
+    } finally {
+      await fastify.close();
+    }
   });
 
   it('runInitialSeed refuses default or placeholder admin password in production before inserting admin', async () => {

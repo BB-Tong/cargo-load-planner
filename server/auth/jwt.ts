@@ -54,18 +54,22 @@ export async function verifyAccessToken(token: string, secret: string): Promise<
   };
 }
 
+function buildCookieBaseOpts(env: Pick<AppEnv, 'NODE_ENV' | 'COOKIE_SECURE'>) {
+  return {
+    httpOnly: true,
+    sameSite: 'lax' as const,
+    secure: env.NODE_ENV === 'production' ? true : env.COOKIE_SECURE,
+    path: '/api',
+  };
+}
+
 export function setAuthCookies(
   reply: FastifyReply,
   env: AppEnv,
   accessToken: string,
   refreshToken: string,
 ): void {
-  const baseOpts = {
-    httpOnly: true,
-    sameSite: 'lax' as const,
-    secure: env.COOKIE_SECURE,
-    path: '/api',
-  };
+  const baseOpts = buildCookieBaseOpts(env);
   reply.setCookie(ACCESS_COOKIE, accessToken, {
     ...baseOpts,
     maxAge: ACCESS_TTL_SEC,
@@ -77,21 +81,11 @@ export function setAuthCookies(
 }
 
 export function clearAccessCookie(reply: FastifyReply, env: AppEnv): void {
-  reply.clearCookie(ACCESS_COOKIE, {
-    httpOnly: true,
-    sameSite: 'lax' as const,
-    secure: env.COOKIE_SECURE,
-    path: '/api',
-  });
+  reply.clearCookie(ACCESS_COOKIE, buildCookieBaseOpts(env));
 }
 
 export function clearAuthCookies(reply: FastifyReply, env: AppEnv): void {
-  const baseOpts = {
-    httpOnly: true,
-    sameSite: 'lax' as const,
-    secure: env.COOKIE_SECURE,
-    path: '/api',
-  };
+  const baseOpts = buildCookieBaseOpts(env);
   reply.clearCookie(ACCESS_COOKIE, baseOpts);
   reply.clearCookie(REFRESH_COOKIE, baseOpts);
 }

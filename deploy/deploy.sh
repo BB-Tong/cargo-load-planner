@@ -110,7 +110,10 @@ if [[ "${#ADMIN_PW_VAL}" -lt 8 ]]; then
   exit 1
 fi
 
-WEB_PORT="$(read_env_var WEB_PORT 8080)"
+WEB_HTTPS_PORT="$(read_env_var WEB_HTTPS_PORT 8443)"
+WEB_HTTP_PORT="$(read_env_var WEB_HTTP_PORT 8080)"
+TLS_CERT_DIR_RAW="$(read_env_var TLS_CERT_DIR "${APP_DIR}/certs")"
+COOKIE_SECURE_VAL="$(read_env_var COOKIE_SECURE true)"
 DEFAULT_ADMIN_USERNAME="$(read_env_var DEFAULT_ADMIN_USERNAME admin)"
 POSTGRES_ADMIN_USER="$(read_env_var POSTGRES_ADMIN_USER smartpack_admin)"
 POSTGRES_APP_USER="$(read_env_var POSTGRES_APP_USER smartpack_app)"
@@ -121,15 +124,42 @@ if [[ "${POSTGRES_APP_USER}" == "${POSTGRES_ADMIN_USER}" ]]; then
   exit 1
 fi
 
+if [[ "${COOKIE_SECURE_VAL}" == "false" ]] || [[ "${COOKIE_SECURE_VAL}" == "0" ]]; then
+  echo "Error: Production deployment requires COOKIE_SECURE=true over HTTPS." >&2
+  exit 1
+fi
+
+if [[ "${TLS_CERT_DIR_RAW}" = /* ]]; then
+  TLS_CERT_HOST_DIR="${TLS_CERT_DIR_RAW}"
+else
+  TLS_CERT_HOST_DIR="${APP_DIR}/${TLS_CERT_DIR_RAW#./}"
+fi
+
+if [[ ! -f "${TLS_CERT_HOST_DIR}/tls.crt" ]] || [[ ! -f "${TLS_CERT_HOST_DIR}/tls.key" ]]; then
+  if ! command -v openssl >/dev/null 2>&1; then
+    echo "Error: TLS certificate files missing in ${TLS_CERT_HOST_DIR} and openssl is unavailable." >&2
+    exit 1
+  fi
+  mkdir -p "${TLS_CERT_HOST_DIR}"
+  openssl req -x509 -nodes -newkey rsa:2048 -days 365 \
+    -keyout "${TLS_CERT_HOST_DIR}/tls.key" \
+    -out "${TLS_CERT_HOST_DIR}/tls.crt" \
+    -subj "/CN=smartpack.local" \
+    -addext "subjectAltName=DNS:localhost,IP:127.0.0.1" >/dev/null 2>&1
+  chmod 600 "${TLS_CERT_HOST_DIR}/tls.key"
+  chmod 644 "${TLS_CERT_HOST_DIR}/tls.crt"
+  echo "Generated self-signed TLS certificate in ${TLS_CERT_HOST_DIR} (replace with CA-signed cert for public domains)."
+fi
+
 echo "Building and starting SmartPack KD full-stack containers..."
 docker compose --env-file "${ENV_FILE}" -f "${COMPOSE_FILE}" up -d --build
 
-echo "Waiting for web & api health checks on http://127.0.0.1:${WEB_PORT}..."
+echo "Waiting for HTTPS web & api health checks on https://127.0.0.1:${WEB_HTTPS_PORT}..."
 READY=0
 if command -v curl >/dev/null 2>&1; then
   for _ in $(seq 1 30); do
-    if curl -fsS "http://127.0.0.1:${WEB_PORT}/healthz" >/dev/null 2>&1 &&
-       curl -fsS "http://127.0.0.1:${WEB_PORT}/api/v1/health" >/dev/null 2>&1; then
+    if curl -fsS "http://127.0.0.1:${WEB_HTTP_PORT}/healthz" >/dev/null 2>&1 &&
+       curl -kfsS "https://127.0.0.1:${WEB_HTTPS_PORT}/api/v1/health" >/dev/null 2>&1; then
       READY=1
       break
     fi
@@ -149,8 +179,8 @@ if [[ "${READY}" -eq 1 ]]; then
 else
   echo "SmartPack KD containers started (health check still warming up or curl unavailable):"
 fi
-echo "  URL:            http://${HOST_IP}:${WEB_PORT}/"
-echo "  API Health:     http://${HOST_IP}:${WEB_PORT}/api/v1/health"
+echo "  URL:            https://${HOST_IP}:${WEB_HTTPS_PORT}/"
+echo "  API Health:     https://${HOST_IP}:${WEB_HTTPS_PORT}/api/v1/health"
 echo "  Initial Admin:  ${DEFAULT_ADMIN_USERNAME} (password stored in ${ENV_FILE}; must be changed on first login)"
 echo ""
 echo "Useful commands:"

@@ -40,8 +40,8 @@ services:
       POSTGRES_ADMIN_USER: ${POSTGRES_ADMIN_USER:-smartpack_admin}
       POSTGRES_ADMIN_PASSWORD: ${POSTGRES_ADMIN_PASSWORD:?POSTGRES_ADMIN_PASSWORD must be set}
       JWT_SECRET: ${JWT_SECRET:?JWT_SECRET must be set}
-      CORS_ORIGIN: ${CORS_ORIGIN:-http://localhost:8080}
-      COOKIE_SECURE: ${COOKIE_SECURE:-false}
+      CORS_ORIGIN: ${CORS_ORIGIN:-https://localhost:8443}
+      COOKIE_SECURE: ${COOKIE_SECURE:-true}
       DEFAULT_ORG_CODE: ${DEFAULT_ORG_CODE:-GAC_DEFAULT}
       DEFAULT_ORG_NAME: ${DEFAULT_ORG_NAME:-默认组织 · SmartPack KD}
       DEFAULT_ADMIN_USERNAME: ${DEFAULT_ADMIN_USERNAME:-admin}
@@ -63,8 +63,11 @@ services:
     depends_on:
       api:
         condition: service_healthy
+    volumes:
+      - ${TLS_CERT_DIR:-./certs}:/etc/nginx/certs:ro
     ports:
-      - "${WEB_PORT:-8080}:80"
+      - "${WEB_HTTPS_PORT:-8443}:443"
+      - "127.0.0.1:${WEB_HTTP_PORT:-8080}:80"
     networks:
       - smartpack-net
 
