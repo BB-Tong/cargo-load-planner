@@ -406,7 +406,7 @@
 ---
 
 #### `R2-P1-4`：并发续期与改密后旧会话失效（复审 P1 #4）
-- [ ] **状态**：待执行
+- [x] **状态**：已完成（`server/auth/jwt.ts` 签发并校验 `ver` 令牌版本；`server/middleware/auth.ts` 校对 `claims.ver === user.version` 使改密前签发的 Access Token 立即失效；`server/routes/auth.ts` 在刷新链路使用 `UPDATE auth_refresh_tokens ... WHERE id = $1 AND revoked_at IS NULL RETURNING id` 原子吊销后才签发后继令牌并在 `change-password` 递增后回传最新 `version`；已通过 `server/routes/auth.test.ts` 与远端 PG 16 实库 `server/routes/auth.concurrency.integration.test.ts` 5 路并发刷新/改密后旧会话拒签测试及全套门禁）
 - **允许改动文件**：`server/routes/{auth.ts,auth.test.ts}`、`server/middleware/auth.ts` + 实库并发续期测试
 - **禁止触碰**：前端 `src/`、`deploy/`
 - **完成标准**：刷新令牌只允许成功吊销旧令牌的事务签发后继。实库并发刷新只产生一个有效后继；改密前签发的 Access Token 在改密后失效，新会话仍可用，并保留已通过的过期续期链路。

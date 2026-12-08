@@ -96,6 +96,7 @@ function createAuthTestPool(orgId: string, initialUsers: StoredUser[]): DbPool {
             allowed_brands: u.allowed_brands,
             user_status: u.status,
             must_change_password: u.must_change_password,
+            user_version: u.version,
           },
         ] as unknown as T[],
         rowCount: 1,
@@ -104,7 +105,7 @@ function createAuthTestPool(orgId: string, initialUsers: StoredUser[]): DbPool {
     if (q.startsWith('UPDATE auth_refresh_tokens SET revoked_at = NOW() WHERE id = $1')) {
       const t = tokens.find((x) => x.id === values[0] && x.revoked_at === null);
       if (t) t.revoked_at = new Date().toISOString();
-      return { rows: [], rowCount: t ? 1 : 0 };
+      return { rows: (t ? [{ id: t.id }] : []) as unknown as T[], rowCount: t ? 1 : 0 };
     }
     if (q.startsWith('UPDATE auth_refresh_tokens SET revoked_at = NOW() WHERE token_hash = $1')) {
       const t = tokens.find((x) => x.token_hash === values[0] && x.revoked_at === null);
@@ -128,7 +129,7 @@ function createAuthTestPool(orgId: string, initialUsers: StoredUser[]): DbPool {
         u.must_change_password = false;
         u.version += 1;
       }
-      return { rows: [], rowCount: u ? 1 : 0 };
+      return { rows: (u ? [{ version: u.version }] : []) as unknown as T[], rowCount: u ? 1 : 0 };
     }
     if (q.startsWith('INSERT INTO audit_logs')) {
       audits.push({ action: values[3], summary: values[6] });
@@ -474,6 +475,89 @@ describe('auth routes & scrypt password security', () => {
       });
       expect(retryRes.statusCode).toBe(200);
       expect(Array.isArray(retryRes.json().users)).toBe(true);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('revokes pre-change-password access tokens immediately after change-password while keeping the new session active (R2-P1-4)', async () => {
+    const orgId = '11111111-1111-4111-8111-111111111111';
+    const userId = '22222222-2222-4222-8222-222222222222';
+    const env = loadEnv({ NODE_ENV: 'test' });
+    const pwHash = await hashPassword('OldPass#2026');
+    const pool = createAuthTestPool(orgId, [
+      {
+        id: userId,
+        organization_id: orgId,
+        username: 'planner1',
+        display_name: 'Plan User',
+        password_hash: pwHash,
+        role_code: 'LOAD_PLANNER',
+        allowed_brands: ['GAC_AION'],
+        status: 'ACTIVE',
+        must_change_password: false,
+        last_login_at: null,
+        version: 1,
+        created_at: new Date().toISOString(),
+        updated_at: new Date().toISOString(),
+      },
+    ]);
+    const app = await buildApp({ env, pool, logger: false });
+
+    try {
+      const loginRes = await app.inject({
+        method: 'POST',
+        url: '/api/v1/auth/login',
+        payload: { username: 'planner1', password: 'OldPass#2026' },
+      });
+      expect(loginRes.statusCode).toBe(200);
+      const oldJar = new Map<string, string>();
+      applySetCookiesToJar(oldJar, loginRes.cookies);
+      const preChangeAccessCookie = `sp_access_token=${oldJar.get('sp_access_token')}`;
+
+      // Old access token works before password change
+      const beforeMe = await app.inject({
+        method: 'GET',
+        url: '/api/v1/auth/me',
+        headers: { cookie: preChangeAccessCookie },
+      });
+      expect(beforeMe.statusCode).toBe(200);
+
+      // Change password -> bumps user.version from 1 to 2 and issues new tokens
+      const changeRes = await app.inject({
+        method: 'POST',
+        url: '/api/v1/auth/change-password',
+        headers: { cookie: serializeCookieJar(oldJar) },
+        payload: { currentPassword: 'OldPass#2026', newPassword: 'NewPass#2026' },
+      });
+      expect(changeRes.statusCode).toBe(200);
+
+      // Stale pre-change access token must be rejected with 401 TOKEN_INVALID
+      const staleMe = await app.inject({
+        method: 'GET',
+        url: '/api/v1/auth/me',
+        headers: { cookie: preChangeAccessCookie },
+      });
+      expect(staleMe.statusCode).toBe(401);
+      expect(staleMe.json().error.code).toBe('TOKEN_INVALID');
+
+      // New access & refresh cookies from change-password response succeed
+      const newJar = new Map<string, string>();
+      applySetCookiesToJar(newJar, changeRes.cookies);
+      const freshMe = await app.inject({
+        method: 'GET',
+        url: '/api/v1/auth/me',
+        headers: { cookie: serializeCookieJar(newJar) },
+      });
+      expect(freshMe.statusCode).toBe(200);
+      expect(freshMe.json().user.username).toBe('planner1');
+
+      const refreshRes = await app.inject({
+        method: 'POST',
+        url: '/api/v1/auth/refresh',
+        headers: { cookie: serializeCookieJar(newJar) },
+      });
+      expect(refreshRes.statusCode).toBe(200);
     } finally {
       await app.close();
     }

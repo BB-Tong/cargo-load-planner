@@ -17,6 +17,7 @@ export interface AccessTokenClaims {
   orgId: string;
   role: AppRoleCode;
   username: string;
+  ver?: number;
 }
 
 const textEncoder = new TextEncoder();
@@ -26,6 +27,7 @@ export async function signAccessToken(claims: AccessTokenClaims, secret: string)
     orgId: claims.orgId,
     role: claims.role,
     username: claims.username,
+    ...(claims.ver !== undefined ? { ver: claims.ver } : {}),
   })
     .setProtectedHeader({ alg: 'HS256' })
     .setSubject(claims.sub)
@@ -51,6 +53,7 @@ export async function verifyAccessToken(token: string, secret: string): Promise<
     orgId: payload.orgId,
     role: payload.role as AppRoleCode,
     username: payload.username,
+    ver: typeof payload.ver === 'number' && Number.isInteger(payload.ver) ? payload.ver : undefined,
   };
 }
 

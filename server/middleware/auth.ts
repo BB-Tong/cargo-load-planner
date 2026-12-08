@@ -50,6 +50,7 @@ export interface UserRow {
   allowed_brands: string[];
   status: 'ACTIVE' | 'DISABLED';
   must_change_password: boolean;
+  version?: number;
 }
 
 export interface AuthGuards {
@@ -111,7 +112,7 @@ export function createAuthGuards(env: AppEnv, pool: DbPool): AuthGuards {
 
     const user = await withTenantTx(pool, claims.orgId, async (client) => {
       const res = await client.query<UserRow>(
-        `SELECT id, organization_id, username, display_name, role_code, allowed_brands, status, must_change_password
+        `SELECT id, organization_id, username, display_name, role_code, allowed_brands, status, must_change_password, version
          FROM users
          WHERE id = $1 AND organization_id = $2`,
         [claims.sub, claims.orgId],
@@ -122,6 +123,15 @@ export function createAuthGuards(env: AppEnv, pool: DbPool): AuthGuards {
     if (!user || user.status !== 'ACTIVE') {
       clearAuthCookies(reply, env);
       throw new AppHttpError(401, 'USER_DISABLED_OR_MISSING', '账号不存在或已被禁用');
+    }
+
+    if (
+      claims.ver !== undefined &&
+      typeof user.version === 'number' &&
+      claims.ver !== user.version
+    ) {
+      clearAuthCookies(reply, env);
+      throw new AppHttpError(401, 'TOKEN_INVALID', '登录态已失效或过期，请重新登录');
     }
 
     req.auth = {

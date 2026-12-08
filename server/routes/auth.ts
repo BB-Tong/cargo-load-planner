@@ -46,6 +46,7 @@ interface FullUserRow {
   allowed_brands: string[];
   status: 'ACTIVE' | 'DISABLED';
   must_change_password: boolean;
+  version?: number;
 }
 
 function toAuthContext(row: FullUserRow): AuthContext {
@@ -95,7 +96,7 @@ export function registerAuthRoutes(
       const authResult = await withTenantTx(pool, org.id, async (client) => {
         const userRes = await client.query<FullUserRow>(
           `SELECT id, organization_id, username, display_name, password_hash,
-                  role_code, allowed_brands, status, must_change_password
+                  role_code, allowed_brands, status, must_change_password, version
            FROM users
            WHERE organization_id = $1 AND username = $2`,
           [org.id, body.username],
@@ -133,7 +134,7 @@ export function registerAuthRoutes(
           summary: `用户 ${user.username} 登录系统`,
         });
 
-        return { user: toAuthContext(user), rawRefresh };
+        return { user: toAuthContext(user), userVersion: user.version ?? 1, rawRefresh };
       });
 
       if (!authResult) {
@@ -146,6 +147,7 @@ export function registerAuthRoutes(
           orgId: authResult.user.organizationId,
           role: authResult.user.role,
           username: authResult.user.username,
+          ver: authResult.userVersion,
         },
         env.JWT_SECRET,
       );
@@ -181,10 +183,11 @@ export function registerAuthRoutes(
         allowed_brands: string[];
         user_status: 'ACTIVE' | 'DISABLED';
         must_change_password: boolean;
+        user_version?: number;
       }>(
         `SELECT t.id AS token_id, t.user_id, t.revoked_at, t.expires_at,
                 u.username, u.display_name, u.role_code, u.allowed_brands,
-                u.status AS user_status, u.must_change_password
+                u.status AS user_status, u.must_change_password, u.version AS user_version
          FROM auth_refresh_tokens t
          JOIN users u ON u.id = t.user_id
          WHERE t.token_hash = $1 AND t.organization_id = $2`,
@@ -201,10 +204,13 @@ export function registerAuthRoutes(
         return null;
       }
 
-      await client.query(
-        'UPDATE auth_refresh_tokens SET revoked_at = NOW() WHERE id = $1 AND revoked_at IS NULL',
+      const revokeRes = await client.query<{ id: string }>(
+        'UPDATE auth_refresh_tokens SET revoked_at = NOW() WHERE id = $1 AND revoked_at IS NULL RETURNING id',
         [rec.token_id],
       );
+      if (revokeRes.rows.length === 0) {
+        return null;
+      }
 
       const nextRefresh = generateRefreshToken(orgId);
       const nextHash = hashToken(nextRefresh);
@@ -226,7 +232,7 @@ export function registerAuthRoutes(
         mustChangePassword: rec.must_change_password,
       };
 
-      return { user, nextRefresh };
+      return { user, userVersion: rec.user_version ?? 1, nextRefresh };
     });
 
     if (!rotated) {
@@ -240,6 +246,7 @@ export function registerAuthRoutes(
         orgId: rotated.user.organizationId,
         role: rotated.user.role,
         username: rotated.user.username,
+        ver: rotated.userVersion,
       },
       env.JWT_SECRET,
     );
@@ -285,7 +292,7 @@ export function registerAuthRoutes(
       const updated = await withTenantTx(pool, auth.organizationId, async (client) => {
         const userRes = await client.query<FullUserRow>(
           `SELECT id, organization_id, username, display_name, password_hash,
-                  role_code, allowed_brands, status, must_change_password
+                  role_code, allowed_brands, status, must_change_password, version
            FROM users WHERE id = $1 AND organization_id = $2`,
           [auth.userId, auth.organizationId],
         );
@@ -298,12 +305,14 @@ export function registerAuthRoutes(
           throw new AppHttpError(400, 'CURRENT_PASSWORD_WRONG', '当前密码不正确');
         }
 
-        await client.query(
+        const updUserRes = await client.query<{ version: number }>(
           `UPDATE users
            SET password_hash = $1, must_change_password = FALSE, version = version + 1, updated_at = NOW()
-           WHERE id = $2 AND organization_id = $3`,
+           WHERE id = $2 AND organization_id = $3
+           RETURNING version`,
           [nextHash, auth.userId, auth.organizationId],
         );
+        const nextVersion = updUserRes.rows[0]?.version ?? (user.version ?? 1) + 1;
 
         await client.query(
           'UPDATE auth_refresh_tokens SET revoked_at = NOW() WHERE user_id = $1 AND revoked_at IS NULL',
@@ -332,6 +341,7 @@ export function registerAuthRoutes(
 
         return {
           user: { ...auth, mustChangePassword: false },
+          userVersion: nextVersion,
           nextRefresh,
         };
       });
@@ -342,6 +352,7 @@ export function registerAuthRoutes(
           orgId: updated.user.organizationId,
           role: updated.user.role,
           username: updated.user.username,
+          ver: updated.userVersion,
         },
         env.JWT_SECRET,
       );
