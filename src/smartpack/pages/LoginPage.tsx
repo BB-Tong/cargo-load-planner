@@ -49,7 +49,7 @@ export function LoginPage() {
             onClick={() => setLocale(locale === 'zh' ? 'en' : 'zh')}
             className="rounded-lg border border-line bg-canvas px-2.5 py-1 text-xs font-medium text-ink-soft hover:bg-black/5"
           >
-            {locale === 'zh' ? 'EN' : '中文'}
+            {locale === 'zh' ? t('lang.en') : t('lang.zh')}
           </button>
         </div>
 
@@ -112,11 +112,12 @@ export function LoginPage() {
               onClick={() => setShowOrgInput((v) => !v)}
               className="text-[11px] font-medium text-accent-strong hover:underline"
             >
-              {showOrgInput ? '收起组织代码' : '切换指定组织代码（可选）'}
+              {showOrgInput ? t('sp.auth.hideOrgCode') : t('sp.auth.showOrgCode')}
             </button>
             {showOrgInput && (
               <input
                 type="text"
+                aria-label={t('sp.auth.orgCode')}
                 value={orgCode}
                 onChange={(e) => setOrgCode(e.target.value)}
                 placeholder="GAC_DEFAULT"

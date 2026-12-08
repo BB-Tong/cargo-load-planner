@@ -1,3 +1,4 @@
+import { getLocale, t, type Locale, type MessageKey } from '../../i18n';
 import type {
   ActualLoadingRecord,
   AdminUserItem,
@@ -38,6 +39,48 @@ export class ApiError extends Error {
   }
 }
 
+const API_ERROR_KEY_MAP: Partial<Record<string, MessageKey>> = {
+  INVALID_CREDENTIALS: 'sp.api.err.INVALID_CREDENTIALS',
+  UNAUTHORIZED: 'sp.api.err.UNAUTHORIZED',
+  TOKEN_INVALID: 'sp.api.err.TOKEN_INVALID',
+  REFRESH_MISSING: 'sp.api.err.REFRESH_MISSING',
+  REFRESH_INVALID: 'sp.api.err.REFRESH_INVALID',
+  REFRESH_EXPIRED: 'sp.api.err.REFRESH_EXPIRED',
+  USER_DISABLED_OR_MISSING: 'sp.api.err.USER_DISABLED_OR_MISSING',
+  PASSWORD_CHANGE_REQUIRED: 'sp.api.err.PASSWORD_CHANGE_REQUIRED',
+  SAME_PASSWORD: 'sp.api.err.SAME_PASSWORD',
+  CURRENT_PASSWORD_WRONG: 'sp.api.err.CURRENT_PASSWORD_WRONG',
+  FORBIDDEN: 'sp.api.err.FORBIDDEN',
+  FORBIDDEN_BRAND: 'sp.api.err.FORBIDDEN_BRAND',
+  VALIDATION_ERROR: 'sp.api.err.VALIDATION_ERROR',
+  OPTIMISTIC_LOCK_CONFLICT: 'sp.api.err.OPTIMISTIC_LOCK_CONFLICT',
+  PLAN_LOCKED: 'sp.api.err.PLAN_LOCKED',
+  SOLVE_TIMEOUT: 'sp.api.err.SOLVE_TIMEOUT',
+  TOO_MANY_REQUESTS: 'sp.api.err.TOO_MANY_REQUESTS',
+  FST_ERR_RATE_LIMIT: 'sp.api.err.TOO_MANY_REQUESTS',
+  NETWORK_ERROR: 'sp.api.err.NETWORK_ERROR',
+  INTERNAL_ERROR: 'sp.api.err.INTERNAL_ERROR',
+};
+
+export function translateApiError(
+  code: string,
+  status: number,
+  fallbackMessage?: string,
+  locale: Locale = getLocale(),
+): string {
+  const key = API_ERROR_KEY_MAP[code];
+  if (key) {
+    return t(key, undefined, locale);
+  }
+  if (status === 429) {
+    return t('sp.api.err.TOO_MANY_REQUESTS', undefined, locale);
+  }
+  if (fallbackMessage && fallbackMessage.trim()) {
+    return fallbackMessage;
+  }
+  return t('sp.api.err.REQUEST_ERROR', { status }, locale);
+}
+
 let sessionExpiredHandler: ((message: string) => void) | null = null;
 let activeRefreshPromise: Promise<boolean> | null = null;
 
@@ -57,17 +100,18 @@ async function parseErrorResponse(res: Response): Promise<ApiError> {
   try {
     const json = (await res.json()) as { error?: { code?: string; message?: string; details?: unknown } };
     if (json?.error) {
+      const code = json.error.code ?? 'REQUEST_ERROR';
       return new ApiError(
         res.status,
-        json.error.code ?? 'REQUEST_ERROR',
-        json.error.message ?? `请求失败 (${res.status})`,
+        code,
+        translateApiError(code, res.status, json.error.message),
         json.error.details,
       );
     }
   } catch {
     // ignore JSON parse failure
   }
-  return new ApiError(res.status, 'REQUEST_ERROR', `请求失败 (${res.status})`);
+  return new ApiError(res.status, 'REQUEST_ERROR', translateApiError('REQUEST_ERROR', res.status));
 }
 
 async function tryRefreshSession(): Promise<boolean> {
@@ -121,7 +165,7 @@ export async function requestJson<T>(
   try {
     res = await doFetch();
   } catch {
-    throw new ApiError(0, 'NETWORK_ERROR', '网络连接异常，请检查网络或服务状态');
+    throw new ApiError(0, 'NETWORK_ERROR', translateApiError('NETWORK_ERROR', 0));
   }
 
   if (res.status === 401 && !isAuthEndpoint(url)) {

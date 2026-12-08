@@ -30,7 +30,7 @@ export function ChangePasswordModal({
     setLocalErr(null);
     clearError();
     if (newPassword.length < 8) {
-      setLocalErr('新密码长度至少 8 位');
+      setLocalErr(t('sp.auth.passwordTooShort'));
       return;
     }
     if (newPassword !== confirmPassword) {
@@ -44,7 +44,7 @@ export function ChangePasswordModal({
         setCurrentPassword('');
         setNewPassword('');
         setConfirmPassword('');
-        showToast('密码已更新', 'ok');
+        showToast(t('sp.auth.passwordUpdated'), 'ok');
         onClose();
       }
     } finally {
@@ -62,7 +62,7 @@ export function ChangePasswordModal({
         <>
           {!forced && (
             <Button variant="secondary" size="sm" onClick={onClose}>
-              取消
+              {t('common.cancel')}
             </Button>
           )}
           <Button
@@ -71,7 +71,7 @@ export function ChangePasswordModal({
             disabled={submitting}
             onClick={(e) => void handleSubmit(e as unknown as FormEvent)}
           >
-            {submitting ? '提交中...' : '确认修改'}
+            {submitting ? t('sp.auth.submitting') : t('sp.auth.confirmChangePassword')}
           </Button>
         </>
       }

@@ -1,8 +1,12 @@
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createEmptyPlan } from '../data/emptyPlan';
 import { makeSpec } from '../data/seed';
 import { materialDef } from '../domain/materials';
 import { optimise } from '../packing';
+import { ApiError, requestJson } from '../smartpack/api/client';
+import apiClientSource from '../smartpack/api/client.ts?raw';
+import changePasswordModalSource from '../smartpack/components/ChangePasswordModal.tsx?raw';
+import loginPageSource from '../smartpack/pages/LoginPage.tsx?raw';
 import { evaluatePlan } from '../state/evaluate';
 import { getLocale, LOCALE_STORAGE_KEY, setLocale, t } from './index';
 import { en, type MessageKey } from './en';
@@ -149,5 +153,203 @@ describe('i18n dictionaries and runtime', () => {
     const reasonsZh = Object.fromEntries(resZh.unplaced.map((u) => [u.unitId, u.reason]));
     expect(reasonsZh['huge-box#0']).toBe(t('pack.largerThanCargo', undefined, 'zh'));
     expect(reasonsZh['diesel-fill#0']).toBe(t('pack.needsTanker', undefined, 'zh'));
+  });
+
+  it('keeps LoginPage, ChangePasswordModal, and API client free of hardcoded CJK text', () => {
+    const cjkPattern = /[\u4e00-\u9fff]/;
+    expect(loginPageSource).not.toMatch(cjkPattern);
+    expect(changePasswordModalSource).not.toMatch(cjkPattern);
+    expect(apiClientSource).not.toMatch(cjkPattern);
+  });
+
+  it('translates API error responses by stable error code for en and zh locales', async () => {
+    const originalFetch = globalThis.fetch;
+    const cjkPattern = /[\u4e00-\u9fff]/;
+
+    const jsonResponse = (status: number, body: unknown) =>
+      new Response(JSON.stringify(body), {
+        status,
+        headers: { 'Content-Type': 'application/json' },
+      });
+
+    try {
+      setLocale('en');
+
+      const enCases: Array<{
+        path: string;
+        status: number;
+        code: string;
+        serverMsg: string;
+        refreshStatus?: number;
+        refreshBody?: unknown;
+      }> = [
+        {
+          path: '/auth/login',
+          status: 401,
+          code: 'INVALID_CREDENTIALS',
+          serverMsg: '账号或密码错误，或账号已被禁用',
+        },
+        {
+          path: '/auth/change-password',
+          status: 400,
+          code: 'CURRENT_PASSWORD_WRONG',
+          serverMsg: '当前密码不正确',
+        },
+        {
+          path: '/auth/change-password',
+          status: 400,
+          code: 'SAME_PASSWORD',
+          serverMsg: '新密码不能与当前密码相同',
+        },
+        {
+          path: '/orders',
+          status: 403,
+          code: 'PASSWORD_CHANGE_REQUIRED',
+          serverMsg: '首次登录或密码重置后必须先修改密码',
+        },
+        {
+          path: '/plans/p1/draft',
+          status: 409,
+          code: 'OPTIMISTIC_LOCK_CONFLICT',
+          serverMsg: '方案已被他人更新',
+        },
+        {
+          path: '/orders',
+          status: 401,
+          code: 'TOKEN_INVALID',
+          serverMsg: '登录态已失效或过期，请重新登录',
+          refreshStatus: 401,
+          refreshBody: {
+            error: {
+              code: 'REFRESH_EXPIRED',
+              message: '登录会话已过期，请重新登录',
+            },
+          },
+        },
+      ];
+
+      for (const tc of enCases) {
+        globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
+          const url = String(input);
+          if (url.includes('/auth/refresh') && tc.refreshStatus !== undefined) {
+            return jsonResponse(tc.refreshStatus, tc.refreshBody);
+          }
+          return jsonResponse(tc.status, {
+            error: { code: tc.code, message: tc.serverMsg },
+          });
+        }) as unknown as typeof fetch;
+
+        let caught: unknown;
+        try {
+          await requestJson(tc.path);
+        } catch (err) {
+          caught = err;
+        }
+        expect(caught).toBeInstanceOf(ApiError);
+        const apiErr = caught as ApiError;
+        expect(apiErr.status).toBe(tc.status);
+        expect(apiErr.code).toBe(tc.code);
+        expect(apiErr.message).not.toMatch(cjkPattern);
+        expect(apiErr.message).toBe(t(`sp.api.err.${tc.code}` as MessageKey, undefined, 'en'));
+      }
+
+      // NETWORK_ERROR in en
+      globalThis.fetch = vi.fn(async () => {
+        throw new TypeError('Failed to fetch');
+      }) as unknown as typeof fetch;
+      let netErr: unknown;
+      try {
+        await requestJson('/orders');
+      } catch (err) {
+        netErr = err;
+      }
+      expect(netErr).toBeInstanceOf(ApiError);
+      expect((netErr as ApiError).code).toBe('NETWORK_ERROR');
+      expect((netErr as ApiError).message).toBe(t('sp.api.err.NETWORK_ERROR', undefined, 'en'));
+      expect((netErr as ApiError).message).not.toMatch(cjkPattern);
+
+      // Non-JSON 500 response in en
+      globalThis.fetch = vi.fn(async () => new Response('Internal Server Error', { status: 500 })) as unknown as typeof fetch;
+      let nonJsonErr: unknown;
+      try {
+        await requestJson('/orders');
+      } catch (err) {
+        nonJsonErr = err;
+      }
+      expect(nonJsonErr).toBeInstanceOf(ApiError);
+      expect((nonJsonErr as ApiError).code).toBe('REQUEST_ERROR');
+      expect((nonJsonErr as ApiError).message).toBe(t('sp.api.err.REQUEST_ERROR', { status: 500 }, 'en'));
+      expect((nonJsonErr as ApiError).message).not.toMatch(cjkPattern);
+
+      // Unknown custom code preserves fallback message
+      globalThis.fetch = vi.fn(async () =>
+        jsonResponse(400, {
+          error: { code: 'CUSTOM_DYNAMIC_CODE', message: 'Dynamic detail 123' },
+        }),
+      ) as unknown as typeof fetch;
+      let customErr: unknown;
+      try {
+        await requestJson('/orders');
+      } catch (err) {
+        customErr = err;
+      }
+      expect(customErr).toBeInstanceOf(ApiError);
+      expect((customErr as ApiError).code).toBe('CUSTOM_DYNAMIC_CODE');
+      expect((customErr as ApiError).message).toBe('Dynamic detail 123');
+
+      // Verify zh locale
+      setLocale('zh');
+      globalThis.fetch = vi.fn(async () =>
+        jsonResponse(401, {
+          error: { code: 'INVALID_CREDENTIALS', message: 'English or custom server message' },
+        }),
+      ) as unknown as typeof fetch;
+      let zhCredErr: unknown;
+      try {
+        await requestJson('/auth/login');
+      } catch (err) {
+        zhCredErr = err;
+      }
+      expect(zhCredErr).toBeInstanceOf(ApiError);
+      expect((zhCredErr as ApiError).message).toBe(t('sp.api.err.INVALID_CREDENTIALS', undefined, 'zh'));
+
+      globalThis.fetch = vi.fn(async () =>
+        jsonResponse(400, {
+          error: { code: 'CURRENT_PASSWORD_WRONG', message: 'Wrong password' },
+        }),
+      ) as unknown as typeof fetch;
+      let zhPwErr: unknown;
+      try {
+        await requestJson('/auth/change-password');
+      } catch (err) {
+        zhPwErr = err;
+      }
+      expect(zhPwErr).toBeInstanceOf(ApiError);
+      expect((zhPwErr as ApiError).message).toBe(t('sp.api.err.CURRENT_PASSWORD_WRONG', undefined, 'zh'));
+
+      globalThis.fetch = vi.fn(async () => {
+        throw new TypeError('Failed to fetch');
+      }) as unknown as typeof fetch;
+      let zhNetErr: unknown;
+      try {
+        await requestJson('/orders');
+      } catch (err) {
+        zhNetErr = err;
+      }
+      expect(zhNetErr).toBeInstanceOf(ApiError);
+      expect((zhNetErr as ApiError).message).toBe(t('sp.api.err.NETWORK_ERROR', undefined, 'zh'));
+
+      globalThis.fetch = vi.fn(async () => new Response('Error', { status: 500 })) as unknown as typeof fetch;
+      let zh500Err: unknown;
+      try {
+        await requestJson('/orders');
+      } catch (err) {
+        zh500Err = err;
+      }
+      expect(zh500Err).toBeInstanceOf(ApiError);
+      expect((zh500Err as ApiError).message).toBe(t('sp.api.err.REQUEST_ERROR', { status: 500 }, 'zh'));
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
   });
 });
