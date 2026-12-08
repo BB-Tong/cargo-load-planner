@@ -1,9 +1,16 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { Worker } from 'node:worker_threads';
-import { evaluateContainer, validateUnitMove } from '../../src/smartpack/engine';
+import {
+  computeVolumeWeightedLoadPct,
+  evaluateContainer,
+  getHardConstraintFailures,
+  resolveOceanDestRuleForContainer,
+  validateUnitMove,
+} from '../../src/smartpack/engine';
 import type {
   ContainerTypeSpec,
+  KdOrder,
   LoadingPlanCandidate,
   LoadingRuleConfig,
   LoadingStrategy,
@@ -118,17 +125,7 @@ export function computePlanMetrics(
       .toFixed(2),
   );
   const totalCargoKg = Math.round(activeContainers.reduce((acc, c) => acc + c.cargoWeightKg, 0));
-  const weightedLoadPct =
-    totalTeu > 0
-      ? Number(
-          (
-            activeContainers.reduce((acc, c) => {
-              const spec = containerSpecs.find((s) => s.code === c.containerCode);
-              return acc + c.volumeLoadPct * (spec?.teuFactor ?? 2);
-            }, 0) / totalTeu
-          ).toFixed(2),
-        )
-      : 0;
+  const weightedLoadPct = computeVolumeWeightedLoadPct(activeContainers, containerSpecs);
   const minCtnLoadPct =
     activeContainers.length > 0
       ? Number(Math.min(...activeContainers.map((c) => c.volumeLoadPct)).toFixed(2))
@@ -157,17 +154,32 @@ export function revalidateDraftContainers(params: {
   repack: RepackConfig;
   strategySnapshot: LoadingStrategy;
   destRule?: OceanDestRule;
+  oceanRules?: OceanDestRule[];
+  orders?: Array<Pick<KdOrder, 'id' | 'destCountry' | 'shippingLine'>>;
+  fallbackDestCountry?: string;
 }): {
   containers: SolvedContainer[];
   metrics: ReturnType<typeof computePlanMetrics>;
 } {
-  const { draftContainers, planUnitIds, units, containerSpecs, rule, repack, strategySnapshot, destRule } =
-    params;
+  const {
+    draftContainers,
+    planUnitIds,
+    units,
+    containerSpecs,
+    rule,
+    repack,
+    strategySnapshot,
+    destRule,
+    oceanRules,
+    orders,
+    fallbackDestCountry,
+  } = params;
   const unitMap = new Map(units.map((u) => [u.id, u]));
   const allowedUnitSet = new Set(planUnitIds);
   const seenUnitIds = new Set<string>();
 
   const revalidated: SolvedContainer[] = [];
+  const resolvedRuleByCtnId = new Map<string, OceanDestRule | undefined>();
 
   for (const ctn of draftContainers) {
     const spec = containerSpecs.find((s) => s.code === ctn.containerCode);
@@ -235,12 +247,39 @@ export function revalidateDraftContainers(params: {
       }
     }
 
-    const evalRes = evaluateContainer(normalizedPlacements, spec, rule, repack, destRule);
+    const containerDestRule = oceanRules
+      ? resolveOceanDestRuleForContainer({
+          containerCode: spec.code,
+          destRules: oceanRules,
+          orders,
+          placements: normalizedPlacements,
+          fallbackOrderId: ctn.orderId,
+          fallbackDestCountry,
+        })
+      : destRule;
+    resolvedRuleByCtnId.set(ctn.id, containerDestRule);
+
+    const evalRes = evaluateContainer(normalizedPlacements, spec, rule, repack, containerDestRule);
+    const hardFailures = getHardConstraintFailures(evalRes.checks);
+    if (hardFailures.length > 0) {
+      throw new AppHttpError(
+        422,
+        'HARD_CONSTRAINT_FAILED',
+        `第 ${ctn.containerSeq} 柜（${spec.code}）未通过硬约束校验：${hardFailures.map((f) => `${f.label}(${f.actualText}，要求 ${f.thresholdText})`).join('；')}`,
+        {
+          containerId: ctn.id,
+          containerSeq: ctn.containerSeq,
+          containerCode: spec.code,
+          failures: hardFailures,
+        },
+      );
+    }
+
     revalidated.push({
       ...ctn,
       unitCount: normalizedPlacements.length,
       cargoWeightKg: evalRes.cargoWeightKg,
-      usedVolumeM3: Number(evalRes.usedVolumeM3.toFixed(3)),
+      usedVolumeM3: evalRes.usedVolumeM3,
       volumeLoadPct: evalRes.volumeLoadPct,
       hasHazmat: evalRes.hasHazmat,
       placements: normalizedPlacements,
@@ -248,8 +287,27 @@ export function revalidateDraftContainers(params: {
     });
   }
 
+  const metrics = computePlanMetrics(revalidated, containerSpecs, planUnitIds);
+  const finalContainers = revalidated.map((c) => {
+    if (c.status === 'VOIDED') return c;
+    const spec = containerSpecs.find((s) => s.code === c.containerCode)!;
+    const cRule = resolvedRuleByCtnId.get(c.id);
+    const refreshed = evaluateContainer(
+      c.placements,
+      spec,
+      rule,
+      repack,
+      cRule,
+      metrics.weightedLoadPct,
+    );
+    return {
+      ...c,
+      checks: refreshed.checks,
+    };
+  });
+
   return {
-    containers: revalidated,
-    metrics: computePlanMetrics(revalidated, containerSpecs, planUnitIds),
+    containers: finalContainers,
+    metrics,
   };
 }

@@ -20,6 +20,142 @@ import type {
 
 const BEARING_RANK: Record<BearingLevel, number> = { A: 1, B: 2, C: 3, D: 4 };
 
+export const HARD_CONTAINER_CHECK_CODES = new Set(['VGM', 'FLOOR_LOAD', 'HAZMAT', 'AXLE']);
+
+/** Extract container-level hard constraint failures that must block persistence/selection. */
+export function getHardConstraintFailures(
+  checks: ContainerCheckReport,
+): ContainerCheckReport['items'] {
+  return checks.items.filter(
+    (item) => HARD_CONTAINER_CHECK_CODES.has(item.code) && item.status === 'FAIL',
+  );
+}
+
+/** Volume-weighted average container utilization across active (non-VOIDED) containers. */
+export function computeVolumeWeightedLoadPct(
+  containers: Array<Pick<SolvedContainer, 'containerCode' | 'volumeLoadPct' | 'status'>>,
+  containerSpecs: Array<Pick<ContainerTypeSpec, 'code' | 'volumeM3'>>,
+): number {
+  let weightedSum = 0;
+  let totalCtnVol = 0;
+  for (const c of containers) {
+    if (c.status === 'VOIDED') continue;
+    const spec = containerSpecs.find((s) => s.code === c.containerCode);
+    if (!spec || spec.volumeM3 <= 0) continue;
+    weightedSum += c.volumeLoadPct * spec.volumeM3;
+    totalCtnVol += spec.volumeM3;
+  }
+  return totalCtnVol > 0 ? Number((weightedSum / totalCtnVol).toFixed(2)) : 0;
+}
+
+/** Resolve the strictest applicable OceanDestRule for a specific container and its cargo orders. */
+export function resolveOceanDestRuleForContainer(params: {
+  containerCode: string;
+  destRules: OceanDestRule[];
+  orders?: Array<Pick<KdOrder, 'id' | 'destCountry' | 'shippingLine'>>;
+  placements?: Array<Pick<Placement3D, 'orderId'>>;
+  fallbackOrderId?: string | null;
+  fallbackDestCountry?: string;
+  fallbackShippingLine?: string;
+}): OceanDestRule | undefined {
+  const {
+    containerCode,
+    destRules,
+    orders = [],
+    placements = [],
+    fallbackOrderId,
+    fallbackDestCountry,
+    fallbackShippingLine,
+  } = params;
+
+  const orderMap = new Map(orders.map((o) => [o.id, o]));
+  const relevantOrders: Array<Pick<KdOrder, 'destCountry' | 'shippingLine'>> = [];
+  const seenOrderIds = new Set<string>();
+
+  for (const p of placements) {
+    if (seenOrderIds.has(p.orderId)) continue;
+    const ord = orderMap.get(p.orderId);
+    if (ord) {
+      seenOrderIds.add(p.orderId);
+      relevantOrders.push(ord);
+    }
+  }
+
+  if (relevantOrders.length === 0 && fallbackOrderId) {
+    const ord = orderMap.get(fallbackOrderId);
+    if (ord) relevantOrders.push(ord);
+  }
+
+  if (relevantOrders.length === 0 && orders.length > 0) {
+    relevantOrders.push(...orders);
+  }
+
+  const pairs: Array<{ destCountry: string; shippingLine: string }> = [];
+  const seenPairs = new Set<string>();
+  for (const ord of relevantOrders) {
+    const key = `${ord.destCountry}::${ord.shippingLine}`;
+    if (!seenPairs.has(key)) {
+      seenPairs.add(key);
+      pairs.push({ destCountry: ord.destCountry, shippingLine: ord.shippingLine });
+    }
+  }
+
+  if (pairs.length === 0 && fallbackDestCountry) {
+    pairs.push({ destCountry: fallbackDestCountry, shippingLine: fallbackShippingLine ?? '*' });
+  }
+
+  const matchedById = new Map<string, OceanDestRule>();
+  for (const pair of pairs) {
+    let bestRule: OceanDestRule | undefined;
+    let bestScore = -1;
+    for (const r of destRules) {
+      const matchDest = r.destCountry === pair.destCountry || r.destCountry === '*';
+      const matchLine = r.shippingLine === pair.shippingLine || r.shippingLine === '*';
+      const matchCtn = r.containerCode === containerCode || r.containerCode === '*';
+      if (!matchDest || !matchLine || !matchCtn) continue;
+
+      const score =
+        (r.containerCode === containerCode ? 4 : 0) +
+        (r.shippingLine === pair.shippingLine ? 2 : 0) +
+        (r.destCountry === pair.destCountry ? 1 : 0);
+      if (score > bestScore) {
+        bestScore = score;
+        bestRule = r;
+      }
+    }
+    if (bestRule) {
+      matchedById.set(bestRule.id, bestRule);
+    }
+  }
+
+  const matched = Array.from(matchedById.values());
+  if (matched.length === 0) return undefined;
+  if (matched.length === 1) return matched[0];
+
+  const vgms = matched
+    .map((r) => r.maxVgmOverrideKg)
+    .filter((v): v is number => v !== null && v !== undefined);
+  const cogs = matched
+    .map((r) => r.maxCogEccentricMm)
+    .filter((v): v is number => v !== null && v !== undefined);
+  const notices = Array.from(
+    new Set(matched.map((r) => r.ippcWoodNotice.trim()).filter(Boolean)),
+  );
+
+  return {
+    id: matched.map((r) => r.id).join('+'),
+    destCountry: matched.map((r) => r.destCountry).join('+'),
+    destCountryName: matched.map((r) => r.destCountryName).join(' / '),
+    shippingLine: matched.map((r) => r.shippingLine).join('+'),
+    containerCode,
+    maxVgmOverrideKg: vgms.length > 0 ? Math.min(...vgms) : null,
+    maxCogEccentricMm: cogs.length > 0 ? Math.min(...cogs) : null,
+    allowCoLoad: matched.every((r) => r.allowCoLoad),
+    allowAboveRack: matched.every((r) => r.allowAboveRack),
+    ippcWoodNotice: notices.join('；'),
+  };
+}
+
 /** Can `upper` rest on `lower` according to bearing level matrix? */
 export function canStackBearing(upper: BearingLevel, lower: BearingLevel): boolean {
   if (upper === 'A') return false; // A must sit on floor
@@ -233,7 +369,10 @@ export function evaluateContainer(
   // Dunnage estimation: 25kg base + 6kg per pallet for maritime securing
   const dunnageEstKg = placements.length > 0 ? Math.round(25 + placements.length * 6) : 0;
   const vgmWeightKg = Math.round(cargoWeightKg + container.tareWeightKg + dunnageEstKg);
-  const vgmLimitKg = destRule?.maxVgmOverrideKg ?? container.maxGrossVgmKg;
+  const vgmLimitKg =
+    destRule?.maxVgmOverrideKg !== null && destRule?.maxVgmOverrideKg !== undefined
+      ? Math.min(container.maxGrossVgmKg, destRule.maxVgmOverrideKg)
+      : container.maxGrossVgmKg;
 
   // COG weighted by mass
   let mx = 0;
@@ -601,9 +740,6 @@ export function solveBatch3Candidates(params: {
 }): LoadingPlanCandidate[] {
   const { taskNo, orders, units, containers, strategy, rule, repack, destRules } = params;
   const primaryOrder = orders[0];
-  const destRule = destRules.find(
-    (r) => r.destCountry === primaryOrder.destCountry && (r.shippingLine === primaryOrder.shippingLine || r.shippingLine === '*'),
-  );
 
   const availContainers =
     strategy.allowedContainerCodes.length > 0
@@ -698,7 +834,16 @@ export function solveBatch3Candidates(params: {
       const placedSet = new Set(packRes.placements.map((p) => p.unitId));
       remaining = remaining.filter((u) => !placedSet.has(u.id));
 
-      const evalRes = evaluateContainer(packRes.placements, chosenCtn, rule, repack, destRule);
+      const containerDestRule = resolveOceanDestRuleForContainer({
+        containerCode: chosenCtn.code,
+        destRules,
+        orders,
+        placements: packRes.placements,
+        fallbackOrderId: orders.length === 1 ? primaryOrder.id : null,
+        fallbackDestCountry: primaryOrder.destCountry,
+        fallbackShippingLine: primaryOrder.shippingLine,
+      });
+      const evalRes = evaluateContainer(packRes.placements, chosenCtn, rule, repack, containerDestRule);
       if (evalRes.checks.maxEndSharePct > repack.endWeightPassPct) {
         addTrace(8, 13, '轴向配重均衡检测', `两端配重 ${evalRes.checks.maxEndSharePct}%，触发重货居中调整`, 'WARN', seq);
       }
@@ -730,12 +875,19 @@ export function solveBatch3Candidates(params: {
     }
 
     // Re-evaluate with cross-container average for tail difference check
-    const totalCtnVol = solvedContainers.reduce((s, c) => s + findContainer(c.containerCode).volumeM3, 0);
-    const totalUsedVol = solvedContainers.reduce((s, c) => s + c.usedVolumeM3, 0);
-    const weightedLoadPct = totalCtnVol > 0 ? Number(((totalUsedVol / totalCtnVol) * 100).toFixed(2)) : 0;
+    const weightedLoadPct = computeVolumeWeightedLoadPct(solvedContainers, containers);
     for (const c of solvedContainers) {
       const spec = findContainer(c.containerCode);
-      c.checks = evaluateContainer(c.placements, spec, rule, repack, destRule, weightedLoadPct).checks;
+      const containerDestRule = resolveOceanDestRuleForContainer({
+        containerCode: spec.code,
+        destRules,
+        orders,
+        placements: c.placements,
+        fallbackOrderId: c.orderId,
+        fallbackDestCountry: primaryOrder.destCountry,
+        fallbackShippingLine: primaryOrder.shippingLine,
+      });
+      c.checks = evaluateContainer(c.placements, spec, rule, repack, containerDestRule, weightedLoadPct).checks;
     }
 
     const totalTeu = solvedContainers.reduce((s, c) => s + findContainer(c.containerCode).teuFactor, 0);

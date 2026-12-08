@@ -1,7 +1,12 @@
 import crypto from 'node:crypto';
 import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
-import { buildContainerStepsCsv, runPrecheck } from '../../src/smartpack/engine';
+import {
+  buildContainerStepsCsv,
+  resolveOceanDestRuleForContainer,
+  runPrecheck,
+  validateUnitMove,
+} from '../../src/smartpack/engine';
 import type {
   BearingLevel,
   ContainerTypeSpec,
@@ -266,6 +271,62 @@ async function loadUnitsForOrders(client: DbClient, organizationId: string, orde
     ...(r.current_plan_id ? { currentPlanId: r.current_plan_id } : {}),
     ...(r.current_container_id ? { currentContainerId: r.current_container_id } : {}),
   }));
+}
+
+async function loadOrdersForPlan(
+  client: DbClient,
+  organizationId: string,
+  orderIds: string[],
+): Promise<KdOrder[]> {
+  if (orderIds.length === 0) return [];
+  const oRes = await client.query<{
+    id: string;
+    order_no: string;
+    order_batch_no: string;
+    prod_batch_no: string;
+    ship_batch_no: string;
+    brand_code: ConcreteBrandCode;
+    kd_mode: KdMode;
+    dest_country: string;
+    dest_country_name: string;
+    shipping_line: string;
+    vehicle_model: string;
+    set_qty: number;
+    etd_date: string;
+    plan_status: OrderPlanStatus;
+  }>(
+    `SELECT id, order_no, order_batch_no, prod_batch_no, ship_batch_no, brand_code,
+            kd_mode, dest_country, dest_country_name, shipping_line, vehicle_model,
+            set_qty, etd_date, plan_status
+     FROM kd_orders WHERE organization_id = $1 AND id = ANY($2::text[])`,
+    [organizationId, orderIds],
+  );
+  return oRes.rows.map((r) => ({
+    id: r.id,
+    orderNo: r.order_no,
+    orderBatchNo: r.order_batch_no,
+    prodBatchNo: r.prod_batch_no,
+    shipBatchNo: r.ship_batch_no,
+    brandCode: r.brand_code,
+    kdMode: r.kd_mode,
+    destCountry: r.dest_country,
+    destCountryName: r.dest_country_name,
+    shippingLine: r.shipping_line,
+    vehicleModel: r.vehicle_model,
+    setQty: r.set_qty,
+    etdDate: r.etd_date,
+    planStatus: r.plan_status,
+  }));
+}
+
+function resolvePlanUnitIds(plan: PlanRow, units: LoadingUnit[]): string[] {
+  const ids = Array.from(
+    new Set([
+      ...plan.containers_json.flatMap((c) => c.placements.map((p) => p.unitId)),
+      ...plan.unplaced_unit_ids,
+    ]),
+  );
+  return ids.length > 0 ? ids : units.map((u) => u.id);
 }
 
 async function appendPlanVersionAndTrim(
@@ -708,27 +769,21 @@ export function registerPlanRoutes(
         }
 
         const master = await loadMasterContext(client, auth.organizationId);
+        const orders = await loadOrdersForPlan(client, auth.organizationId, plan.order_ids);
         const units = await loadUnitsForOrders(client, auth.organizationId, plan.order_ids);
-        const destRule = master.oceanRules.find(
-          (r) => r.destCountry === plan.dest_country && r.containerCode === (body.containers[0] as SolvedContainer)?.containerCode,
-        );
-
-        const planUnitIds = Array.from(
-          new Set([
-            ...plan.containers_json.flatMap((c) => c.placements.map((p) => p.unitId)),
-            ...plan.unplaced_unit_ids,
-          ]),
-        );
+        const planUnitIds = resolvePlanUnitIds(plan, units);
 
         const validated = revalidateDraftContainers({
           draftContainers: body.containers as SolvedContainer[],
-          planUnitIds: planUnitIds.length > 0 ? planUnitIds : units.map((u) => u.id),
+          planUnitIds,
           units,
           containerSpecs: master.containerSpecs,
           rule: master.loadingRule,
           repack: master.repackConfig,
           strategySnapshot: plan.strategy_snapshot_json,
-          destRule,
+          oceanRules: master.oceanRules,
+          orders,
+          fallbackDestCountry: plan.dest_country,
         });
 
         const nextVersionNo = plan.current_version_no + 1;
@@ -821,16 +876,42 @@ export function registerPlanRoutes(
         if (!targetCtn) {
           throw new AppHttpError(404, 'CONTAINER_NOT_FOUND', '未找到目标集装箱');
         }
+        if (targetCtn.status === 'VOIDED') {
+          throw new AppHttpError(409, 'CONTAINER_VOIDED', '已作废集装箱禁止重排');
+        }
         const master = await loadMasterContext(client, auth.organizationId);
         const ctnCode = body.containerCode ?? targetCtn.containerCode;
         const spec = master.containerSpecs.find((c) => c.code === ctnCode);
         if (!spec) throw new AppHttpError(400, 'INVALID_CONTAINER_CODE', `未知柜型 ${ctnCode}`);
+        const orders = await loadOrdersForPlan(client, auth.organizationId, plan.order_ids);
         const units = await loadUnitsForOrders(client, auth.organizationId, plan.order_ids);
-        const targetUnits = units.filter((u) => body.unitIds.includes(u.id));
-        const destRule = master.oceanRules.find(
-          (r) => r.destCountry === plan.dest_country && r.containerCode === ctnCode,
-        );
-        return { plan, targetCtn, ctnCode, spec, units, targetUnits, master, destRule };
+        const planUnitIds = resolvePlanUnitIds(plan, units);
+        const allowedUnitSet = new Set(planUnitIds);
+        const unitMap = new Map(units.map((u) => [u.id, u]));
+
+        const seenReqUnitIds = new Set<string>();
+        const targetUnits: LoadingUnit[] = [];
+        for (const uid of body.unitIds) {
+          if (seenReqUnitIds.has(uid)) {
+            throw new AppHttpError(422, 'DUPLICATE_UNIT', `重排请求包含重复托盘 ${uid}`);
+          }
+          seenReqUnitIds.add(uid);
+          const u = unitMap.get(uid);
+          if (!u || !allowedUnitSet.has(uid)) {
+            throw new AppHttpError(422, 'UNKNOWN_UNIT', `托盘 ${uid} 不属于当前方案`);
+          }
+          targetUnits.push(u);
+        }
+
+        const destRule = resolveOceanDestRuleForContainer({
+          containerCode: ctnCode,
+          destRules: master.oceanRules,
+          orders,
+          placements: targetUnits.map((u) => ({ orderId: u.orderId })),
+          fallbackOrderId: targetCtn.orderId,
+          fallbackDestCountry: plan.dest_country,
+        });
+        return { plan, targetCtn, ctnCode, spec, orders, units, planUnitIds, targetUnits, master, destRule };
       });
 
       const repackRes = await packingRunner.repackSingle(
@@ -845,29 +926,113 @@ export function registerPlanRoutes(
         prep.master.thresholds.solve_timeout_sec * 1000,
       );
 
+      const placedInTargetSet = new Set(repackRes.placements.map((p) => p.unitId));
+      const unitById = new Map(prep.units.map((u) => [u.id, u]));
+      const candidateContainers: SolvedContainer[] = [];
+
+      for (const c of prep.plan.containers_json) {
+        if (c.id === prep.targetCtn.id) {
+          candidateContainers.push({
+            ...c,
+            containerCode: prep.ctnCode,
+            unitCount: repackRes.placements.length,
+            cargoWeightKg: repackRes.evalResult.cargoWeightKg,
+            usedVolumeM3: repackRes.evalResult.usedVolumeM3,
+            volumeLoadPct: repackRes.evalResult.volumeLoadPct,
+            hasHazmat: repackRes.evalResult.hasHazmat,
+            placements: repackRes.placements,
+            checks: repackRes.evalResult.checks,
+          });
+          continue;
+        }
+        if (c.status === 'VOIDED') {
+          candidateContainers.push(c);
+          continue;
+        }
+
+        const remainingPlacements = c.placements
+          .filter((p) => !placedInTargetSet.has(p.unitId))
+          .map((p, idx) => ({ ...p, loadStepNo: idx + 1 }));
+
+        if (remainingPlacements.length === c.placements.length) {
+          candidateContainers.push(c);
+          continue;
+        }
+
+        const otherSpec = prep.master.containerSpecs.find((s) => s.code === c.containerCode);
+        if (!otherSpec) {
+          throw new AppHttpError(400, 'INVALID_CONTAINER_CODE', `未知柜型 ${c.containerCode}`);
+        }
+
+        const needsRepack = remainingPlacements.some(
+          (p) =>
+            !validateUnitMove(
+              p,
+              remainingPlacements,
+              otherSpec,
+              prep.master.loadingRule,
+              prep.master.repackConfig,
+              prep.plan.strategy_snapshot_json.crossPalletSupport,
+            ).ok,
+        );
+
+        if (needsRepack) {
+          const otherUnits = remainingPlacements
+            .map((p) => unitById.get(p.unitId))
+            .filter((u): u is LoadingUnit => Boolean(u));
+          const otherDestRule = resolveOceanDestRuleForContainer({
+            containerCode: otherSpec.code,
+            destRules: prep.master.oceanRules,
+            orders: prep.orders,
+            placements: otherUnits.map((u) => ({ orderId: u.orderId })),
+            fallbackOrderId: c.orderId,
+            fallbackDestCountry: prep.plan.dest_country,
+          });
+          const otherRepack = await packingRunner.repackSingle(
+            {
+              units: otherUnits,
+              containerSpec: otherSpec,
+              rule: prep.master.loadingRule,
+              repack: prep.master.repackConfig,
+              crossPalletSupport: prep.plan.strategy_snapshot_json.crossPalletSupport,
+              destRule: otherDestRule,
+            },
+            prep.master.thresholds.solve_timeout_sec * 1000,
+          );
+          candidateContainers.push({
+            ...c,
+            unitCount: otherRepack.placements.length,
+            cargoWeightKg: otherRepack.evalResult.cargoWeightKg,
+            usedVolumeM3: otherRepack.evalResult.usedVolumeM3,
+            volumeLoadPct: otherRepack.evalResult.volumeLoadPct,
+            hasHazmat: otherRepack.evalResult.hasHazmat,
+            placements: otherRepack.placements,
+            checks: otherRepack.evalResult.checks,
+          });
+        } else {
+          candidateContainers.push({
+            ...c,
+            placements: remainingPlacements,
+          });
+        }
+      }
+
+      const validated = revalidateDraftContainers({
+        draftContainers: candidateContainers,
+        planUnitIds: prep.planUnitIds,
+        units: prep.units,
+        containerSpecs: prep.master.containerSpecs,
+        rule: prep.master.loadingRule,
+        repack: prep.master.repackConfig,
+        strategySnapshot: prep.plan.strategy_snapshot_json,
+        oceanRules: prep.master.oceanRules,
+        orders: prep.orders,
+        fallbackDestCountry: prep.plan.dest_country,
+      });
+
       const updated = await withTenantTx(pool, auth.organizationId, async (client) => {
-        const nextContainers = prep.plan.containers_json.map((c) =>
-          c.id !== prep.targetCtn.id
-            ? c
-            : {
-                ...c,
-                containerCode: prep.ctnCode,
-                unitCount: repackRes.placements.length,
-                cargoWeightKg: repackRes.evalResult.cargoWeightKg,
-                usedVolumeM3: Number(repackRes.evalResult.usedVolumeM3.toFixed(3)),
-                volumeLoadPct: repackRes.evalResult.volumeLoadPct,
-                hasHazmat: repackRes.evalResult.hasHazmat,
-                placements: repackRes.placements,
-                checks: repackRes.evalResult.checks,
-              },
-        );
-        const planUnitIds = Array.from(
-          new Set([
-            ...prep.plan.containers_json.flatMap((c) => c.placements.map((p) => p.unitId)),
-            ...prep.plan.unplaced_unit_ids,
-          ]),
-        );
-        const metrics = computePlanMetrics(nextContainers, prep.master.containerSpecs, planUnitIds);
+        const nextContainers = validated.containers;
+        const metrics = validated.metrics;
         const nextVersionNo = prep.plan.current_version_no + 1;
 
         const updRes = await client.query<PlanRow>(
@@ -1009,16 +1174,25 @@ export function registerPlanRoutes(
         candidates.find((c) => c.strategyCode === prep.plan.strategy_code) ?? candidates[0];
 
       const updated = await withTenantTx(pool, auth.organizationId, async (client) => {
-        const nextContainers = matched.containers.map((c) => ({
+        const rawContainers = matched.containers.map((c) => ({
           ...c,
           id: `${prep.plan.id}-c${c.containerSeq}`,
           planId: prep.plan.id,
         }));
-        const metrics = computePlanMetrics(
-          nextContainers,
-          prep.master.containerSpecs,
-          prep.units.map((u) => u.id),
-        );
+        const validated = revalidateDraftContainers({
+          draftContainers: rawContainers,
+          planUnitIds: prep.units.map((u) => u.id),
+          units: prep.units,
+          containerSpecs: prep.master.containerSpecs,
+          rule: prep.master.loadingRule,
+          repack: prep.master.repackConfig,
+          strategySnapshot: prep.plan.strategy_snapshot_json,
+          oceanRules: prep.master.oceanRules,
+          orders: prep.orders,
+          fallbackDestCountry: prep.plan.dest_country,
+        });
+        const nextContainers = validated.containers;
+        const metrics = validated.metrics;
         const nextVersionNo = prep.plan.current_version_no + 1;
 
         const updRes = await client.query<PlanRow>(
@@ -1145,11 +1319,28 @@ export function registerPlanRoutes(
         }
 
         const master = await loadMasterContext(client, auth.organizationId);
+        const orders = await loadOrdersForPlan(client, auth.organizationId, plan.order_ids);
+        const units = await loadUnitsForOrders(client, auth.organizationId, plan.order_ids);
+        const snapUnitIds = Array.from(
+          new Set([
+            ...snap.containers_json.flatMap((c) => c.placements.map((p) => p.unitId)),
+            ...snap.unplaced_unit_ids,
+          ]),
+        );
+        const validated = revalidateDraftContainers({
+          draftContainers: snap.containers_json,
+          planUnitIds: snapUnitIds.length > 0 ? snapUnitIds : resolvePlanUnitIds(plan, units),
+          units,
+          containerSpecs: master.containerSpecs,
+          rule: master.loadingRule,
+          repack: master.repackConfig,
+          strategySnapshot: plan.strategy_snapshot_json,
+          oceanRules: master.oceanRules,
+          orders,
+          fallbackDestCountry: plan.dest_country,
+        });
         const nextVersionNo = plan.current_version_no + 1;
-        const metrics = {
-          ...snap.metrics_json,
-          unplacedUnitIds: snap.unplaced_unit_ids,
-        };
+        const metrics = validated.metrics;
 
         const updRes = await client.query<PlanRow>(
           `UPDATE loading_plans
@@ -1168,14 +1359,14 @@ export function registerPlanRoutes(
            WHERE id = $11 AND organization_id = $12 AND version = $13
            RETURNING ${PLAN_SELECT_COLS}`,
           [
-            JSON.stringify(snap.containers_json),
+            JSON.stringify(validated.containers),
             metrics.totalContainers,
             metrics.totalTeu,
             metrics.weightedLoadPct,
             metrics.minCtnLoadPct,
             metrics.totalCargoKg,
             metrics.unplacedCount,
-            snap.unplaced_unit_ids,
+            metrics.unplacedUnitIds,
             nextVersionNo,
             auth.userId,
             plan.id,
@@ -1193,7 +1384,7 @@ export function registerPlanRoutes(
           nextVersionNo,
           changeType: 'ROLLBACK',
           changeSummary: `从历史版本 v${targetVersionNo} 回滚恢复为 v${nextVersionNo}`,
-          containers: snap.containers_json,
+          containers: validated.containers,
           metrics,
           maxVersions: master.thresholds.max_plan_versions,
         });
@@ -1237,24 +1428,61 @@ export function registerPlanRoutes(
           throw new AppHttpError(409, 'OPTIMISTIC_LOCK_CONFLICT', '方案已被他人更新，请刷新后重试');
         }
 
-        const stampedContainers = plan.containers_json.map((c, idx) => ({
+        const master = await loadMasterContext(client, auth.organizationId);
+        const orders = await loadOrdersForPlan(client, auth.organizationId, plan.order_ids);
+        const units = await loadUnitsForOrders(client, auth.organizationId, plan.order_ids);
+        const planUnitIds = resolvePlanUnitIds(plan, units);
+        const validated = revalidateDraftContainers({
+          draftContainers: plan.containers_json,
+          planUnitIds,
+          units,
+          containerSpecs: master.containerSpecs,
+          rule: master.loadingRule,
+          repack: master.repackConfig,
+          strategySnapshot: plan.strategy_snapshot_json,
+          oceanRules: master.oceanRules,
+          orders,
+          fallbackDestCountry: plan.dest_country,
+        });
+        if (validated.metrics.totalContainers === 0) {
+          throw new AppHttpError(422, 'NO_ACTIVE_CONTAINERS', '方案没有有效的可用集装箱，无法选定');
+        }
+
+        const stampedContainers = validated.containers.map((c, idx) => ({
           ...c,
           virtualCtnNo:
             c.virtualCtnNo ??
             `VCTN-${plan.plan_no.slice(-6)}-${String(idx + 1).padStart(2, '0')}`,
         }));
 
-        const master = await loadMasterContext(client, auth.organizationId);
         const nextVersionNo = plan.current_version_no + 1;
 
         const updRes = await client.query<PlanRow>(
           `UPDATE loading_plans
-           SET plan_status = 'SELECTED', containers_json = $1::jsonb,
-               current_version_no = $2, version = version + 1, updated_by = $3, updated_at = NOW()
-           WHERE id = $4 AND organization_id = $5 AND version = $6
+           SET plan_status = 'SELECTED',
+               containers_json = $1::jsonb,
+               total_containers = $2,
+               total_teu = $3,
+               weighted_load_pct = $4,
+               min_ctn_load_pct = $5,
+               total_cargo_kg = $6,
+               unplaced_count = $7,
+               unplaced_unit_ids = $8::text[],
+               current_version_no = $9,
+               version = version + 1,
+               updated_by = $10,
+               updated_at = NOW()
+           WHERE id = $11 AND organization_id = $12 AND version = $13
            RETURNING ${PLAN_SELECT_COLS}`,
           [
             JSON.stringify(stampedContainers),
+            validated.metrics.totalContainers,
+            validated.metrics.totalTeu,
+            validated.metrics.weightedLoadPct,
+            validated.metrics.minCtnLoadPct,
+            validated.metrics.totalCargoKg,
+            validated.metrics.unplacedCount,
+            validated.metrics.unplacedUnitIds,
             nextVersionNo,
             auth.userId,
             plan.id,
@@ -1280,7 +1508,9 @@ export function registerPlanRoutes(
           [auth.userId, auth.organizationId, plan.order_ids],
         );
 
-        const placedUnitIds = stampedContainers.flatMap((c) => c.placements.map((p) => p.unitId));
+        const placedUnitIds = stampedContainers
+          .filter((c) => c.status !== 'VOIDED')
+          .flatMap((c) => c.placements.map((p) => p.unitId));
         if (placedUnitIds.length > 0) {
           await client.query(
             `UPDATE loading_units
@@ -1297,15 +1527,7 @@ export function registerPlanRoutes(
           changeType: 'SELECT',
           changeSummary: `选定最终方案（分配 ${stampedContainers.length} 个虚拟柜并锁定只读）`,
           containers: stampedContainers,
-          metrics: {
-            totalContainers: plan.total_containers,
-            totalTeu: plan.total_teu,
-            weightedLoadPct: plan.weighted_load_pct,
-            minCtnLoadPct: plan.min_ctn_load_pct,
-            totalCargoKg: plan.total_cargo_kg,
-            unplacedCount: plan.unplaced_count,
-            unplacedUnitIds: plan.unplaced_unit_ids,
-          },
+          metrics: validated.metrics,
           maxVersions: master.thresholds.max_plan_versions,
         });
 

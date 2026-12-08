@@ -8,13 +8,18 @@ import {
   SEED_OCEAN_RULES,
   SEED_REPACK_CONFIG,
 } from '../../src/smartpack/seedData';
-import type { LoadingPlanCandidate, SolvedContainer } from '../../src/smartpack/types';
+import type {
+  LoadingPlanCandidate,
+  LoadingRuleConfig,
+  OceanDestRule,
+  SolvedContainer,
+} from '../../src/smartpack/types';
 import { buildApp } from '../app';
 import { signAccessToken, type AppRoleCode } from '../auth/jwt';
 import { loadEnv } from '../config/env';
 import type { DbClient, DbPool, QueryResultLike } from '../db/pool';
 import { AppHttpError } from '../middleware/auth';
-import { createWorkerPackingRunner, type PackingRunner } from '../services/packingWorker';
+import { computePlanMetrics, createWorkerPackingRunner, type PackingRunner } from '../services/packingWorker';
 
 interface MockUser {
   id: string;
@@ -30,11 +35,14 @@ interface MockUser {
 function createPlansTestPool(users: MockUser[]) {
   const seed = createInitialSeedState();
   const readyOrder = seed.orders.find((o) => o.id === 'ord-aion-001')!;
+  const aionItOrder = seed.orders.find((o) => o.id === 'ord-aion-002')!;
   const trumpchiOrder = seed.orders.find((o) => o.id === 'ord-gs8-003')!;
-  const seedOrders = [readyOrder, trumpchiOrder];
+  const seedOrders = [readyOrder, aionItOrder, trumpchiOrder];
   const seedOrderIds = new Set(seedOrders.map((o) => o.id));
   const readyItems = seed.items.filter((i) => seedOrderIds.has(i.orderId));
   const readyUnits = seed.units.filter((u) => seedOrderIds.has(u.orderId));
+  const oceanRules: OceanDestRule[] = [...SEED_OCEAN_RULES];
+  const loadingRule: LoadingRuleConfig = { ...SEED_LOADING_RULE };
 
   const thresholds = {
     max_pallets_per_solve: 300,
@@ -136,13 +144,13 @@ function createPlansTestPool(users: MockUser[]) {
     }
     if (q.startsWith('SELECT rule_json FROM ocean_dest_rules')) {
       return {
-        rows: SEED_OCEAN_RULES.map((r) => ({ rule_json: r })) as unknown as T[],
-        rowCount: SEED_OCEAN_RULES.length,
+        rows: oceanRules.map((r) => ({ rule_json: r })) as unknown as T[],
+        rowCount: oceanRules.length,
       };
     }
     if (q.startsWith('SELECT loading_rule_json, repack_config_json FROM org_rule_configs')) {
       return {
-        rows: [{ loading_rule_json: SEED_LOADING_RULE, repack_config_json: SEED_REPACK_CONFIG }] as unknown as T[],
+        rows: [{ loading_rule_json: loadingRule, repack_config_json: SEED_REPACK_CONFIG }] as unknown as T[],
         rowCount: 1,
       };
     }
@@ -248,11 +256,18 @@ function createPlansTestPool(users: MockUser[]) {
       return { rows: [p] as T[], rowCount: 1 };
     }
     if (q.startsWith("UPDATE loading_plans SET plan_status = 'SELECTED'")) {
-      const p = plans.find((x) => x.id === values[3] && x.version === values[5]);
+      const p = plans.find((x) => x.id === values[10] && x.version === values[12]);
       if (!p) return { rows: [], rowCount: 0 };
       p.plan_status = 'SELECTED';
       p.containers_json = JSON.parse(String(values[0]));
-      p.current_version_no = values[1];
+      p.total_containers = values[1];
+      p.total_teu = values[2];
+      p.weighted_load_pct = values[3];
+      p.min_ctn_load_pct = values[4];
+      p.total_cargo_kg = values[5];
+      p.unplaced_count = values[6];
+      p.unplaced_unit_ids = values[7];
+      p.current_version_no = values[8];
       p.version = Number(p.version) + 1;
       return { rows: [p] as T[], rowCount: 1 };
     }
@@ -323,7 +338,19 @@ function createPlansTestPool(users: MockUser[]) {
     },
   };
 
-  return { pool, thresholds, solveTasks, plans, readyOrder, trumpchiOrder };
+  return {
+    pool,
+    thresholds,
+    solveTasks,
+    plans,
+    versions,
+    units,
+    oceanRules,
+    loadingRule,
+    readyOrder,
+    aionItOrder,
+    trumpchiOrder,
+  };
 }
 
 describe('plans solver worker, 3D revalidation, versioning, rollback & RBAC', () => {
@@ -659,4 +686,403 @@ describe('plans solver worker, 3D revalidation, versioning, rollback & RBAC', ()
       await app.close();
     }
   });
+
+  it('unifies volume-weighted utilization across solver, draft save, rollback and select (P0 #6)', async () => {
+    const metrics = computePlanMetrics(
+      [
+        {
+          id: 'c1',
+          planId: 'p1',
+          orderId: 'o1',
+          orderNo: 'O1',
+          virtualCtnNo: null,
+          containerSeq: 1,
+          containerCode: '40HQ',
+          status: 'WAIT_OP',
+          hasHazmat: false,
+          unitCount: 1,
+          cargoWeightKg: 5000,
+          volumeLoadPct: 90,
+          usedVolumeM3: 68.67,
+          placements: [],
+          checks: {} as SolvedContainer['checks'],
+        },
+        {
+          id: 'c2',
+          planId: 'p1',
+          orderId: 'o1',
+          orderNo: 'O1',
+          virtualCtnNo: null,
+          containerSeq: 2,
+          containerCode: '20GP',
+          status: 'WAIT_OP',
+          hasHazmat: false,
+          unitCount: 1,
+          cargoWeightKg: 2000,
+          volumeLoadPct: 30,
+          usedVolumeM3: 9.96,
+          placements: [],
+          checks: {} as SolvedContainer['checks'],
+        },
+      ],
+      SEED_CONTAINERS,
+      [],
+    );
+    expect(metrics.weightedLoadPct).toBe(71.81);
+
+    const env = loadEnv({ NODE_ENV: 'test' });
+    const { pool, readyOrder } = createPlansTestPool(users);
+    const runner: PackingRunner = createWorkerPackingRunner();
+    const app = await buildApp({ env, pool, logger: false, packingRunner: runner });
+
+    try {
+      const plannerToken = await signAccessToken(
+        { sub: plannerId, orgId, role: 'LOAD_PLANNER', username: 'planner_aion' },
+        env.JWT_SECRET,
+      );
+
+      const solveRes = await app.inject({
+        method: 'POST',
+        url: '/api/v1/plans/solve',
+        headers: { authorization: `Bearer ${plannerToken}` },
+        payload: { orderIds: [readyOrder.id], strategy: DEFAULT_STRATEGY },
+      });
+      expect(solveRes.statusCode).toBe(201);
+      const solvedPlans = solveRes.json().plans as LoadingPlanCandidate[];
+      const mixedPlan = solvedPlans.find((p) => p.containers.length >= 2) ?? solvedPlans[0];
+      const expectedWeighted = mixedPlan.weightedLoadPct;
+
+      const draftRes = await app.inject({
+        method: 'PUT',
+        url: `/api/v1/plans/${mixedPlan.id}/draft`,
+        headers: { authorization: `Bearer ${plannerToken}` },
+        payload: { containers: mixedPlan.containers, expectedVersion: mixedPlan.version },
+      });
+      expect(draftRes.statusCode).toBe(200);
+      expect(draftRes.json().plan.weightedLoadPct).toBe(expectedWeighted);
+
+      const rollbackRes = await app.inject({
+        method: 'POST',
+        url: `/api/v1/plans/${mixedPlan.id}/versions/1/rollback`,
+        headers: { authorization: `Bearer ${plannerToken}` },
+        payload: { expectedVersion: draftRes.json().plan.version },
+      });
+      expect(rollbackRes.statusCode).toBe(200);
+      expect(rollbackRes.json().plan.weightedLoadPct).toBe(expectedWeighted);
+
+      const selectRes = await app.inject({
+        method: 'POST',
+        url: `/api/v1/plans/${mixedPlan.id}/select`,
+        headers: { authorization: `Bearer ${plannerToken}` },
+        payload: { expectedVersion: rollbackRes.json().plan.version },
+      });
+      expect(selectRes.statusCode).toBe(200);
+      expect(selectRes.json().plan.weightedLoadPct).toBe(expectedWeighted);
+
+      const versRes = await app.inject({
+        method: 'GET',
+        url: `/api/v1/plans/${mixedPlan.id}/versions`,
+        headers: { authorization: `Bearer ${plannerToken}` },
+      });
+      expect(versRes.statusCode).toBe(200);
+      for (const v of versRes.json().versions as Array<{ metrics: { weightedLoadPct: number } }>) {
+        expect(v.metrics.weightedLoadPct).toBe(expectedWeighted);
+      }
+    } finally {
+      await app.close();
+    }
+  }, 20_000);
+
+  it('resolves per-container ocean rules and blocks hard constraint failures on draft save and select (P0 #4)', async () => {
+    const env = loadEnv({ NODE_ENV: 'test' });
+    const { pool, oceanRules, loadingRule, units, readyOrder, aionItOrder } = createPlansTestPool(users);
+    const runner: PackingRunner = createWorkerPackingRunner();
+    const app = await buildApp({ env, pool, logger: false, packingRunner: runner });
+
+    try {
+      const plannerToken = await signAccessToken(
+        { sub: plannerId, orgId, role: 'LOAD_PLANNER', username: 'planner_aion' },
+        env.JWT_SECRET,
+      );
+      const opToken = await signAccessToken(
+        { sub: operatorId, orgId, role: 'OPERATOR', username: 'operator_aion' },
+        env.JWT_SECRET,
+      );
+
+      // Solve combined same-brand multi-destination batch (ord-aion-001 TH/COSCO + ord-aion-002 IT/MSC)
+      const solveRes = await app.inject({
+        method: 'POST',
+        url: '/api/v1/plans/solve',
+        headers: { authorization: `Bearer ${plannerToken}` },
+        payload: { orderIds: [readyOrder.id, aionItOrder.id], strategy: DEFAULT_STRATEGY },
+      });
+      expect(solveRes.statusCode).toBe(201);
+      const solvedPlans = solveRes.json().plans as LoadingPlanCandidate[];
+      const plan = solvedPlans[0];
+      expect(plan.containers.length).toBeGreaterThanOrEqual(2);
+
+      // Arrange container 1 (40HQ) with only TH unit, container 2 (20GP) with only IT unit
+      const thPlacement = plan.containers.flatMap((c) => c.placements).find((p) => p.orderId === readyOrder.id)!;
+      const itPlacement = plan.containers.flatMap((c) => c.placements).find((p) => p.orderId === aionItOrder.id)!;
+      expect(thPlacement).toBeDefined();
+      expect(itPlacement).toBeDefined();
+
+      const customContainers: SolvedContainer[] = [
+        {
+          ...plan.containers[0],
+          containerSeq: 1,
+          containerCode: '40HQ',
+          orderId: readyOrder.id,
+          orderNo: readyOrder.orderNo,
+          placements: [{ ...thPlacement, posXMm: 0, posYMm: 0, posZMm: 0, loadStepNo: 1 }],
+        },
+        {
+          ...plan.containers[1],
+          containerSeq: 2,
+          containerCode: '20GP',
+          orderId: aionItOrder.id,
+          orderNo: aionItOrder.orderNo,
+          placements: [{ ...itPlacement, posXMm: 0, posYMm: 0, posZMm: 0, loadStepNo: 1 }],
+        },
+      ];
+
+      // Add IT + MSC + 20GP strict VGM override that Container 2 violates while Container 1 (TH) passes
+      const itUnitWeight = units.find((u) => u.id === itPlacement.unitId)!.gross_weight_kg;
+      oceanRules.push({
+        id: 'or-it-20gp-strict',
+        destCountry: 'IT',
+        destCountryName: '意大利',
+        shippingLine: 'MSC',
+        containerCode: '20GP',
+        maxVgmOverrideKg: 2230 + itUnitWeight, // 2230 tare + 31 dunnage + cargo > 2230 + cargo
+        maxCogEccentricMm: 500,
+        allowCoLoad: false,
+        allowAboveRack: true,
+        ippcWoodNotice: '意大利20GP限重',
+      });
+
+      const badVgmDraftRes = await app.inject({
+        method: 'PUT',
+        url: `/api/v1/plans/${plan.id}/draft`,
+        headers: { authorization: `Bearer ${plannerToken}` },
+        payload: { containers: customContainers, expectedVersion: plan.version },
+      });
+      expect(badVgmDraftRes.statusCode).toBe(422);
+      expect(badVgmDraftRes.json().error.code).toBe('HARD_CONSTRAINT_FAILED');
+      expect(badVgmDraftRes.json().error.message).toContain('第 2 柜');
+
+      // Remove strict IT override, save valid draft, then re-add strict IT override before select -> select must block with 422
+      oceanRules.pop();
+      const saveValidRes = await app.inject({
+        method: 'PUT',
+        url: `/api/v1/plans/${plan.id}/draft`,
+        headers: { authorization: `Bearer ${plannerToken}` },
+        payload: { containers: customContainers, expectedVersion: plan.version },
+      });
+      expect(saveValidRes.statusCode).toBe(200);
+      const v2Plan = saveValidRes.json().plan as LoadingPlanCandidate;
+
+      oceanRules.push({
+        id: 'or-it-20gp-strict',
+        destCountry: 'IT',
+        destCountryName: '意大利',
+        shippingLine: 'MSC',
+        containerCode: '20GP',
+        maxVgmOverrideKg: 2230 + itUnitWeight,
+        maxCogEccentricMm: 500,
+        allowCoLoad: false,
+        allowAboveRack: true,
+        ippcWoodNotice: '意大利20GP限重',
+      });
+
+      const badSelectRes = await app.inject({
+        method: 'POST',
+        url: `/api/v1/plans/${plan.id}/select`,
+        headers: { authorization: `Bearer ${plannerToken}` },
+        payload: { expectedVersion: v2Plan.version },
+      });
+      expect(badSelectRes.statusCode).toBe(422);
+      expect(badSelectRes.json().error.code).toBe('HARD_CONSTRAINT_FAILED');
+
+      // Plan remains CANDIDATE and invisible to OPERATOR
+      const opPlansRes = await app.inject({
+        method: 'GET',
+        url: '/api/v1/plans',
+        headers: { authorization: `Bearer ${opToken}` },
+      });
+      expect(opPlansRes.statusCode).toBe(200);
+      expect(opPlansRes.json().plans).toHaveLength(0);
+
+      // Restore oceanRules and verify FLOOR_LOAD and AXLE (HARD) interception on draft save
+      oceanRules.pop();
+      const thUnit = units.find((u) => u.id === thPlacement.unitId)!;
+      const origThWeight = thUnit.gross_weight_kg;
+      thUnit.gross_weight_kg = 8000; // 8000 / 1.6m = 5000 kg/m > 4500 kg/m on 40HQ floor
+
+      const badFloorDraftRes = await app.inject({
+        method: 'PUT',
+        url: `/api/v1/plans/${plan.id}/draft`,
+        headers: { authorization: `Bearer ${plannerToken}` },
+        payload: { containers: customContainers, expectedVersion: v2Plan.version },
+      });
+      expect(badFloorDraftRes.statusCode).toBe(422);
+      expect(badFloorDraftRes.json().error.code).toBe('HARD_CONSTRAINT_FAILED');
+      expect(
+        (badFloorDraftRes.json().error.details.failures as Array<{ code: string }>).map((f) => f.code),
+      ).toContain('FLOOR_LOAD');
+
+      thUnit.gross_weight_kg = origThWeight;
+      // Trigger AXLE failure only when highwayAxleMode is HARD (keeping VGM <= 29500 and FLOOR_LOAD <= 4500)
+      loadingRule.highwayAxleMode = 'HARD';
+      const thUnitsForAxle = units.filter((u) => u.order_id === readyOrder.id).slice(0, 6);
+      const savedOriginals = thUnitsForAxle.map((u) => ({
+        u,
+        length_mm: u.length_mm,
+        width_mm: u.width_mm,
+        gross_weight_kg: u.gross_weight_kg,
+        allow_yaw_90: u.allow_yaw_90,
+      }));
+      const axlePlacements = thUnitsForAxle.map((u, idx) => {
+        u.length_mm = 2000;
+        u.width_mm = 1100;
+        u.gross_weight_kg = 4200; // 2*4200/2m = 4200 kg/m <= 4500, total 25200kg + 3940 + 61 = 29201 <= 29500
+        u.allow_yaw_90 = false;
+        const rowX = 5600 + Math.floor(idx / 2) * 2100;
+        const rowY = (idx % 2) * 1150;
+        return {
+          ...thPlacement,
+          unitId: u.id,
+          unitCode: u.unit_code,
+          unitName: u.unit_name,
+          partSummary: u.part_summary,
+          orderId: u.order_id,
+          orderNo: u.order_no,
+          posXMm: rowX,
+          posYMm: rowY,
+          posZMm: 0,
+          sizeXMm: 2000,
+          sizeYMm: 1100,
+          sizeZMm: u.height_mm,
+          rotated90: false,
+          grossWeightKg: 4200,
+          bearingLevel: u.bearing_level,
+          isHazmat: u.is_hazmat,
+          loadStepNo: idx + 1,
+        };
+      });
+      const thRearContainers: SolvedContainer[] = [
+        {
+          ...customContainers[0],
+          placements: axlePlacements,
+        },
+      ];
+      const badAxleDraftRes = await app.inject({
+        method: 'PUT',
+        url: `/api/v1/plans/${plan.id}/draft`,
+        headers: { authorization: `Bearer ${plannerToken}` },
+        payload: { containers: thRearContainers, expectedVersion: v2Plan.version },
+      });
+      expect(badAxleDraftRes.statusCode).toBe(422);
+      expect(badAxleDraftRes.json().error.code).toBe('HARD_CONSTRAINT_FAILED');
+      expect(
+        (badAxleDraftRes.json().error.details.failures as Array<{ code: string }>).map((f) => f.code),
+      ).toEqual(['AXLE']);
+      for (const s of savedOriginals) {
+        s.u.length_mm = s.length_mm;
+        s.u.width_mm = s.width_mm;
+        s.u.gross_weight_kg = s.gross_weight_kg;
+        s.u.allow_yaw_90 = s.allow_yaw_90;
+      }
+    } finally {
+      await app.close();
+    }
+  }, 20_000);
+
+  it('prevents duplicate pallets across containers during repack-container and rejects invalid unitIds (P0 #5)', async () => {
+    const env = loadEnv({ NODE_ENV: 'test' });
+    const { pool, units, readyOrder, trumpchiOrder } = createPlansTestPool(users);
+    const runner: PackingRunner = createWorkerPackingRunner();
+    const app = await buildApp({ env, pool, logger: false, packingRunner: runner });
+
+    try {
+      const plannerToken = await signAccessToken(
+        { sub: plannerId, orgId, role: 'LOAD_PLANNER', username: 'planner_aion' },
+        env.JWT_SECRET,
+      );
+
+      const solveRes = await app.inject({
+        method: 'POST',
+        url: '/api/v1/plans/solve',
+        headers: { authorization: `Bearer ${plannerToken}` },
+        payload: { orderIds: [readyOrder.id], strategy: DEFAULT_STRATEGY },
+      });
+      expect(solveRes.statusCode).toBe(201);
+      const solvedPlans = solveRes.json().plans as LoadingPlanCandidate[];
+      const plan = solvedPlans.find((p) => p.containers.length >= 2)!;
+      expect(plan).toBeDefined();
+
+      const c1 = plan.containers[0];
+      const c2 = plan.containers[1];
+      expect(c2.placements.length).toBeGreaterThan(0);
+
+      // 1. Reject foreign/unknown unitId
+      const foreignUnit = units.find((u) => u.order_id === trumpchiOrder.id)!;
+      const unknownRes = await app.inject({
+        method: 'POST',
+        url: `/api/v1/plans/${plan.id}/repack-container`,
+        headers: { authorization: `Bearer ${plannerToken}` },
+        payload: {
+          containerId: c1.id,
+          unitIds: [...c1.placements.map((p) => p.unitId), foreignUnit.id],
+          expectedVersion: plan.version,
+        },
+      });
+      expect(unknownRes.statusCode).toBe(422);
+      expect(unknownRes.json().error.code).toBe('UNKNOWN_UNIT');
+
+      // 2. Reject duplicate unitIds in payload
+      const dupRes = await app.inject({
+        method: 'POST',
+        url: `/api/v1/plans/${plan.id}/repack-container`,
+        headers: { authorization: `Bearer ${plannerToken}` },
+        payload: {
+          containerId: c1.id,
+          unitIds: [c1.placements[0].unitId, c1.placements[0].unitId],
+          expectedVersion: plan.version,
+        },
+      });
+      expect(dupRes.statusCode).toBe(422);
+      expect(dupRes.json().error.code).toBe('DUPLICATE_UNIT');
+
+      // 3. Transfer a unit from c2 into c1 via repack-container -> must remove from c2 atomically
+      const transferredUnitId = c2.placements[0].unitId;
+      const c1BaseUnitIds = c1.placements.slice(0, Math.min(3, c1.placements.length)).map((p) => p.unitId);
+      const transferRes = await app.inject({
+        method: 'POST',
+        url: `/api/v1/plans/${plan.id}/repack-container`,
+        headers: { authorization: `Bearer ${plannerToken}` },
+        payload: {
+          containerId: c1.id,
+          unitIds: [...c1BaseUnitIds, transferredUnitId],
+          expectedVersion: plan.version,
+        },
+      });
+      expect(transferRes.statusCode).toBe(200);
+      const updatedPlan = transferRes.json().plan as LoadingPlanCandidate;
+      const allPlacedIds = updatedPlan.containers.flatMap((c) => c.placements.map((p) => p.unitId));
+      expect(new Set(allPlacedIds).size).toBe(allPlacedIds.length);
+      expect(updatedPlan.containers[0].placements.some((p) => p.unitId === transferredUnitId)).toBe(true);
+      expect(updatedPlan.containers[1].placements.some((p) => p.unitId === transferredUnitId)).toBe(false);
+
+      const expectedTotalCargoKg = Math.round(
+        updatedPlan.containers.reduce(
+          (sum, c) => sum + c.placements.reduce((s, p) => s + p.grossWeightKg, 0),
+          0,
+        ),
+      );
+      expect(updatedPlan.totalCargoKg).toBe(expectedTotalCargoKg);
+    } finally {
+      await app.close();
+    }
+  }, 20_000);
 });
