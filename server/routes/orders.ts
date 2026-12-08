@@ -248,23 +248,27 @@ export function registerOrderRoutes(
             [auth.organizationId, targetBrands],
           ),
           client.query<OrderItemRow>(
-            `SELECT id, order_id, line_no, part_no, part_name, req_qty, packed_qty,
-                    pallet_no, loading_unit_id, with_rack_flag, bearing_level,
-                    is_hazmat, hazmat_class, plan_status
-             FROM kd_order_items
-             WHERE organization_id = $1 AND brand_code = ANY($2::text[])
-             ORDER BY created_at ASC`,
+            `SELECT i.id, i.order_id, i.line_no, i.part_no, i.part_name, i.req_qty, i.packed_qty,
+                    i.pallet_no, i.loading_unit_id, i.with_rack_flag, i.bearing_level,
+                    i.is_hazmat, i.hazmat_class, i.plan_status
+             FROM kd_order_items i
+             INNER JOIN kd_orders o
+               ON o.id = i.order_id AND o.organization_id = i.organization_id
+             WHERE i.organization_id = $1 AND o.brand_code = ANY($2::text[])
+             ORDER BY i.created_at ASC`,
             [auth.organizationId, targetBrands],
           ),
           client.query<UnitRow>(
-            `SELECT id, order_id, order_no, brand_code, unit_code, unit_name, part_summary,
-                    length_mm, width_mm, height_mm, gross_weight_kg, bearing_level, bearing_source,
-                    max_load_on_top_kg, allow_yaw_90, allow_side_lying, load_priority,
-                    is_hazmat, hazmat_class, un_number, is_irregular, plan_status,
-                    current_plan_id, current_container_id, version
-             FROM loading_units
-             WHERE organization_id = $1 AND brand_code = ANY($2::text[])
-             ORDER BY created_at ASC`,
+            `SELECT u.id, u.order_id, u.order_no, o.brand_code, u.unit_code, u.unit_name, u.part_summary,
+                    u.length_mm, u.width_mm, u.height_mm, u.gross_weight_kg, u.bearing_level, u.bearing_source,
+                    u.max_load_on_top_kg, u.allow_yaw_90, u.allow_side_lying, u.load_priority,
+                    u.is_hazmat, u.hazmat_class, u.un_number, u.is_irregular, u.plan_status,
+                    u.current_plan_id, u.current_container_id, u.version
+             FROM loading_units u
+             INNER JOIN kd_orders o
+               ON o.id = u.order_id AND o.organization_id = u.organization_id
+             WHERE u.organization_id = $1 AND o.brand_code = ANY($2::text[])
+             ORDER BY u.created_at ASC`,
             [auth.organizationId, targetBrands],
           ),
         ]);
@@ -462,6 +466,30 @@ export function registerOrderRoutes(
           throw new AppHttpError(409, 'OPTIMISTIC_LOCK_CONFLICT', '订单信息已被他人更新，请刷新后重试');
         }
 
+        if (patch.brandCode && patch.brandCode !== cur.brand_code) {
+          const [hasItems, hasUnits, hasPlans] = await Promise.all([
+            client.query<{ exists: boolean }>(
+              'SELECT EXISTS (SELECT 1 FROM kd_order_items WHERE organization_id = $1 AND order_id = $2) AS exists',
+              [auth.organizationId, req.params.id],
+            ),
+            client.query<{ exists: boolean }>(
+              'SELECT EXISTS (SELECT 1 FROM loading_units WHERE organization_id = $1 AND order_id = $2) AS exists',
+              [auth.organizationId, req.params.id],
+            ),
+            client.query<{ exists: boolean }>(
+              'SELECT EXISTS (SELECT 1 FROM loading_plans WHERE organization_id = $1 AND $2 = ANY(order_ids)) AS exists',
+              [auth.organizationId, req.params.id],
+            ),
+          ]);
+          if (hasItems.rows[0]?.exists || hasUnits.rows[0]?.exists || hasPlans.rows[0]?.exists) {
+            throw new AppHttpError(
+              409,
+              'ORDER_BRAND_CHANGE_FORBIDDEN',
+              '该订单已关联明细、托盘或装柜方案，禁止修改归属品牌',
+            );
+          }
+        }
+
         const nextBrand = patch.brandCode ?? cur.brand_code;
         const updRes = await client.query<OrderRow>(
           `UPDATE kd_orders
@@ -631,20 +659,24 @@ export function registerOrderRoutes(
       const { expectedVersion, ...patch } = body;
 
       const updated = await withTenantTx(pool, auth.organizationId, async (client) => {
-        const curRes = await client.query<UnitRow>(
-          `SELECT id, order_id, order_no, brand_code, unit_code, unit_name, part_summary,
-                  length_mm, width_mm, height_mm, gross_weight_kg, bearing_level, bearing_source,
-                  max_load_on_top_kg, allow_yaw_90, allow_side_lying, load_priority,
-                  is_hazmat, hazmat_class, un_number, is_irregular, plan_status,
-                  current_plan_id, current_container_id, version
-           FROM loading_units WHERE id = $1 AND organization_id = $2`,
+        const curRes = await client.query<UnitRow & { order_brand_code: ConcreteBrandCode }>(
+          `SELECT u.id, u.order_id, u.order_no, o.brand_code AS order_brand_code, u.brand_code,
+                  u.unit_code, u.unit_name, u.part_summary,
+                  u.length_mm, u.width_mm, u.height_mm, u.gross_weight_kg, u.bearing_level, u.bearing_source,
+                  u.max_load_on_top_kg, u.allow_yaw_90, u.allow_side_lying, u.load_priority,
+                  u.is_hazmat, u.hazmat_class, u.un_number, u.is_irregular, u.plan_status,
+                  u.current_plan_id, u.current_container_id, u.version
+           FROM loading_units u
+           INNER JOIN kd_orders o
+             ON o.id = u.order_id AND o.organization_id = u.organization_id
+           WHERE u.id = $1 AND u.organization_id = $2`,
           [req.params.id, auth.organizationId],
         );
         const cur = curRes.rows[0];
         if (!cur) {
           throw new AppHttpError(404, 'UNIT_NOT_FOUND', '未找到目标托盘/装柜单元');
         }
-        assertBrandAllowed(auth, cur.brand_code);
+        assertBrandAllowed(auth, cur.order_brand_code);
         if (cur.version !== expectedVersion) {
           throw new AppHttpError(409, 'OPTIMISTIC_LOCK_CONFLICT', '托盘属性已被他人更新，请刷新后重试');
         }

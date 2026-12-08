@@ -30,8 +30,11 @@ interface MockUser {
 function createPlansTestPool(users: MockUser[]) {
   const seed = createInitialSeedState();
   const readyOrder = seed.orders.find((o) => o.id === 'ord-aion-001')!;
-  const readyItems = seed.items.filter((i) => i.orderId === readyOrder.id);
-  const readyUnits = seed.units.filter((u) => u.orderId === readyOrder.id);
+  const trumpchiOrder = seed.orders.find((o) => o.id === 'ord-gs8-003')!;
+  const seedOrders = [readyOrder, trumpchiOrder];
+  const seedOrderIds = new Set(seedOrders.map((o) => o.id));
+  const readyItems = seed.items.filter((i) => seedOrderIds.has(i.orderId));
+  const readyUnits = seed.units.filter((u) => seedOrderIds.has(u.orderId));
 
   const thresholds = {
     max_pallets_per_solve: 300,
@@ -42,25 +45,23 @@ function createPlansTestPool(users: MockUser[]) {
     version: 1,
   };
 
-  const orders = [
-    {
-      id: readyOrder.id,
-      order_no: readyOrder.orderNo,
-      order_batch_no: readyOrder.orderBatchNo,
-      prod_batch_no: readyOrder.prodBatchNo,
-      ship_batch_no: readyOrder.shipBatchNo,
-      brand_code: readyOrder.brandCode,
-      kd_mode: readyOrder.kdMode,
-      dest_country: readyOrder.destCountry,
-      dest_country_name: readyOrder.destCountryName,
-      shipping_line: readyOrder.shippingLine,
-      vehicle_model: readyOrder.vehicleModel,
-      set_qty: readyOrder.setQty,
-      etd_date: readyOrder.etdDate,
-      plan_status: 'UNPLANNED',
-      version: 1,
-    },
-  ];
+  const orders = seedOrders.map((ord) => ({
+    id: ord.id,
+    order_no: ord.orderNo,
+    order_batch_no: ord.orderBatchNo,
+    prod_batch_no: ord.prodBatchNo,
+    ship_batch_no: ord.shipBatchNo,
+    brand_code: ord.brandCode,
+    kd_mode: ord.kdMode,
+    dest_country: ord.destCountry,
+    dest_country_name: ord.destCountryName,
+    shipping_line: ord.shippingLine,
+    vehicle_model: ord.vehicleModel,
+    set_qty: ord.setQty,
+    etd_date: ord.etdDate,
+    plan_status: 'UNPLANNED',
+    version: 1,
+  }));
   const items = readyItems.map((it) => ({
     id: it.id,
     order_id: it.orderId,
@@ -322,15 +323,26 @@ function createPlansTestPool(users: MockUser[]) {
     },
   };
 
-  return { pool, thresholds, solveTasks, readyOrder, readyUnits };
+  return { pool, thresholds, solveTasks, plans, readyOrder, trumpchiOrder };
 }
 
 describe('plans solver worker, 3D revalidation, versioning, rollback & RBAC', () => {
   const orgId = '11111111-1111-4111-8111-111111111111';
+  const adminId = '22222222-2222-4222-8222-222222222222';
   const plannerId = '33333333-3333-4333-8333-333333333333';
   const operatorId = '55555555-5555-4555-8555-555555555555';
 
   const users: MockUser[] = [
+    {
+      id: adminId,
+      organization_id: orgId,
+      username: 'admin',
+      display_name: '系统管理员',
+      role_code: 'BIZ_ADMIN',
+      allowed_brands: ['GAC_AION', 'GAC_TRUMPCHI'],
+      status: 'ACTIVE',
+      must_change_password: false,
+    },
     {
       id: plannerId,
       organization_id: orgId,
@@ -571,6 +583,78 @@ describe('plans solver worker, 3D revalidation, versioning, rollback & RBAC', ()
       });
       expect(res.statusCode).toBe(504);
       expect(res.json().error.code).toBe('SOLVE_TIMEOUT');
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('rejects mixed-brand batch solve and repack-order even for dual-brand users (P0 #2)', async () => {
+    const env = loadEnv({ NODE_ENV: 'test' });
+    const { pool, solveTasks, plans, readyOrder, trumpchiOrder } = createPlansTestPool(users);
+    const runner: PackingRunner = createWorkerPackingRunner();
+    const app = await buildApp({ env, pool, logger: false, packingRunner: runner });
+
+    try {
+      const adminToken = await signAccessToken(
+        { sub: adminId, orgId, role: 'BIZ_ADMIN', username: 'admin' },
+        env.JWT_SECRET,
+      );
+
+      const mixedSolveRes = await app.inject({
+        method: 'POST',
+        url: '/api/v1/plans/solve',
+        headers: { authorization: `Bearer ${adminToken}` },
+        payload: {
+          orderIds: [readyOrder.id, trumpchiOrder.id],
+          strategy: DEFAULT_STRATEGY,
+        },
+      });
+      expect(mixedSolveRes.statusCode).toBe(422);
+      expect(mixedSolveRes.json().error.code).toBe('MIXED_BRAND_BATCH_FORBIDDEN');
+      expect(solveTasks).toHaveLength(0);
+      expect(plans).toHaveLength(0);
+
+      // Even if a legacy mixed-brand plan exists, repack-order must reject it
+      const legacyMixedPlanId = '11111111-1111-4111-8111-111111111111:plan-mixed-legacy';
+      plans.push({
+        id: legacyMixedPlanId,
+        plan_no: 'PLAN-MIXED-LEGACY',
+        task_no: 'TASK-MIXED',
+        brand_code: 'GAC_AION',
+        kd_mode: 'SKD',
+        dest_country: 'TH',
+        order_ids: [readyOrder.id, trumpchiOrder.id],
+        order_nos: [readyOrder.orderNo, trumpchiOrder.orderNo],
+        candidate_idx: 1,
+        strategy_code: 'BALANCED',
+        strategy_label: '均衡',
+        is_recommended: true,
+        veto_flag: false,
+        veto_reason: null,
+        plan_status: 'CANDIDATE',
+        total_containers: 1,
+        total_teu: 2,
+        weighted_load_pct: 50,
+        min_ctn_load_pct: 50,
+        total_cargo_kg: 1000,
+        unplaced_count: 0,
+        unplaced_unit_ids: [],
+        containers_json: [],
+        rule_hits_json: [],
+        strategy_snapshot_json: DEFAULT_STRATEGY,
+        current_version_no: 1,
+        version: 1,
+        created_at: new Date().toISOString(),
+      });
+
+      const mixedRepackRes = await app.inject({
+        method: 'POST',
+        url: `/api/v1/plans/${encodeURIComponent(legacyMixedPlanId)}/repack-order`,
+        headers: { authorization: `Bearer ${adminToken}` },
+        payload: { expectedVersion: 1 },
+      });
+      expect(mixedRepackRes.statusCode).toBe(422);
+      expect(mixedRepackRes.json().error.code).toBe('MIXED_BRAND_BATCH_FORBIDDEN');
     } finally {
       await app.close();
     }

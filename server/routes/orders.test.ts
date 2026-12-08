@@ -51,6 +51,7 @@ function createOrderMasterPool(orgId: string, users: MockUser[]) {
   const orders: Array<Record<string, unknown>> = [];
   const items: Array<Record<string, unknown>> = [];
   const units: Array<Record<string, unknown>> = [];
+  const plans: Array<{ id: string; organization_id: string; order_ids: string[] }> = [];
 
   const runQuery = async <T = Record<string, unknown>>(
     sql: string,
@@ -102,15 +103,47 @@ function createOrderMasterPool(orgId: string, users: MockUser[]) {
       const rows = orders.filter((o) => brands.includes(String(o.brand_code)));
       return { rows: rows as T[], rowCount: rows.length };
     }
+    if (q.includes('FROM kd_order_items i INNER JOIN kd_orders o')) {
+      const brands = values[1] as string[];
+      const rows = items.filter((i) => {
+        const parent = orders.find((o) => o.id === i.order_id);
+        return parent && brands.includes(String(parent.brand_code));
+      });
+      return { rows: rows as T[], rowCount: rows.length };
+    }
     if (q.includes('FROM kd_order_items WHERE organization_id = $1 AND brand_code = ANY($2::text[])')) {
       const brands = values[1] as string[];
       const rows = items.filter((i) => brands.includes(String(i.brand_code)));
+      return { rows: rows as T[], rowCount: rows.length };
+    }
+    if (q.includes('FROM loading_units u INNER JOIN kd_orders o ON o.id = u.order_id') && q.includes('o.brand_code = ANY($2::text[])')) {
+      const brands = values[1] as string[];
+      const rows = units
+        .map((u) => {
+          const parent = orders.find((o) => o.id === u.order_id);
+          return parent && brands.includes(String(parent.brand_code))
+            ? { ...u, brand_code: parent.brand_code }
+            : null;
+        })
+        .filter((r): r is NonNullable<typeof r> => r !== null);
       return { rows: rows as T[], rowCount: rows.length };
     }
     if (q.includes('FROM loading_units WHERE organization_id = $1 AND brand_code = ANY($2::text[])')) {
       const brands = values[1] as string[];
       const rows = units.filter((u) => brands.includes(String(u.brand_code)));
       return { rows: rows as T[], rowCount: rows.length };
+    }
+    if (q.includes('SELECT EXISTS (SELECT 1 FROM kd_order_items WHERE organization_id = $1 AND order_id = $2)')) {
+      const exists = items.some((i) => i.order_id === values[1]);
+      return { rows: [{ exists }] as unknown as T[], rowCount: 1 };
+    }
+    if (q.includes('SELECT EXISTS (SELECT 1 FROM loading_units WHERE organization_id = $1 AND order_id = $2)')) {
+      const exists = units.some((u) => u.order_id === values[1]);
+      return { rows: [{ exists }] as unknown as T[], rowCount: 1 };
+    }
+    if (q.includes('SELECT EXISTS (SELECT 1 FROM loading_plans WHERE organization_id = $1 AND $2 = ANY(order_ids))')) {
+      const exists = plans.some((p) => p.order_ids.includes(String(values[1])));
+      return { rows: [{ exists }] as unknown as T[], rowCount: 1 };
     }
     if (q.startsWith('SELECT id, brand_code FROM kd_orders WHERE organization_id = $1 AND order_no = $2')) {
       const found = orders.filter((o) => o.order_no === values[1]);
@@ -195,6 +228,16 @@ function createOrderMasterPool(orgId: string, users: MockUser[]) {
       units.push(row);
       return { rows: [row] as T[], rowCount: 1 };
     }
+    if (q.includes('FROM loading_units u INNER JOIN kd_orders o ON o.id = u.order_id') && q.includes('WHERE u.id = $1 AND u.organization_id = $2')) {
+      const rows = units
+        .filter((u) => u.id === values[0])
+        .map((u) => {
+          const parent = orders.find((o) => o.id === u.order_id);
+          return parent ? { ...u, order_brand_code: parent.brand_code } : null;
+        })
+        .filter((r): r is NonNullable<typeof r> => r !== null);
+      return { rows: rows as T[], rowCount: rows.length };
+    }
     if (q.includes('FROM loading_units WHERE id = $1 AND organization_id = $2')) {
       const found = units.filter((u) => u.id === values[0]);
       return { rows: found as T[], rowCount: found.length };
@@ -250,7 +293,7 @@ function createOrderMasterPool(orgId: string, users: MockUser[]) {
     },
   };
 
-  return { pool, thresholds };
+  return { pool, thresholds, orders, items, units, plans };
 }
 
 function buildMultipartCsv(filename: string, csvText: string) {
@@ -560,6 +603,196 @@ describe('masterData & orders routes (RBAC, brand isolation, optimistic lock, CS
       });
       expect(bigRes.statusCode).toBe(413);
       expect(bigRes.json().error.code).toBe('CSV_FILE_TOO_LARGE');
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('forbids order brand change with child records/plans and enforces parent-order brand isolation on units/items (P0 #3)', async () => {
+    const env = loadEnv({ NODE_ENV: 'test' });
+    const { pool, items, units, plans } = createOrderMasterPool(orgId, users);
+    const app = await buildApp({ env, pool, logger: false });
+
+    try {
+      const adminToken = await signAccessToken(
+        { sub: adminId, orgId, role: 'BIZ_ADMIN', username: 'admin' },
+        env.JWT_SECRET,
+      );
+      const aionToken = await signAccessToken(
+        { sub: aionPlannerId, orgId, role: 'LOAD_PLANNER', username: 'planner_aion' },
+        env.JWT_SECRET,
+      );
+
+      // 1. Order with units/items cannot change brandCode
+      const withUnitRes = await app.inject({
+        method: 'POST',
+        url: '/api/v1/orders',
+        headers: { authorization: `Bearer ${adminToken}` },
+        payload: {
+          orderNo: 'KD-LOCK-BRAND-01',
+          brandCode: 'GAC_AION',
+          kdMode: 'SKD',
+          destCountry: 'TH',
+          vehicleModel: 'AION Y',
+          setQty: 20,
+          etdDate: '2026-12-30',
+          units: [
+            {
+              unitCode: 'PLT-LOCK-1',
+              unitName: '电驱托盘',
+              lengthMm: 1200,
+              widthMm: 1000,
+              heightMm: 900,
+              grossWeightKg: 600,
+              bearingLevel: 'A',
+            },
+          ],
+        },
+      });
+      expect(withUnitRes.statusCode).toBe(201);
+      const orderWithUnitId = withUnitRes.json().order.id as string;
+
+      const blockedBrandChange1 = await app.inject({
+        method: 'PUT',
+        url: `/api/v1/orders/${encodeURIComponent(orderWithUnitId)}`,
+        headers: { authorization: `Bearer ${adminToken}` },
+        payload: { brandCode: 'GAC_TRUMPCHI', expectedVersion: 1 },
+      });
+      expect(blockedBrandChange1.statusCode).toBe(409);
+      expect(blockedBrandChange1.json().error.code).toBe('ORDER_BRAND_CHANGE_FORBIDDEN');
+
+      // 2. Empty order referenced by a loading plan cannot change brandCode
+      const emptyWithPlanRes = await app.inject({
+        method: 'POST',
+        url: '/api/v1/orders',
+        headers: { authorization: `Bearer ${adminToken}` },
+        payload: {
+          orderNo: 'KD-LOCK-BRAND-02',
+          brandCode: 'GAC_AION',
+          kdMode: 'SKD',
+          destCountry: 'TH',
+          vehicleModel: 'AION V',
+          setQty: 15,
+          etdDate: '2026-12-30',
+        },
+      });
+      expect(emptyWithPlanRes.statusCode).toBe(201);
+      const orderWithPlanId = emptyWithPlanRes.json().order.id as string;
+      plans.push({
+        id: 'plan-ref-1',
+        organization_id: orgId,
+        order_ids: [orderWithPlanId],
+      });
+
+      const blockedBrandChange2 = await app.inject({
+        method: 'PUT',
+        url: `/api/v1/orders/${encodeURIComponent(orderWithPlanId)}`,
+        headers: { authorization: `Bearer ${adminToken}` },
+        payload: { brandCode: 'GAC_TRUMPCHI', expectedVersion: 1 },
+      });
+      expect(blockedBrandChange2.statusCode).toBe(409);
+      expect(blockedBrandChange2.json().error.code).toBe('ORDER_BRAND_CHANGE_FORBIDDEN');
+
+      // 3. Truly empty order with no items, units, or plans CAN change brandCode
+      const trulyEmptyRes = await app.inject({
+        method: 'POST',
+        url: '/api/v1/orders',
+        headers: { authorization: `Bearer ${adminToken}` },
+        payload: {
+          orderNo: 'KD-EMPTY-BRAND-03',
+          brandCode: 'GAC_AION',
+          kdMode: 'SKD',
+          destCountry: 'TH',
+          vehicleModel: 'AION S',
+          setQty: 10,
+          etdDate: '2026-12-30',
+        },
+      });
+      expect(trulyEmptyRes.statusCode).toBe(201);
+      const trulyEmptyId = trulyEmptyRes.json().order.id as string;
+
+      const allowedBrandChange = await app.inject({
+        method: 'PUT',
+        url: `/api/v1/orders/${encodeURIComponent(trulyEmptyId)}`,
+        headers: { authorization: `Bearer ${adminToken}` },
+        payload: { brandCode: 'GAC_TRUMPCHI', expectedVersion: 1 },
+      });
+      expect(allowedBrandChange.statusCode).toBe(200);
+      expect(allowedBrandChange.json().order.brandCode).toBe('GAC_TRUMPCHI');
+
+      // 4. Parent-order brand isolation overrides stale child brand_code on read and unit write
+      const trumpchiParentRes = await app.inject({
+        method: 'POST',
+        url: '/api/v1/orders',
+        headers: { authorization: `Bearer ${adminToken}` },
+        payload: {
+          orderNo: 'KD-TRUMPCHI-PARENT',
+          brandCode: 'GAC_TRUMPCHI',
+          kdMode: 'DKD',
+          destCountry: 'SA',
+          vehicleModel: 'GS8',
+          setQty: 12,
+          etdDate: '2026-12-31',
+          units: [
+            {
+              unitCode: 'PLT-TC-DRIFT',
+              unitName: '传祺漂移测试托盘',
+              lengthMm: 1200,
+              widthMm: 1000,
+              heightMm: 900,
+              grossWeightKg: 700,
+              bearingLevel: 'A',
+            },
+            {
+              unitCode: 'PLT-TC-NORM',
+              unitName: '传祺正常托盘',
+              lengthMm: 1200,
+              widthMm: 1000,
+              heightMm: 900,
+              grossWeightKg: 700,
+              bearingLevel: 'A',
+            },
+          ],
+        },
+      });
+      expect(trumpchiParentRes.statusCode).toBe(201);
+      const driftedUnitId = trumpchiParentRes.json().units[0].id as string;
+      const normalUnitId = trumpchiParentRes.json().units[1].id as string;
+
+      // Simulate stale child brand_code left as GAC_AION while parent order is GAC_TRUMPCHI
+      const driftedUnitRow = units.find((u) => u.id === driftedUnitId)!;
+      driftedUnitRow.brand_code = 'GAC_AION';
+      const driftedItemRow = items.find((i) => i.loading_unit_id === driftedUnitId)!;
+      driftedItemRow.brand_code = 'GAC_AION';
+
+      const aionListRes = await app.inject({
+        method: 'GET',
+        url: '/api/v1/orders',
+        headers: { authorization: `Bearer ${aionToken}` },
+      });
+      expect(aionListRes.statusCode).toBe(200);
+      const listedUnitIds = (aionListRes.json().units as Array<{ id: string }>).map((u) => u.id);
+      const listedItemIds = (aionListRes.json().items as Array<{ id: string }>).map((i) => i.id);
+      expect(listedUnitIds).not.toContain(driftedUnitId);
+      expect(listedItemIds).not.toContain(driftedItemRow.id);
+
+      const editDriftedUnit = await app.inject({
+        method: 'PUT',
+        url: `/api/v1/units/${encodeURIComponent(driftedUnitId)}`,
+        headers: { authorization: `Bearer ${aionToken}` },
+        payload: { bearingLevel: 'B', expectedVersion: 1 },
+      });
+      expect(editDriftedUnit.statusCode).toBe(403);
+      expect(editDriftedUnit.json().error.code).toBe('FORBIDDEN_BRAND');
+
+      const editNormalUnit = await app.inject({
+        method: 'PUT',
+        url: `/api/v1/units/${encodeURIComponent(normalUnitId)}`,
+        headers: { authorization: `Bearer ${aionToken}` },
+        payload: { bearingLevel: 'B', expectedVersion: 1 },
+      });
+      expect(editNormalUnit.statusCode).toBe(403);
+      expect(editNormalUnit.json().error.code).toBe('FORBIDDEN_BRAND');
     } finally {
       await app.close();
     }

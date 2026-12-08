@@ -420,6 +420,16 @@ export function registerPlanRoutes(
         };
       });
 
+      const distinctBrands = new Set(orders.map((o) => o.brandCode));
+      if (distinctBrands.size > 1) {
+        throw new AppHttpError(
+          422,
+          'MIXED_BRAND_BATCH_FORBIDDEN',
+          `禁止跨品牌混批算柜（当前包含：${[...distinctBrands].sort().join('、')}），请按单一品牌分别算柜`,
+        );
+      }
+      const batchBrand = orders[0].brandCode;
+
       const master = await loadMasterContext(client, auth.organizationId);
       const allUnits = await loadUnitsForOrders(client, auth.organizationId, body.orderIds);
       const targetUnits =
@@ -522,7 +532,7 @@ export function registerPlanRoutes(
         [
           auth.organizationId,
           taskNo,
-          orders[0].brandCode,
+          batchBrand,
           body.orderIds,
           JSON.stringify(body.strategy),
           auth.userId,
@@ -531,6 +541,7 @@ export function registerPlanRoutes(
 
       return {
         taskId: taskRes.rows[0].id,
+        batchBrand,
         orders,
         targetUnits,
         master,
@@ -589,7 +600,7 @@ export function registerPlanRoutes(
             auth.organizationId,
             rawPlan.planNo,
             taskNo,
-            rawPlan.brandCode,
+            prep.batchBrand,
             rawPlan.kdMode,
             rawPlan.destCountry,
             rawPlan.orderIds,
@@ -948,22 +959,33 @@ export function registerPlanRoutes(
            FROM kd_orders WHERE organization_id = $1 AND id = ANY($2::text[])`,
           [auth.organizationId, plan.order_ids],
         );
-        const orders: KdOrder[] = oRes.rows.map((r) => ({
-          id: r.id,
-          orderNo: r.order_no,
-          orderBatchNo: r.order_batch_no,
-          prodBatchNo: r.prod_batch_no,
-          shipBatchNo: r.ship_batch_no,
-          brandCode: r.brand_code,
-          kdMode: r.kd_mode,
-          destCountry: r.dest_country,
-          destCountryName: r.dest_country_name,
-          shippingLine: r.shipping_line,
-          vehicleModel: r.vehicle_model,
-          setQty: r.set_qty,
-          etdDate: r.etd_date,
-          planStatus: r.plan_status,
-        }));
+        const orders: KdOrder[] = oRes.rows.map((r) => {
+          assertBrandAllowed(auth, r.brand_code);
+          return {
+            id: r.id,
+            orderNo: r.order_no,
+            orderBatchNo: r.order_batch_no,
+            prodBatchNo: r.prod_batch_no,
+            shipBatchNo: r.ship_batch_no,
+            brandCode: r.brand_code,
+            kdMode: r.kd_mode,
+            destCountry: r.dest_country,
+            destCountryName: r.dest_country_name,
+            shippingLine: r.shipping_line,
+            vehicleModel: r.vehicle_model,
+            setQty: r.set_qty,
+            etdDate: r.etd_date,
+            planStatus: r.plan_status,
+          };
+        });
+        const distinctBrands = new Set(orders.map((o) => o.brandCode));
+        if (distinctBrands.size > 1 || (orders.length > 0 && orders[0].brandCode !== plan.brand_code)) {
+          throw new AppHttpError(
+            422,
+            'MIXED_BRAND_BATCH_FORBIDDEN',
+            '禁止跨品牌混批重排，请按单一品牌分别处理',
+          );
+        }
         const master = await loadMasterContext(client, auth.organizationId);
         const units = await loadUnitsForOrders(client, auth.organizationId, plan.order_ids);
         return { plan, orders, units, master };
