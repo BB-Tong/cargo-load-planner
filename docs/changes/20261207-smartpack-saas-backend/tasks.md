@@ -426,7 +426,7 @@
 ---
 
 #### `R2-P1-6`：步骤 CSV 契约（复审 P1 #5）
-- [ ] **状态**：待执行
+- [x] **状态**：已完成（在 `src/smartpack/engine.ts` 新增纯函数 `escapeCsvCell` 统一 RFC-4180 引号/逗号/换行转义与 `= + - @ \t \r` 公式注入防护，`buildContainerStepsCsv` 支持显式 `'zh' | 'en'` 输出并全列转义；`server/routes/plans.ts` 步骤导出接口支持 `?lang=en|zh` 查询参数；`engine.test.ts` 与 `plans.test.ts` 完成 `Papa.parse` 16 列对齐、特殊字符往返、公式中和及双语导出口径校验，全套门禁通过）
 - **允许改动文件**：`src/smartpack/{engine.ts,engine.test.ts}`、`server/routes/{plans.ts,plans.test.ts}`
 - **禁止触碰**：`src/scene/`、`deploy/`，保持 `engine.ts` 零 DOM 依赖
 - **完成标准**：明确导出语言，统一所有字段的引号、逗号、换行转义并处理公式型文本。对实际步骤导出执行解析往返，核对列数、货物名称、备注和装载数值，保持 CSV 生成可在 Node 中运行。

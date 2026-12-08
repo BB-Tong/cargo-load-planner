@@ -1313,52 +1313,193 @@ export function repackSingleContainer(
   return { ...res, evalResult };
 }
 
+const CSV_FORMULA_PREFIX_RE = /^[ \t]*[=+\-@\t\r]/;
+
+/**
+ * Escapes a single CSV cell per RFC-4180 while neutralizing spreadsheet formula triggers.
+ * Finite numeric cells are serialized directly so measurements retain numeric fidelity.
+ */
+export function escapeCsvCell(value: string | number | null | undefined): string {
+  if (value === null || value === undefined) return '';
+  if (typeof value === 'number') {
+    return Number.isFinite(value) ? String(value) : '';
+  }
+  let text = String(value);
+  if (CSV_FORMULA_PREFIX_RE.test(text) || /^[\t\r]/.test(text)) {
+    text = `'${text}`;
+  }
+  if (/[",\r\n]/.test(text)) {
+    return `"${text.replace(/"/g, '""')}"`;
+  }
+  return text;
+}
+
+function encodeCsvRow(cells: Array<string | number | null | undefined>): string {
+  return cells.map((cell) => escapeCsvCell(cell)).join(',');
+}
+
 /** Build Excel-compatible UTF-8 BOM CSV with preparation list + loading steps (pure, no DOM). */
 export function buildContainerStepsCsv(
   container: SolvedContainer,
   orderNos: string[],
+  locale: 'zh' | 'en' = 'zh',
 ): { filename: string; content: string } {
+  const isEn = locale === 'en';
   const lines: string[] = [];
-  lines.push(`SmartPack 装柜作业指导书,虚拟柜号:,${container.virtualCtnNo ?? '未选定草稿'},柜型:,${container.containerCode},满载率:,${container.volumeLoadPct}%`);
-  lines.push(`关联订单:,${orderNos.join(' / ')},货重(kg):,${container.cargoWeightKg},VGM总重(kg):,${container.checks.vgmWeightKg},三态评估:,${container.checks.triState}`);
+  lines.push(
+    encodeCsvRow(
+      isEn
+        ? [
+            'SmartPack Container Loading Guide',
+            'Virtual Container:',
+            container.virtualCtnNo ?? 'Unselected Draft',
+            'Container Type:',
+            container.containerCode,
+            'Volume Load:',
+            `${container.volumeLoadPct}%`,
+          ]
+        : [
+            'SmartPack 装柜作业指导书',
+            '虚拟柜号:',
+            container.virtualCtnNo ?? '未选定草稿',
+            '柜型:',
+            container.containerCode,
+            '满载率:',
+            `${container.volumeLoadPct}%`,
+          ],
+    ),
+  );
+  lines.push(
+    encodeCsvRow(
+      isEn
+        ? [
+            'Orders:',
+            orderNos.join(' / '),
+            'Cargo Weight (kg):',
+            container.cargoWeightKg,
+            'VGM Total (kg):',
+            container.checks.vgmWeightKg,
+            'Assessment:',
+            container.checks.triState,
+          ]
+        : [
+            '关联订单:',
+            orderNos.join(' / '),
+            '货重(kg):',
+            container.cargoWeightKg,
+            'VGM总重(kg):',
+            container.checks.vgmWeightKg,
+            '三态评估:',
+            container.checks.triState,
+          ],
+    ),
+  );
   lines.push('');
-  lines.push('步骤序号,进门顺序,托盘号,货物名称,零件摘要,所属订单,X(mm),Y(mm),Z(mm),放置尺寸(长×宽×高mm),朝向,层号,毛重(kg),承重等级,危险品,加固与作业提示');
+  lines.push(
+    encodeCsvRow(
+      isEn
+        ? [
+            'Step',
+            'Load Sequence',
+            'Pallet Code',
+            'Cargo Name',
+            'Part Summary',
+            'Order No.',
+            'X (mm)',
+            'Y (mm)',
+            'Z (mm)',
+            'Placed Dims (L×W×H mm)',
+            'Orientation',
+            'Layer',
+            'Gross Weight (kg)',
+            'Bearing Level',
+            'Hazmat',
+            'Bracing & Handling Note',
+          ]
+        : [
+            '步骤序号',
+            '进门顺序',
+            '托盘号',
+            '货物名称',
+            '零件摘要',
+            '所属订单',
+            'X(mm)',
+            'Y(mm)',
+            'Z(mm)',
+            '放置尺寸(长×宽×高mm)',
+            '朝向',
+            '层号',
+            '毛重(kg)',
+            '承重等级',
+            '危险品',
+            '加固与作业提示',
+          ],
+    ),
+  );
   for (const p of container.placements) {
     const dims = `${p.sizeXMm}×${p.sizeYMm}×${p.sizeZMm}`;
-    const orient = p.rotated90 ? '立放+水平旋转90°' : '立放默认方向';
-    const haz = p.isHazmat ? `是(${p.hazmatClass ?? ''})` : '否';
-    const note = p.braceNote ?? (p.layerNo === 1 ? '靠左/靠前紧贴摆放' : '核对下层支承对中度');
+    const orient = isEn
+      ? p.rotated90
+        ? 'Upright + Yaw 90 deg'
+        : 'Upright Default'
+      : p.rotated90
+        ? '立放+水平旋转90°'
+        : '立放默认方向';
+    const haz = p.isHazmat
+      ? isEn
+        ? `Yes (${p.hazmatClass ?? ''})`
+        : `是(${p.hazmatClass ?? ''})`
+      : isEn
+        ? 'No'
+        : '否';
+    const note =
+      p.braceNote ??
+      (isEn
+        ? p.layerNo === 1
+          ? 'Flush tight to front/left wall'
+          : 'Verify lower layer support alignment'
+        : p.layerNo === 1
+          ? '靠左/靠前紧贴摆放'
+          : '核对下层支承对中度');
     lines.push(
-      [
+      encodeCsvRow([
         p.loadStepNo,
-        `第 ${p.loadStepNo} 进`,
+        isEn ? `Door Entry #${p.loadStepNo}` : `第 ${p.loadStepNo} 进`,
         p.unitCode,
-        `"${p.unitName}"`,
-        `"${p.partSummary}"`,
+        p.unitName,
+        p.partSummary,
         p.orderNo,
         p.posXMm,
         p.posYMm,
         p.posZMm,
         dims,
         orient,
-        `第 ${p.layerNo} 层`,
+        isEn ? `Layer ${p.layerNo}` : `第 ${p.layerNo} 层`,
         p.grossWeightKg,
         p.bearingLevel,
         haz,
-        `"${note}"`,
-      ].join(','),
+        note,
+      ]),
     );
   }
   if (container.checks.braceSuggestions.length > 0) {
     lines.push('');
-    lines.push('海运防晃动与安全加固提示');
+    lines.push(
+      encodeCsvRow([
+        isEn
+          ? 'Maritime Bracing & Securing Recommendations'
+          : '海运防晃动与安全加固提示',
+      ]),
+    );
     for (const s of container.checks.braceSuggestions) {
-      lines.push(`"• ${s}"`);
+      lines.push(encodeCsvRow([`• ${s}`]));
     }
   }
 
   return {
-    filename: `SmartPack_装柜步骤_${container.virtualCtnNo ?? container.id}_${container.containerCode}.csv`,
+    filename: isEn
+      ? `SmartPack_Loading_Steps_${container.virtualCtnNo ?? container.id}_${container.containerCode}.csv`
+      : `SmartPack_装柜步骤_${container.virtualCtnNo ?? container.id}_${container.containerCode}.csv`,
     content: '\ufeff' + lines.join('\n'),
   };
 }

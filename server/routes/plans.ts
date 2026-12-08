@@ -2144,11 +2144,12 @@ export function registerPlanRoutes(
     },
   );
 
-  app.get<{ Params: { id: string; containerId: string } }>(
+  app.get<{ Params: { id: string; containerId: string }; Querystring: { lang?: string } }>(
     '/api/v1/plans/:id/containers/:containerId/steps.csv',
     { preHandler: [guards.requireAuth] },
     async (req, reply) => {
       const auth = req.auth!;
+      const lang: 'zh' | 'en' = req.query?.lang === 'en' ? 'en' : 'zh';
       const csv = await withTenantTx(pool, auth.organizationId, async (client) => {
         const pRes = await client.query<PlanRow>(
           `SELECT ${PLAN_SELECT_COLS} FROM loading_plans WHERE id = $1 AND organization_id = $2`,
@@ -2168,7 +2169,7 @@ export function registerPlanRoutes(
         if (ctn.placements.length === 0) {
           throw new AppHttpError(422, 'EMPTY_CONTAINER', '空集装箱无装载托盘，无法导出装柜作业步骤表');
         }
-        return buildContainerStepsCsv(ctn, plan.order_nos);
+        return buildContainerStepsCsv(ctn, plan.order_nos, lang);
       });
 
       return reply

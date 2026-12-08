@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import Papa from 'papaparse';
 import { describe, expect, it } from 'vitest';
 import {
   createInitialSeedState,
@@ -2503,6 +2504,89 @@ describe('plans solver worker, 3D revalidation, versioning, rollback & RBAC', ()
         payload: { orderIds: [readyOrder.id], strategy: DEFAULT_STRATEGY },
       });
       expect(reSolveOrd1.statusCode).toBe(201);
+    } finally {
+      await app.close();
+    }
+  }, 20_000);
+
+  it('hardens steps.csv RFC-4180 escaping, formula neutralization, and ?lang=en round-trip (R2-P1-6)', async () => {
+    const env = loadEnv({ NODE_ENV: 'test' });
+    const { pool, plans, readyOrder } = createPlansTestPool(users);
+    const runner: PackingRunner = createWorkerPackingRunner();
+    const app = await buildApp({ env, pool, logger: false, packingRunner: runner });
+    try {
+      const plannerToken = await signAccessToken(
+        { sub: plannerId, orgId, role: 'LOAD_PLANNER', username: 'planner_aion' },
+        env.JWT_SECRET,
+      );
+      const solveRes = await app.inject({
+        method: 'POST',
+        url: '/api/v1/plans/solve',
+        headers: { authorization: `Bearer ${plannerToken}` },
+        payload: { orderIds: [readyOrder.id], strategy: DEFAULT_STRATEGY },
+      });
+      expect(solveRes.statusCode).toBe(201);
+      const solvedPlan = (solveRes.json().plans as LoadingPlanCandidate[])[0];
+      const storedPlan = plans.find((p) => p.id === solvedPlan.id)!;
+      const baseCtn = (storedPlan.containers_json as SolvedContainer[])[0];
+
+      storedPlan.order_nos = ['ORD, "SPECIAL"\n01'];
+      baseCtn.placements = [
+        {
+          ...baseCtn.placements[0],
+          unitCode: '+PLT-CSV-1',
+          unitName: 'Crate, "Heavy"\nTop',
+          partSummary: '-PART-1\n@TAG',
+          orderId: readyOrder.id,
+          orderNo: 'ORD, "SPECIAL"\n01',
+          posXMm: 120,
+          posYMm: 80,
+          posZMm: 0,
+          grossWeightKg: 512.25,
+          loadStepNo: 1,
+          braceNote: '=CMD("evil"), strap "A"\nverify',
+        },
+      ];
+      baseCtn.unitCount = 1;
+
+      const enCsvRes = await app.inject({
+        method: 'GET',
+        url: `/api/v1/plans/${storedPlan.id}/containers/${baseCtn.id}/steps.csv?lang=en`,
+        headers: { authorization: `Bearer ${plannerToken}` },
+      });
+      expect(enCsvRes.statusCode).toBe(200);
+      expect(enCsvRes.headers['content-type']).toContain('text/csv');
+
+      const parsedEn = Papa.parse<string[]>(enCsvRes.payload.replace(/^\ufeff/, ''), {
+        skipEmptyLines: false,
+      });
+      expect(parsedEn.errors).toEqual([]);
+      expect(parsedEn.data[0][0]).toBe('SmartPack Container Loading Guide');
+      expect(parsedEn.data[3]).toHaveLength(16);
+      expect(parsedEn.data[3][3]).toBe('Cargo Name');
+      expect(parsedEn.data[4]).toHaveLength(16);
+      expect(parsedEn.data[4][2]).toBe("'+PLT-CSV-1");
+      expect(parsedEn.data[4][3]).toBe('Crate, "Heavy"\nTop');
+      expect(parsedEn.data[4][4]).toBe("'-PART-1\n@TAG");
+      expect(parsedEn.data[4][5]).toBe('ORD, "SPECIAL"\n01');
+      expect(Number(parsedEn.data[4][6])).toBe(120);
+      expect(Number(parsedEn.data[4][7])).toBe(80);
+      expect(Number(parsedEn.data[4][12])).toBe(512.25);
+      expect(parsedEn.data[4][15]).toBe('\'=CMD("evil"), strap "A"\nverify');
+
+      const zhCsvRes = await app.inject({
+        method: 'GET',
+        url: `/api/v1/plans/${storedPlan.id}/containers/${baseCtn.id}/steps.csv`,
+        headers: { authorization: `Bearer ${plannerToken}` },
+      });
+      expect(zhCsvRes.statusCode).toBe(200);
+      const parsedZh = Papa.parse<string[]>(zhCsvRes.payload.replace(/^\ufeff/, ''), {
+        skipEmptyLines: false,
+      });
+      expect(parsedZh.errors).toEqual([]);
+      expect(parsedZh.data[0][0]).toBe('SmartPack 装柜作业指导书');
+      expect(parsedZh.data[3]).toHaveLength(16);
+      expect(parsedZh.data[4]).toHaveLength(16);
     } finally {
       await app.close();
     }

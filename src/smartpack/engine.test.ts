@@ -1,7 +1,9 @@
+import Papa from 'papaparse';
 import { describe, expect, it } from 'vitest';
 import {
   buildContainerStepsCsv,
   computeVolumeWeightedLoadPct,
+  escapeCsvCell,
   evaluateContainer,
   getHardConstraintFailures,
   repackSingleContainer,
@@ -514,5 +516,95 @@ describe('smartpack pure engine (Node environment)', () => {
         evaluateContainer([makePlacement('u-c', 'ord-cosco', 2899, 676)], c20, SEED_LOADING_RULE, SEED_REPACK_CONFIG, coscoRule).checks,
       ),
     ).toHaveLength(0);
+  });
+
+  it('escapes commas/quotes/newlines, neutralizes formula triggers, and supports zh/en Papa.parse round-trip (R2-P1-6)', () => {
+    expect(escapeCsvCell('a,b')).toBe('"a,b"');
+    expect(escapeCsvCell('say "hi"')).toBe('"say ""hi"""');
+    expect(escapeCsvCell('line1\nline2')).toBe('"line1\nline2"');
+    expect(escapeCsvCell('=CMD("calc")')).toBe('"\'=CMD(""calc"")"');
+    expect(escapeCsvCell('+1+1')).toBe("'+1+1");
+    expect(escapeCsvCell('-2+3')).toBe("'-2+3");
+    expect(escapeCsvCell('@SUM(A1)')).toBe("'@SUM(A1)");
+    expect(escapeCsvCell(' =HYPERLINK("http://x")')).toBe('"\' =HYPERLINK(""http://x"")"');
+    expect(escapeCsvCell(1250)).toBe('1250');
+
+    const c20 = SEED_CONTAINERS.find((c) => c.code === '20GP')!;
+    const specialPlacement: Placement3D = {
+      unitId: 'u-csv-1',
+      unitCode: '=PLT-001',
+      unitName: 'Brake "Assy", Front\nLine 2',
+      partSummary: '+PART-A, @BOX-2\nQty 10',
+      orderId: 'ord-csv',
+      orderNo: 'ORD, "MAIN"\n1',
+      posXMm: 100,
+      posYMm: 250,
+      posZMm: 0,
+      sizeXMm: 1000,
+      sizeYMm: 800,
+      sizeZMm: 900,
+      rotated90: false,
+      bearingLevel: 'C',
+      grossWeightKg: 420.5,
+      isHazmat: false,
+      layerNo: 1,
+      loadStepNo: 1,
+      braceNote: '=HYPERLINK("http://bad"), strap "L1"\ncheck',
+    };
+    const evalRes = evaluateContainer(
+      [specialPlacement],
+      c20,
+      SEED_LOADING_RULE,
+      SEED_REPACK_CONFIG,
+      SEED_OCEAN_RULES[0],
+    );
+    const container: SolvedContainer = {
+      id: 'ctn-csv-1',
+      planId: 'plan-csv-1',
+      orderId: 'ord-csv',
+      orderNo: 'ORD-CSV-1',
+      virtualCtnNo: 'VCTN-CSV-01',
+      containerSeq: 1,
+      containerCode: '20GP',
+      status: 'WAIT_OP',
+      unitCount: 1,
+      placements: [specialPlacement],
+      ...evalRes,
+    };
+
+    for (const locale of ['zh', 'en'] as const) {
+      const exported = buildContainerStepsCsv(container, ['ORD, "MAIN"\n1'], locale);
+      const parsed = Papa.parse<string[]>(exported.content.replace(/^\ufeff/, ''), {
+        skipEmptyLines: false,
+      });
+      expect(parsed.errors).toEqual([]);
+
+      const headerIdx = 3;
+      const rowIdx = 4;
+      expect(parsed.data[headerIdx]).toHaveLength(16);
+      expect(parsed.data[rowIdx]).toHaveLength(16);
+
+      if (locale === 'en') {
+        expect(exported.filename).toContain('SmartPack_Loading_Steps_');
+        expect(parsed.data[0][0]).toBe('SmartPack Container Loading Guide');
+        expect(parsed.data[headerIdx][3]).toBe('Cargo Name');
+      } else {
+        expect(exported.filename).toContain('SmartPack_装柜步骤_');
+        expect(parsed.data[0][0]).toBe('SmartPack 装柜作业指导书');
+        expect(parsed.data[headerIdx][3]).toBe('货物名称');
+      }
+
+      const row = parsed.data[rowIdx];
+      expect(row[0]).toBe('1');
+      expect(row[2]).toBe("'=PLT-001");
+      expect(row[3]).toBe('Brake "Assy", Front\nLine 2');
+      expect(row[4]).toBe("'+PART-A, @BOX-2\nQty 10");
+      expect(row[5]).toBe('ORD, "MAIN"\n1');
+      expect(Number(row[6])).toBe(100);
+      expect(Number(row[7])).toBe(250);
+      expect(Number(row[8])).toBe(0);
+      expect(Number(row[12])).toBe(420.5);
+      expect(row[15]).toBe('\'=HYPERLINK("http://bad"), strap "L1"\ncheck');
+    }
   });
 });
