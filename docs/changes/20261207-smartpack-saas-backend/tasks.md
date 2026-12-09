@@ -436,7 +436,7 @@
 ---
 
 #### `R2-P1-7`：非生产数据库回退保护（原 P1 #5）
-- [ ] **状态**：待执行
+- [x] **状态**：已完成（在 `server/db/migrate.ts` 新增 `extractDroppedTables` 与 `isEphemeralDatabaseName`，在单一 `withTx` 事务内校验临时库名、对卸载脚本涉及的全部 18 张受影响表执行 `LOCK TABLE ... IN ACCESS EXCLUSIVE MODE` 后再做非空检查，覆盖主数据/配置/集成日志表并保留生产环境硬拦截；`server/db/migrate.test.ts` 已补齐相关断言并通过全套门禁）
 - **允许改动文件**：`server/db/{migrate.ts,migrate.test.ts}`
 - **禁止触碰**：`0001_init.sql`、业务路由、前端 `src/`
 - **完成标准**：在 `server/db/migrate.ts` 按卸载脚本的完整受影响表检查数据，明确临时库标识并在同一事务内防止检查后发生并发写入。仅有主数据、配置或集成日志的库也应触发保护；在专用临时库验证允许路径，保留生产环境硬拦截断言。

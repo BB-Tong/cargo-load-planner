@@ -41,18 +41,66 @@ export async function runMigrations(pool: DbPool, dir: string = MIGRATIONS_DIR):
   return newlyApplied;
 }
 
-const CORE_BUSINESS_TABLES = [
-  'kd_orders',
-  'loading_units',
-  'loading_plans',
-  'loading_plan_versions',
+const ALL_SCHEMA_TABLES = [
   'actual_loading_records',
+  'esb_outbound_logs',
+  'inbound_logs',
+  'loading_plan_versions',
+  'loading_plans',
+  'solve_tasks',
+  'loading_units',
+  'kd_order_items',
+  'kd_orders',
+  'org_rule_configs',
+  'ocean_dest_rules',
+  'part_loading_attrs',
+  'container_type_specs',
+  'audit_logs',
+  'system_thresholds',
+  'auth_refresh_tokens',
+  'users',
+  'organizations',
 ] as const;
+
+const SAFE_TABLE_IDENT_RE = /^[a-z_][a-z0-9_]*$/;
+const EPHEMERAL_DB_RE = /(?:^|[_-])(test|tmp|temp|ephemeral|ci|sandbox)(?:$|[_-])/i;
+
+export function extractDroppedTables(sql: string): string[] {
+  const tables = new Set<string>();
+  const stmtRe = /DROP\s+TABLE\s+(?:IF\s+EXISTS\s+)?([^;]+)/gi;
+  let match: RegExpExecArray | null;
+  while ((match = stmtRe.exec(sql)) !== null) {
+    const clause = match[1].replace(/\b(CASCADE|RESTRICT)\b/gi, '');
+    for (const part of clause.split(',')) {
+      const raw = part.trim().replace(/^public\./i, '').replace(/"/g, '').toLowerCase();
+      if (SAFE_TABLE_IDENT_RE.test(raw)) {
+        tables.add(raw);
+      }
+    }
+  }
+  if (tables.size === 0) {
+    return [...ALL_SCHEMA_TABLES];
+  }
+  return Array.from(tables);
+}
+
+export function isEphemeralDatabaseName(
+  dbName: string,
+  expectedEphemeralName?: string,
+): boolean {
+  const trimmed = dbName.trim();
+  if (!trimmed) return false;
+  if (expectedEphemeralName && expectedEphemeralName.trim()) {
+    return trimmed === expectedEphemeralName.trim();
+  }
+  return EPHEMERAL_DB_RE.test(trimmed);
+}
 
 export interface RollbackOptions {
   nodeEnv?: AppEnv['NODE_ENV'];
   allowDestructive?: boolean;
   forceNonEmpty?: boolean;
+  ephemeralDbName?: string;
 }
 
 export async function rollbackMigration(
@@ -91,31 +139,52 @@ export async function rollbackMigration(
         'Destructive migration rollback requires explicit confirmation (--confirm-destructive or ALLOW_DESTRUCTIVE_MIGRATION_DOWN=true) and is restricted to empty or ephemeral non-production databases.',
       );
     }
+  }
 
-    if (!opts.forceNonEmpty) {
-      const nonEmptyTables: string[] = [];
-      for (const table of CORE_BUSINESS_TABLES) {
-        const regRes = await pool.query<{ reg: string | null }>('SELECT to_regclass($1) AS reg', [
+  const targetTables = isDestructive ? extractDroppedTables(sql) : [];
+
+  await withTx(pool, async (client) => {
+    if (isDestructive) {
+      const dbRes = await client.query<{ db: string }>('SELECT current_database() AS db');
+      const dbName = dbRes.rows[0]?.db ?? '';
+      if (!isEphemeralDatabaseName(dbName, opts.ephemeralDbName)) {
+        throw new Error(
+          `Refusing destructive rollback on non-ephemeral database "${dbName || 'unknown'}". Restrict --down to dedicated ephemeral/test databases or pass --ephemeral-db <name>.`,
+        );
+      }
+
+      const existingTables: string[] = [];
+      for (const table of targetTables) {
+        const regRes = await client.query<{ reg: string | null }>('SELECT to_regclass($1) AS reg', [
           table,
         ]);
         if (regRes.rows[0]?.reg) {
-          const existsRes = await pool.query<{ has_rows: boolean }>(
+          existingTables.push(table);
+        }
+      }
+
+      if (existingTables.length > 0) {
+        await client.query(`LOCK TABLE ${existingTables.join(', ')} IN ACCESS EXCLUSIVE MODE`);
+      }
+
+      if (!opts.forceNonEmpty) {
+        const nonEmptyTables: string[] = [];
+        for (const table of existingTables) {
+          const existsRes = await client.query<{ has_rows: boolean }>(
             `SELECT EXISTS (SELECT 1 FROM ${table} LIMIT 1) AS has_rows`,
           );
           if (existsRes.rows[0]?.has_rows) {
             nonEmptyTables.push(table);
           }
         }
-      }
-      if (nonEmptyTables.length > 0) {
-        throw new Error(
-          `Refusing destructive rollback: non-empty business tables detected (${nonEmptyTables.join(', ')}). Pass --force-non-empty in ephemeral environments only.`,
-        );
+        if (nonEmptyTables.length > 0) {
+          throw new Error(
+            `Refusing destructive rollback: non-empty tables detected (${nonEmptyTables.join(', ')}). Pass --force-non-empty in ephemeral environments only.`,
+          );
+        }
       }
     }
-  }
 
-  await withTx(pool, async (client) => {
     await client.query(sql);
     await client.query('DELETE FROM schema_migrations WHERE version = $1', [`${baseName}.sql`]);
   });
@@ -131,12 +200,16 @@ async function main() {
       if (!target) {
         throw new Error('Usage: tsx server/db/migrate.ts --down <migration-name>');
       }
+      const ephemeralFlagIdx = process.argv.indexOf('--ephemeral-db');
+      const ephemeralDbName =
+        ephemeralFlagIdx !== -1 ? process.argv[ephemeralFlagIdx + 1] : process.env.EPHEMERAL_DB_NAME;
       await rollbackMigration(pool, target, MIGRATIONS_DIR, {
         nodeEnv: env.NODE_ENV,
         allowDestructive:
           process.argv.includes('--confirm-destructive') ||
           process.env.ALLOW_DESTRUCTIVE_MIGRATION_DOWN === 'true',
         forceNonEmpty: process.argv.includes('--force-non-empty'),
+        ephemeralDbName,
       });
       console.log(`Rolled back migration: ${target}`);
     } else {
