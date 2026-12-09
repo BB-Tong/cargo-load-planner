@@ -448,7 +448,7 @@
 ### P2 · 可延后优化
 
 #### `R2-P2-1`：发布清单对齐 A2、B1（复审 P2）
-- [ ] **状态**：待执行
+- [x] **状态**：已完成（已更新 `checklists/saas-release-checklist.md`，按决策 A2/B1 核销旧前端 Plan JSON/URL 分享与 GitHub Pages 静态发布，并将范围全面对齐全栈 API 门禁、实库 PG 16 集成校验、业务 CSV 往返、`deploy/` TLS + 非默认凭据私有化部署与生产 `pg_dump` 镜像回滚手册，与 `proposal.md` / `deploy/` 口径一致）
 - **允许改动文件**：`checklists/saas-release-checklist.md`
 - **禁止触碰**：`src/`、`server/`、`deploy/`
 - **完成标准**：调整 [SaaS 发布清单](../../../checklists/saas-release-checklist.md) 的适用范围，以全栈 API、业务 CSV 往返和 Compose 回滚覆盖本产品。旧前端方案兼容与 Pages 发布继续按已拍板决策核销。
