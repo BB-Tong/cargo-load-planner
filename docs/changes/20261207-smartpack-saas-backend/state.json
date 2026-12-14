@@ -6,7 +6,7 @@
   "reviewRound": 3,
   "maxReviewRounds": 4,
   "currentSlice": "R3-P0-2",
-  "retries": 0,
+  "retries": 1,
   "maxRetriesPerSlice": 2,
   "gateCommand": "npm run typecheck && npm test && npm run build && npm run build:server",
   "milestones": [
@@ -23,7 +23,7 @@
       "milestone": "R3-P0",
       "status": "pending",
       "commit": null,
-      "lastError": null
+      "lastError": "Coder exited with 1 (timed_out=False) after 1104s.\nError: Exceeded USD budget (3)"
     },
     {
       "id": "R3-P0-3",
@@ -76,5 +76,5 @@
     }
   ],
   "blockedReason": null,
-  "updatedAt": "2026-12-14T17:38:30+08:00"
+  "updatedAt": "2026-12-14T18:59:29+08:00"
 }
