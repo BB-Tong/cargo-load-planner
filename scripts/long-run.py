@@ -25,6 +25,51 @@ from typing import Any
 
 SENSITIVE_PATH_PATTERNS = (".env", "release/")
 
+CLAUDE_ALLOWED_TOOLS = (
+    "Read",
+    "Edit",
+    "Write",
+    "MultiEdit",
+    "Glob",
+    "Grep",
+    "LS",
+    "Bash(npm run *)",
+    "Bash(npm test*)",
+    "Bash(npx vitest*)",
+    "Bash(npx tsx*)",
+    "Bash(npx tsc*)",
+    "Bash(node *)",
+    "Bash(git status*)",
+    "Bash(git diff*)",
+    "Bash(git log*)",
+    "Bash(git show*)",
+    "Bash(ls *)",
+    "Bash(cat *)",
+    "Bash(rg *)",
+    "Bash(grep *)",
+    "Bash(find *)",
+    "Bash(head *)",
+    "Bash(tail *)",
+    "Bash(wc *)",
+    "Bash(psql *)",
+    "Bash(bash -n *)",
+    "Bash(openssl *)",
+)
+
+FATAL_CLI_PATTERNS = (
+    "Auto mode can't check actions",
+    "Use another permission mode",
+    "Invalid API key",
+    "authentication_error",
+)
+
+
+def detect_fatal_cli_error(output: str) -> str | None:
+    for pattern in FATAL_CLI_PATTERNS:
+        if pattern in output:
+            return pattern
+    return None
+
 
 def now_iso() -> str:
     return datetime.datetime.now().astimezone().isoformat(timespec="seconds")
@@ -270,6 +315,11 @@ def build_coder_command(args: argparse.Namespace, repo_root: Path) -> list[str]:
             "--no-session-persistence",
             "--permission-mode",
             args.claude_permission_mode,
+        ]
+        if args.claude_permission_mode in ("dontAsk", "acceptEdits"):
+            cmd.append("--allowedTools")
+            cmd.extend(CLAUDE_ALLOWED_TOOLS)
+        cmd.extend([
             "--disallowedTools",
             "Bash(git push*)",
             "Bash(git push *)",
@@ -277,7 +327,7 @@ def build_coder_command(args: argparse.Namespace, repo_root: Path) -> list[str]:
             "Bash(rm -rf *)",
             "Bash(*db:migrate*--down*)",
             "Bash(*migrate*--down*)",
-        ]
+        ])
         if args.coder_model:
             cmd.extend(["--model", args.coder_model])
         if args.max_budget_usd is not None:
@@ -419,8 +469,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--reviewer-model", default=None)
     parser.add_argument(
         "--claude-permission-mode",
-        choices=("auto", "acceptEdits", "dontAsk"),
-        default="auto",
+        choices=("dontAsk", "acceptEdits", "auto"),
+        default="dontAsk",
     )
     parser.add_argument("--max-runs", type=int, default=8)
     parser.add_argument("--step-timeout", type=int, default=1800)
@@ -575,6 +625,45 @@ def main() -> int:
                     state["blockedReason"] = f"Coder created BLOCKED.md during {slice_id}"
                     save_state(state_file, state)
                     notify_macos("Long-Run 熔断挂起", f"{args.epic} ({slice_id}) 生成了 BLOCKED.md", notify_enabled)
+                    return 2
+
+                fatal_match = detect_fatal_cli_error(agent_out) if (not timed_out and agent_rc != 0) else None
+                if fatal_match:
+                    err_tail = tail_text(agent_out)
+                    restore_clean_worktree(
+                        repo_root,
+                        head_before=head_before,
+                        untracked_before=untracked_before,
+                        change_rel_dir=change_rel_dir,
+                    )
+                    target["status"] = "pending"
+                    target["lastError"] = err_tail
+                    state["phase"] = "blocked"
+                    state["blockedReason"] = f"Fatal CLI/auth error ({fatal_match}) during {slice_id}"
+                    save_state(state_file, state)
+                    append_progress(
+                        progress_file,
+                        phase=phase,
+                        slice_id=slice_id,
+                        result="blocked",
+                        summary=f"`{slice_id}` 遇到不可重试的 CLI/权限/认证错误（`{fatal_match}`），立即熔断停机（日志：`{log_file}`）",
+                        verification="未执行门禁（CLI 配置/认证失败）",
+                        commit_sha=get_head_sha(repo_root, short=True),
+                        notes=fatal_match,
+                        next_entry="修复 CLI 权限/代理/认证配置并删除 `BLOCKED.md` 后重跑",
+                    )
+                    write_blocked_file(
+                        blocked_file,
+                        phase=phase,
+                        slice_id=slice_id,
+                        reason_summary=f"检测到不可重试的 CLI/权限/认证错误：`{fatal_match}`",
+                        details=f"日志：`{log_file}`\n\n输出摘要：\n```text\n{err_tail}\n```",
+                        head_sha=get_head_sha(repo_root, short=True),
+                        epic=args.epic,
+                    )
+                    if not args.no_auto_commit:
+                        safe_auto_commit(repo_root, f"chore({args.epic}): halt on fatal CLI error during {slice_id}")
+                    notify_macos("Long-Run CLI 熔断", f"{args.epic}: 遇到 {fatal_match}，已立即停机。", notify_enabled)
                     return 2
 
                 gate_passed = False
