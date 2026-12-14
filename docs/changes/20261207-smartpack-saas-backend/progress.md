@@ -55,3 +55,10 @@
 - **真实门禁验证**：`npm run typecheck && npm test && npm run build && npm run build:server` 失败 · Commit：`874818f`
 - **踩坑 / 新约束**：Coder exited with 1 (timed_out=False) after 1104s. | Error: Exceeded USD budget (3)
 - **下一棒入口**：下一棒冷启动重做 `R3-P0-2`
+
+### [2026-12-14 19:15] 棒次 #6｜阶段：fix｜切片：R3-P0-2
+- **结果**：`blocked`
+- **本棒完成与改动文件**：`R3-P0-2` 第 2/2 次尝试未通过门禁，已回退脏改动（日志：`/tmp/long-run-logs/cargo-load-planner/20261207-smartpack-saas-backend/iter-02-R3-P0-2.log`）
+- **真实门禁验证**：`npm run typecheck && npm test && npm run build && npm run build:server` 失败 · Commit：`1ed6d7a`
+- **踩坑 / 新约束**：Coder exited with 1 (timed_out=False) after 936s. | Error: Exceeded USD budget (3)
+- **下一棒入口**：已达重试上限，写入 `BLOCKED.md` 等待人工介入
