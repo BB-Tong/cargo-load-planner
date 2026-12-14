@@ -1,0 +1,36 @@
+# 长任务跨会话交接日志（Progress Handoff）
+
+> **铁律**：每当开启一个全新会话接棒继续跑当前 Epic，**必须先读完本文件末尾最近 2 条交接记录与 `state.json`** 再动手；每棒结束前（无论成功或挂起），**必须在末尾追加一条交接记录**。
+
+---
+
+## 冷启动接棒 4 步检查（每棒开局必做）
+
+1. 检查是否存在 `./BLOCKED.md`：若存在，**立刻停止**，提示用户先处理阻塞项再继续；
+2. 核对当前 Git 分支（严禁 `main`）、`git status`（应干净）与 `git log -n 5 --oneline`；
+3. 读取 `./state.json` 确认 `phase`、`currentSlice`、`retries` 与 `reviewRound`；
+4. 读取本文件最后 30 行，继承上一棒的已知约束与落脚点。
+
+---
+
+## 交接记录格式模板（每棒结束追加到文件末尾）
+
+```markdown
+### [YYYY-MM-DD HH:MM] 棒次 #N｜阶段：<execute|fix|review>｜切片：<Slice ID>
+- **结果**：`completed` / `failed_retry` / `blocked`
+- **本棒完成与改动文件**：`[一句话说明做了什么 + 关键文件路径]`
+- **真实门禁验证**：`[实际执行的命令与真实结果，如 npm run typecheck && npm test (327 passed)]` · Commit：`<sha 或 未提交>`
+- **踩坑 / 新约束**：`[发现的隐藏坑或边界条件；无则写“无”]`
+- **下一棒入口**：`[明确下一棒从哪个切片/审查轮次开始，重点注意什么]`
+```
+
+---
+
+## 示范样例（接棒参考，开始真实 Epic 时可清空或保留）
+
+### [示例] 棒次 #1｜阶段：execute｜切片：Slice 1
+- **结果**：`completed`
+- **本棒完成与改动文件**：完成纯 TS 轴荷计算扩展并补充 3 条手算标定单测（`src/domain/types.ts`、`src/physics/axleLoads.ts`、`src/physics/physics.test.ts`）
+- **真实门禁验证**：`npm run typecheck && npm test && npm run build` 全部通过（16 套测试全绿） · Commit：`a1b2c3d`
+- **踩坑 / 新约束**：`physics/` 不得引入 `src/domain/units.ts` 外的格式化函数，否则 Node 测试环境下的国际化缓存会膨胀。
+- **下一棒入口**：`state.json` 已推进至 `Slice 2`（Zustand 状态与 JSON 往返兼容），下一棒冷启动直接读 `design.md` 第 2 节即可开工。
