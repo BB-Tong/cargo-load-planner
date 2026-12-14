@@ -29,3 +29,63 @@ jobs:
       - run: npm test
       - run: npm run build
       - run: npm run build:server
+
+  # Live PostgreSQL gate (R3-P1-4). Runs on a brand-new, empty database so the
+  # migration entry, the five live-PG suites and their RLS/persistence
+  # assertions are exercised without skips. `npm test`'s globalSetup applies the
+  # schema once before any worker starts.
+  live-pg:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: smartpack_admin
+          POSTGRES_PASSWORD: CiAdmin_a42d126a7e3de8953132
+          POSTGRES_DB: smartpack_ci
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U smartpack_admin -d smartpack_ci"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+    env:
+      TEST_DATABASE_ADMIN_URL: postgres://smartpack_admin:CiAdmin_a42d126a7e3de8953132@localhost:5432/smartpack_ci
+      TEST_DATABASE_URL: postgres://smartpack_app:CiApp_a553ff59c6bc2d3f852b@localhost:5432/smartpack_ci
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      # Non-superuser, NOBYPASSRLS runtime role so RLS is actually enforced.
+      - name: Provision non-privileged application role
+        run: |
+          PGPASSWORD="$POSTGRES_ADMIN_PASSWORD" psql -h localhost -U smartpack_admin -d smartpack_ci \
+            -v ON_ERROR_STOP=1 \
+            -c "CREATE ROLE smartpack_app WITH LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS PASSWORD 'CiApp_a553ff59c6bc2d3f852b';" \
+            -c "GRANT CONNECT ON DATABASE smartpack_ci TO smartpack_app;" \
+            -c "GRANT USAGE ON SCHEMA public TO smartpack_app;"
+        env:
+          POSTGRES_ADMIN_PASSWORD: CiAdmin_a42d126a7e3de8953132
+      - run: npm run typecheck
+      - name: Run full suite against the empty live database
+        run: |
+          set -o pipefail
+          npm test 2>&1 | tee /tmp/vitest-live.log
+          if grep -qE "Tests +[0-9]+.*[0-9]+ skipped" /tmp/vitest-live.log; then
+            echo "Live-PG suites were skipped; TEST_DATABASE_* wiring is broken." >&2
+            exit 1
+          fi
+      - name: Assert migrations applied and RLS role is non-privileged
+        run: |
+          PGPASSWORD="$POSTGRES_ADMIN_PASSWORD" psql -h localhost -U smartpack_admin -d smartpack_ci \
+            -tAc "SELECT to_regclass('public.schema_migrations') IS NOT NULL AND to_regclass('public.kd_orders') IS NOT NULL;" \
+            | grep -qx t
+          PGPASSWORD="$POSTGRES_ADMIN_PASSWORD" psql -h localhost -U smartpack_admin -d smartpack_ci \
+            -tAc "SELECT rolsuper = false AND rolbypassrls = false FROM pg_roles WHERE rolname = 'smartpack_app';" \
+            | grep -qx t
+        env:
+          POSTGRES_ADMIN_PASSWORD: CiAdmin_a42d126a7e3de8953132

@@ -20,5 +20,8 @@ export default defineConfig({
   test: {
     environment: 'node',
     include: ['src/**/*.test.ts', 'server/**/*.test.ts'],
+    // One migration pass for the whole run; the live-PG suites otherwise race
+    // on an empty database (R3-P1-4). No-op when TEST_DATABASE_ADMIN_URL is unset.
+    globalSetup: ['server/db/testGlobalSetup.ts'],
   },
 });

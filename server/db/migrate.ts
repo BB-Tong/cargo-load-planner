@@ -14,31 +14,65 @@ export function listUpMigrations(dir: string = MIGRATIONS_DIR): string[] {
     .sort();
 }
 
+/**
+ * Advisory-lock namespace/ids serializing the whole migration entry point.
+ * Session-level `pg_advisory_lock` is held on a single dedicated connection
+ * while the bootstrap DDL, applied-set read and every pending migration run,
+ * so parallel callers (boot, CLI, the five live-PG Vitest suites) queue up
+ * instead of racing on `CREATE TABLE IF NOT EXISTS schema_migrations`
+ * (R3-P1-4). The lock is released on connection close if the process dies.
+ */
+export const MIGRATION_LOCK_NAMESPACE = 20261207;
+export const MIGRATION_LOCK_ID = 1;
+
 export async function runMigrations(pool: DbPool, dir: string = MIGRATIONS_DIR): Promise<string[]> {
-  await pool.query(`
-    CREATE TABLE IF NOT EXISTS schema_migrations (
-      version TEXT PRIMARY KEY,
-      applied_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-    )
-  `);
+  const client = await pool.connect();
+  try {
+    await client.query('SELECT pg_advisory_lock($1, $2)', [
+      MIGRATION_LOCK_NAMESPACE,
+      MIGRATION_LOCK_ID,
+    ]);
+    try {
+      await client.query(`
+        CREATE TABLE IF NOT EXISTS schema_migrations (
+          version TEXT PRIMARY KEY,
+          applied_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        )
+      `);
 
-  const appliedRes = await pool.query<{ version: string }>('SELECT version FROM schema_migrations');
-  const appliedSet = new Set(appliedRes.rows.map((r) => r.version));
+      const appliedRes = await client.query<{ version: string }>(
+        'SELECT version FROM schema_migrations',
+      );
+      const appliedSet = new Set(appliedRes.rows.map((r) => r.version));
 
-  const files = listUpMigrations(dir);
-  const newlyApplied: string[] = [];
+      const files = listUpMigrations(dir);
+      const newlyApplied: string[] = [];
 
-  for (const file of files) {
-    if (appliedSet.has(file)) continue;
-    const sql = fs.readFileSync(path.join(dir, file), 'utf8');
-    await withTx(pool, async (client) => {
-      await client.query(sql);
-      await client.query('INSERT INTO schema_migrations (version) VALUES ($1)', [file]);
-    });
-    newlyApplied.push(file);
+      for (const file of files) {
+        if (appliedSet.has(file)) continue;
+        const sql = fs.readFileSync(path.join(dir, file), 'utf8');
+        await client.query('BEGIN');
+        try {
+          await client.query(sql);
+          await client.query('INSERT INTO schema_migrations (version) VALUES ($1)', [file]);
+          await client.query('COMMIT');
+        } catch (err) {
+          await client.query('ROLLBACK').catch(() => {});
+          throw err;
+        }
+        appliedSet.add(file);
+        newlyApplied.push(file);
+      }
+
+      return newlyApplied;
+    } finally {
+      await client
+        .query('SELECT pg_advisory_unlock($1, $2)', [MIGRATION_LOCK_NAMESPACE, MIGRATION_LOCK_ID])
+        .catch(() => {});
+    }
+  } finally {
+    client.release();
   }
-
-  return newlyApplied;
 }
 
 const ALL_SCHEMA_TABLES = [

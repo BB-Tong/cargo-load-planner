@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import {
@@ -6,10 +7,13 @@ import {
   isEphemeralDatabaseName,
   isMigrateCliEntry,
   MIGRATIONS_DIR,
+  MIGRATION_LOCK_ID,
+  MIGRATION_LOCK_NAMESPACE,
   rollbackMigration,
+  runMigrations,
 } from './migrate';
 import { isSeedCliEntry } from './seed';
-import type { DbClient, DbPool, QueryResultLike } from './pool';
+import { createPool, type DbClient, type DbPool, type QueryResultLike } from './pool';
 
 function createMockMigratePool(
   nonEmptyTables: Set<string> = new Set(),
@@ -57,6 +61,152 @@ function createMockMigratePool(
 
   return { pool, executedSql };
 }
+
+describe('runMigrations serializes the whole entry point (R3-P1-4)', () => {
+  function createMockSerializedPool() {
+    const events: string[] = [];
+    const applied = new Set<string>();
+    let lockHeld = false;
+
+    const runQuery = async <T = Record<string, unknown>>(
+      sql: string,
+      values: unknown[] = [],
+    ): Promise<QueryResultLike<T>> => {
+      const q = sql.replace(/\s+/g, ' ').trim();
+      events.push(q);
+
+      if (q.startsWith('SELECT pg_advisory_lock')) {
+        if (lockHeld) throw new Error('advisory lock already held on this connection');
+        lockHeld = true;
+        return { rows: [] as unknown as T[], rowCount: 0 };
+      }
+      if (q.startsWith('SELECT pg_advisory_unlock')) {
+        lockHeld = false;
+        return { rows: [] as unknown as T[], rowCount: 0 };
+      }
+      if (q === 'BEGIN' || q === 'COMMIT' || q === 'ROLLBACK') {
+        return { rows: [] as unknown as T[], rowCount: 0 };
+      }
+      if (q.startsWith('CREATE TABLE IF NOT EXISTS schema_migrations')) {
+        return { rows: [] as unknown as T[], rowCount: 0 };
+      }
+      if (q === 'SELECT version FROM schema_migrations') {
+        return {
+          rows: [...applied].map((version) => ({ version })) as unknown as T[],
+          rowCount: applied.size,
+        };
+      }
+      if (q.startsWith('INSERT INTO schema_migrations')) {
+        if (!lockHeld) throw new Error('schema_migrations insert happened outside the migration lock');
+        applied.add(String(values[0]));
+        return { rows: [] as unknown as T[], rowCount: 1 };
+      }
+      return { rows: [] as unknown as T[], rowCount: 0 };
+    };
+
+    const pool: DbPool = {
+      query: runQuery,
+      async connect(): Promise<DbClient> {
+        return { query: runQuery, release() {} };
+      },
+    };
+    return { pool, events };
+  }
+
+  function createTempMigrationsDir(): string {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'smartpack-migrations-'));
+    fs.writeFileSync(path.join(dir, '0001_init.sql'), 'CREATE TABLE IF NOT EXISTS t1 (id INT);');
+    fs.writeFileSync(path.join(dir, '0002_next.sql'), 'CREATE TABLE IF NOT EXISTS t2 (id INT);');
+    return dir;
+  }
+
+  it('takes the advisory lock on a dedicated connection before bootstrap DDL and holds it through every migration', async () => {
+    const dir = createTempMigrationsDir();
+    const { pool, events } = createMockSerializedPool();
+    const applied = await runMigrations(pool, dir);
+    expect(applied).toEqual(['0001_init.sql', '0002_next.sql']);
+
+    const lockIdx = events.findIndex((q) => q.startsWith('SELECT pg_advisory_lock'));
+    const bootstrapIdx = events.findIndex((q) =>
+      q.startsWith('CREATE TABLE IF NOT EXISTS schema_migrations'),
+    );
+    const firstTxIdx = events.indexOf('BEGIN');
+    const lastCommitIdx = events.lastIndexOf('COMMIT');
+    const unlockIdx = events.findIndex((q) => q.startsWith('SELECT pg_advisory_unlock'));
+
+    expect(lockIdx).toBe(0);
+    expect(bootstrapIdx).toBeGreaterThan(lockIdx);
+    expect(firstTxIdx).toBeGreaterThan(bootstrapIdx);
+    expect(unlockIdx).toBeGreaterThan(lastCommitIdx);
+
+    const lockValues = [MIGRATION_LOCK_NAMESPACE, MIGRATION_LOCK_ID];
+    expect(MIGRATION_LOCK_NAMESPACE).toBeGreaterThan(0);
+    expect(MIGRATION_LOCK_ID).toBeGreaterThan(0);
+    expect(lockValues.every((v) => Number.isInteger(v) && v > 0)).toBe(true);
+  });
+
+  it('reads the applied set under the lock and skips already-applied migrations', async () => {
+    const dir = createTempMigrationsDir();
+    const { pool, events } = createMockSerializedPool();
+    await runMigrations(pool, dir);
+    events.length = 0;
+    const secondRun = await runMigrations(pool, dir);
+    expect(secondRun).toEqual([]);
+    expect(events.findIndex((q) => q.startsWith('SELECT pg_advisory_lock'))).toBe(0);
+    expect(events.some((q) => q.startsWith('INSERT INTO schema_migrations'))).toBe(false);
+    expect(events.some((q) => q === 'BEGIN')).toBe(false);
+  });
+
+  it('rolls back a failed migration and still releases the advisory lock', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'smartpack-migrations-fail-'));
+    fs.writeFileSync(path.join(dir, '0001_init.sql'), 'CREATE TABLE broken (');
+    const { pool, events } = createMockSerializedPool();
+    const failingPool: DbPool = {
+      query: pool.query,
+      async connect(): Promise<DbClient> {
+        const base = await pool.connect();
+        return {
+          query: async <T = Record<string, unknown>>(sql: string, values?: unknown[]) => {
+            if (sql.includes('CREATE TABLE broken')) {
+              events.push('FAILED_DDL');
+              throw new Error('syntax error');
+            }
+            return base.query<T>(sql, values);
+          },
+          release: base.release,
+        };
+      },
+    };
+
+    await expect(runMigrations(failingPool, dir)).rejects.toThrow(/syntax error/);
+    expect(events).toContain('FAILED_DDL');
+    expect(events.indexOf('FAILED_DDL')).toBeGreaterThan(events.indexOf('BEGIN'));
+    expect(events.indexOf('ROLLBACK')).toBeGreaterThan(events.indexOf('FAILED_DDL'));
+    expect(events.some((q) => q.startsWith('SELECT pg_advisory_unlock'))).toBe(true);
+    expect(events.some((q) => q.startsWith('INSERT INTO schema_migrations'))).toBe(false);
+  });
+});
+
+const hasLivePg = Boolean(process.env.TEST_DATABASE_ADMIN_URL);
+
+describe.skipIf(!hasLivePg)('Live PostgreSQL migration entry serialization (R3-P1-4)', () => {
+  it('concurrent runMigrations calls from separate pools all succeed without unique-key races', async () => {
+    const adminUrl = process.env.TEST_DATABASE_ADMIN_URL ?? '';
+    const pools = Array.from({ length: 5 }, () => createPool(adminUrl));
+    try {
+      const results = await Promise.all(pools.map((pool) => runMigrations(pool)));
+      // Exactly one caller may observe pending migrations on a fresh database;
+      // every caller must resolve and report only migrations it applied itself.
+      for (const applied of results) {
+        expect(Array.isArray(applied)).toBe(true);
+      }
+      const union = new Set(results.flat());
+      expect(union.size).toBe(results.flat().length);
+    } finally {
+      await Promise.all(pools.map((pool) => pool.end()));
+    }
+  });
+});
 
 describe('migrate.ts destructive rollback guards', () => {
   it('blocks destructive rollback in production even when allowDestructive is true', async () => {
