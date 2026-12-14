@@ -11,7 +11,55 @@ import { useLoadSimulation } from '../../ui/shell/navigation';
 import { reevaluateContainersWithOceanRules } from '../engine';
 import { extractDraftFromPlannerPlan, smartpackToPlannerPlan } from '../plannerBridge';
 import { useSmartPackStore } from '../store';
-import type { LoadingPlanCandidate, SolvedContainer } from '../types';
+import type {
+  ContainerTypeSpec,
+  LoadingPlanCandidate,
+  LoadingRuleConfig,
+  LoadingUnit,
+  RepackConfig,
+  SolvedContainer,
+} from '../types';
+
+export function areContainersMatchedToPlan(
+  planId: string,
+  containers: SolvedContainer[],
+  draftPlanId?: string | null,
+): boolean {
+  if (!planId) return false;
+  if (draftPlanId !== undefined && draftPlanId !== planId) return false;
+  return containers.every((c) => c.planId === planId);
+}
+
+export function syncSmartPackPlanToNativeStore(params: {
+  mode: 'preview' | 'edit';
+  plan: LoadingPlanCandidate;
+  containers: SolvedContainer[];
+  containerSpecs: ContainerTypeSpec[];
+  allUnits: LoadingUnit[];
+  loadingRule: LoadingRuleConfig;
+  repackConfig: RepackConfig;
+  activeContainerId?: string;
+  draftPlanId?: string | null;
+}): boolean {
+  if (!areContainersMatchedToPlan(params.plan.id, params.containers, params.draftPlanId)) {
+    return false;
+  }
+  const nativeState = useStore.getState();
+  const keepHistory = params.mode === 'edit' && nativeState.plan.id === params.plan.id;
+  const plannerPlan = smartpackToPlannerPlan({
+    plan: params.plan,
+    containers: params.containers,
+    containerSpecs: params.containerSpecs,
+    allUnits: params.allUnits,
+    loadingRule: params.loadingRule,
+    repackConfig: params.repackConfig,
+  });
+  nativeState.replacePlan(plannerPlan, { keepHistory });
+  if (params.activeContainerId) {
+    nativeState.setActiveVehicle(params.activeContainerId);
+  }
+  return true;
+}
 
 /**
  * Reuses the native cargo-load-planner 3D Viewport (realistic trucks/containers, warehouse dock,
@@ -35,6 +83,10 @@ export function SmartPackViewport({
   heightClass?: string;
 }) {
   const {
+    hydrated,
+    activeScopeKey,
+    hydratedScopeKey,
+    editorDraft,
     containers: containerSpecs,
     orders,
     units,
@@ -44,10 +96,10 @@ export function SmartPackViewport({
     syncDraftFromPlanner,
   } = useSmartPackStore();
 
+  const nativePlanId = useStore((s) => s.plan.id);
   const nativeView = useStore((s) => s.ui.view);
   const setNativeView = useStore((s) => s.setView);
   const setNativeActiveVehicle = useStore((s) => s.setActiveVehicle);
-  const replaceNativePlan = useStore((s) => s.replacePlan);
   const nativeSelection = useStore((s) => s.ui.selection);
   const nativeSelect = useStore((s) => s.select);
   const nativeRotate = useStore((s) => s.rotateUnit);
@@ -62,6 +114,10 @@ export function SmartPackViewport({
 
   const pushingFromSmartPack = useRef(false);
   const lastPushedSignature = useRef('');
+
+  const draftMatchesPlan =
+    Boolean(hydrated && activeScopeKey && hydratedScopeKey === activeScopeKey) &&
+    areContainersMatchedToPlan(plan.id, containers, editorDraft?.planId ?? null);
 
   // Signature of SmartPack state pushed into native store
   const sourceSignature = useMemo(
@@ -79,49 +135,78 @@ export function SmartPackViewport({
 
   // Push SmartPack plan -> native cargo-load-planner store whenever SmartPack changes
   useEffect(() => {
-    if (sourceSignature === lastPushedSignature.current) return;
+    if (!draftMatchesPlan) {
+      lastPushedSignature.current = '';
+      return;
+    }
+    if (sourceSignature === lastPushedSignature.current && useStore.getState().plan.id === plan.id) return;
     lastPushedSignature.current = sourceSignature;
     pushingFromSmartPack.current = true;
 
-    const plannerPlan = smartpackToPlannerPlan({
+    syncSmartPackPlanToNativeStore({
+      mode,
       plan,
       containers,
       containerSpecs,
       allUnits: units,
       loadingRule,
       repackConfig,
+      activeContainerId,
+      draftPlanId: editorDraft?.planId ?? null,
     });
-    replaceNativePlan(plannerPlan, { keepHistory: mode === 'edit' });
-    if (activeContainerId) setNativeActiveVehicle(activeContainerId);
 
     queueMicrotask(() => {
       pushingFromSmartPack.current = false;
     });
-  }, [sourceSignature, plan, containers, containerSpecs, units, loadingRule, repackConfig, mode, activeContainerId, replaceNativePlan, setNativeActiveVehicle]);
+  }, [
+    draftMatchesPlan,
+    sourceSignature,
+    plan,
+    containers,
+    containerSpecs,
+    units,
+    loadingRule,
+    repackConfig,
+    mode,
+    activeContainerId,
+    editorDraft?.planId,
+  ]);
 
   // Keep active container synced when user switches container in left sidebar
   useEffect(() => {
+    if (!draftMatchesPlan || useStore.getState().plan.id !== plan.id) return;
     if (activeContainerId && useStore.getState().ui.activeVehicleId !== activeContainerId) {
       setNativeActiveVehicle(activeContainerId);
     }
-  }, [activeContainerId, setNativeActiveVehicle]);
+  }, [draftMatchesPlan, plan.id, activeContainerId, setNativeActiveVehicle]);
 
   // Sync SmartPack table selection -> native 3D selection
   useEffect(() => {
-    if (mode !== 'edit') return;
+    if (mode !== 'edit' || !draftMatchesPlan || useStore.getState().plan.id !== plan.id) return;
     const expected = selectedUnitId ? [`${selectedUnitId}#0`] : [];
     const cur = useStore.getState().ui.selection;
     if (cur[0] !== expected[0]) nativeSelect(expected);
-  }, [selectedUnitId, mode, nativeSelect]);
+  }, [selectedUnitId, mode, draftMatchesPlan, plan.id, nativeSelect]);
 
   // Subscribe to native store edits (3D drag, dock drop, R rotate, Delete, Undo/Redo) -> push back to SmartPack
   useEffect(() => {
-    if (mode !== 'edit') return;
+    if (mode !== 'edit' || !draftMatchesPlan) return;
     let prevPlacements = useStore.getState().plan.placements;
     let prevSel = useStore.getState().ui.selection;
 
     const unsub = useStore.subscribe((state) => {
-      if (pushingFromSmartPack.current) {
+      if (pushingFromSmartPack.current || state.plan.id !== plan.id) {
+        prevPlacements = state.plan.placements;
+        prevSel = state.ui.selection;
+        return;
+      }
+      const sp = useSmartPackStore.getState();
+      if (
+        !sp.hydrated ||
+        !sp.activeScopeKey ||
+        sp.hydratedScopeKey !== sp.activeScopeKey ||
+        sp.editorDraft?.planId !== plan.id
+      ) {
         prevPlacements = state.plan.placements;
         prevSel = state.ui.selection;
         return;
@@ -161,14 +246,14 @@ export function SmartPackViewport({
             pls: c.placements.map((p) => [p.unitId, p.posXMm, p.posYMm, p.posZMm, p.rotated90]),
           })),
         });
-        syncDraftFromPlanner(reevaluatedContainers, extracted.removedUnits, selectedId);
+        syncDraftFromPlanner(reevaluatedContainers, extracted.removedUnits, selectedId, plan.id);
       } else if (selChanged) {
-        syncDraftFromPlanner(containers, null, selectedId);
+        syncDraftFromPlanner(containers, null, selectedId, plan.id);
       }
     });
 
     return unsub;
-  }, [mode, plan.id, plan.destCountry, containers, containerSpecs, orders, units, loadingRule, repackConfig, oceanRules, syncDraftFromPlanner]);
+  }, [mode, draftMatchesPlan, plan.id, plan.destCountry, containers, containerSpecs, orders, units, loadingRule, repackConfig, oceanRules, syncDraftFromPlanner]);
 
   const viewOptions: { value: ViewMode; label: string }[] = [
     { value: '3d', label: '3D 视图' },
@@ -239,7 +324,13 @@ export function SmartPackViewport({
       {/* Native Viewport + Optional Simulation Panel */}
       <div className="flex flex-col gap-3 lg:flex-row">
         <div className={`relative w-full min-w-0 shrink-0 overflow-hidden rounded-card border border-line bg-card shadow-card lg:flex-1 ${heightClass}`}>
-          {nativeView === 'plan' ? <PlanView /> : <Viewport kdMode={kdMode} />}
+          {draftMatchesPlan && nativePlanId === plan.id ? (
+            nativeView === 'plan' ? <PlanView /> : <Viewport kdMode={kdMode} />
+          ) : (
+            <div className="flex h-full items-center justify-center text-xs text-muted">
+              正在同步当前方案 3D 视口…
+            </div>
+          )}
         </div>
         {animMode !== 'idle' && (
           <div className="w-full shrink-0 lg:w-80">

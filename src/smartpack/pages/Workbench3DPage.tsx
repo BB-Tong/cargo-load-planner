@@ -17,7 +17,7 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { Button } from '../../ui/common/Button';
 import { Card } from '../../ui/common/Card';
 import { SegmentedControl } from '../../ui/common/fields';
@@ -27,8 +27,22 @@ import { SmartPackViewport } from '../components/SmartPackViewport';
 import { exportContainerStepsCsv } from '../csvDownload';
 import { loadDraftFromSession } from '../draftRecovery';
 import { validateUnitMove } from '../engine';
-import { useSmartPackStore } from '../store';
-import type { SolvedContainer } from '../types';
+import { useSmartPackStore, type Editor3DDraft } from '../store';
+import type { LoadingPlanCandidate, SolvedContainer } from '../types';
+
+export function selectMatchedWorkbenchDraft(params: {
+  hydrated: boolean;
+  activeScopeKey: string | null;
+  hydratedScopeKey: string | null;
+  currentPlan: LoadingPlanCandidate | undefined;
+  editorDraft: Editor3DDraft | null;
+}): Editor3DDraft | null {
+  const { hydrated, activeScopeKey, hydratedScopeKey, currentPlan, editorDraft } = params;
+  if (!hydrated || !activeScopeKey || hydratedScopeKey !== activeScopeKey) return null;
+  if (!currentPlan || !editorDraft || editorDraft.planId !== currentPlan.id) return null;
+  if (!editorDraft.containers.every((c) => c.planId === currentPlan.id)) return null;
+  return editorDraft;
+}
 
 export function Workbench3DPage() {
   const {
@@ -92,8 +106,32 @@ export function Workbench3DPage() {
   const taskPlans = plans.filter((p) => p.taskNo === activeTaskNo);
   const displayPlans = taskPlans.length > 0 ? taskPlans : plans.slice(0, 3);
   const currentPlan = displayPlans.find((p) => p.id === activePlanId) ?? displayPlans[0];
+  const scopeReady = Boolean(hydrated && activeScopeKey && hydratedScopeKey === activeScopeKey);
+  const matchedDraft = selectMatchedWorkbenchDraft({
+    hydrated,
+    activeScopeKey,
+    hydratedScopeKey,
+    currentPlan,
+    editorDraft,
+  });
+  const currentPlanId = currentPlan?.id ?? '';
 
-  if (!currentPlan || !editorDraft) {
+  useEffect(() => {
+    if (scopeReady && currentPlanId && !matchedDraft) {
+      setActivePlan(currentPlanId);
+    }
+  }, [scopeReady, currentPlanId, matchedDraft, setActivePlan]);
+
+  if (!scopeReady) {
+    return (
+      <Card className="p-8 text-center">
+        <div className="text-sm font-semibold text-ink">正在同步当前账号的装柜工作台…</div>
+        <p className="mt-1 text-xs text-muted">完成当前身份与授权范围校验后显示方案数据。</p>
+      </Card>
+    );
+  }
+
+  if (!currentPlan) {
     return (
       <Card className="p-8 text-center">
         <div className="text-sm font-semibold text-ink">暂无装柜方案</div>
@@ -105,11 +143,11 @@ export function Workbench3DPage() {
     );
   }
 
-  if (!hydrated || !activeScopeKey || hydratedScopeKey !== activeScopeKey) {
+  if (!matchedDraft) {
     return (
       <Card className="p-8 text-center">
-        <div className="text-sm font-semibold text-ink">正在同步当前账号的装柜工作台…</div>
-        <p className="mt-1 text-xs text-muted">完成当前身份与授权范围校验后显示方案数据。</p>
+        <div className="text-sm font-semibold text-ink">正在切换装柜方案视图…</div>
+        <p className="mt-1 text-xs text-muted">等待当前方案与 3D 草稿绑定完成后再渲染视口。</p>
       </Card>
     );
   }
@@ -122,22 +160,23 @@ export function Workbench3DPage() {
   const recoveredDraft =
     canEditPlan &&
     currentUserId &&
-    !editorDraft.dirty &&
+    !matchedDraft.dirty &&
     !dismissedDraftPlanIds.includes(currentPlan.id)
       ? loadDraftFromSession(currentUserId, currentPlan.id)
       : null;
 
   const activeCtn =
-    editorDraft.containers.find((c) => c.id === editorDraft.activeContainerId) ?? editorDraft.containers[0];
+    matchedDraft.containers.find((c) => c.id === matchedDraft.activeContainerId) ?? matchedDraft.containers[0];
   const containerSpec = containers.find((c) => c.code === activeCtn?.containerCode) ?? containers[0];
-  const selectedPlacement = activeCtn?.placements.find((p) => p.unitId === editorDraft.selectedUnitId) ?? null;
+  const selectedPlacement = activeCtn?.placements.find((p) => p.unitId === matchedDraft.selectedUnitId) ?? null;
 
-  const placedInDraftIds = new Set(editorDraft.containers.flatMap((c) => c.placements.map((p) => p.unitId)));
+  const placedInDraftIds = new Set(matchedDraft.containers.flatMap((c) => c.placements.map((p) => p.unitId)));
   const unplannedUnits = units.filter((u) => currentPlan.orderIds.includes(u.orderId) && !placedInDraftIds.has(u.id));
+  const activePrintCtn = printCtn && printCtn.planId === currentPlan.id ? printCtn : null;
 
   const handleExportSteps = () => {
     if (!activeCtn) return;
-    if (editorDraft.dirty) {
+    if (matchedDraft.dirty) {
       exportContainerStepsCsv(activeCtn, currentPlan.orderNos);
       showToast('当前草稿尚未保存至服务端，已按本地 3D 草稿导出步骤卡', 'warn');
       return;
@@ -231,7 +270,7 @@ export function Workbench3DPage() {
             规则轨迹 ({currentPlan.ruleHits.length})
           </Button>
           <Button size="sm" variant="ghost" icon={<FileSpreadsheet className="h-3.5 w-3.5" />} onClick={() => setSummaryModalOpen(true)}>
-            柜级总览 ({editorDraft.containers.length})
+            柜级总览 ({matchedDraft.containers.length})
           </Button>
         </div>
 
@@ -290,7 +329,7 @@ export function Workbench3DPage() {
             <AlertTriangle className="h-4 w-4 shrink-0" />
             <span>
               版本冲突：{activeConflict.message}
-              {editorDraft.dirty ? '（您当前的 3D 修改已自动备份至浏览器草稿）' : ''}
+              {matchedDraft.dirty ? '（您当前的 3D 修改已自动备份至浏览器草稿）' : ''}
             </span>
           </div>
           <Button size="sm" variant="danger" onClick={() => dismissConflictAndReload()}>
@@ -360,7 +399,7 @@ export function Workbench3DPage() {
               <div className="text-xs font-semibold text-ink">本方案柜清单</div>
               <div className="num font-mono text-[10.5px] text-muted">{currentPlan.planNo}</div>
             </div>
-            {editorDraft.dirty && <span className="rounded bg-warn-soft px-1.5 py-0.5 text-[10px] font-semibold text-warn">未保存</span>}
+            {matchedDraft.dirty && <span className="rounded bg-warn-soft px-1.5 py-0.5 text-[10px] font-semibold text-warn">未保存</span>}
           </div>
 
           {canEditPlan && (
@@ -377,7 +416,7 @@ export function Workbench3DPage() {
           )}
 
           <div className="space-y-1.5 overflow-y-auto">
-            {editorDraft.containers.map((c) => {
+            {matchedDraft.containers.map((c) => {
               const active = c.id === activeCtn?.id;
               return (
                 <div
@@ -478,9 +517,9 @@ export function Workbench3DPage() {
                 mode={canEditPlan ? 'edit' : 'preview'}
                 kdMode={true}
                 plan={currentPlan}
-                containers={editorDraft.containers}
+                containers={matchedDraft.containers}
                 activeContainerId={activeCtn.id}
-                selectedUnitId={editorDraft.selectedUnitId}
+                selectedUnitId={matchedDraft.selectedUnitId}
                 heightClass="h-[490px]"
               />
             </>
@@ -611,7 +650,7 @@ export function Workbench3DPage() {
               onChange={setBottomTab}
               options={[
                 { value: 'inside', label: `柜内步骤明细 (${activeCtn.placements.length})` },
-                { value: 'removed', label: `货台暂存 / 已移除 (${editorDraft.removedUnits.length})` },
+                { value: 'removed', label: `货台暂存 / 已移除 (${matchedDraft.removedUnits.length})` },
                 { value: 'unplanned', label: `订单未装柜明细 (${unplannedUnits.length})` },
               ]}
             />
@@ -641,7 +680,7 @@ export function Workbench3DPage() {
                       key={p.unitId}
                       onClick={() => setEditorSelectedUnit(p.unitId)}
                       className={`cursor-pointer border-b border-line/60 ${
-                        p.unitId === editorDraft.selectedUnitId ? 'bg-accent-soft/60' : 'hover:bg-black/[0.02]'
+                        p.unitId === matchedDraft.selectedUnitId ? 'bg-accent-soft/60' : 'hover:bg-black/[0.02]'
                       }`}
                     >
                       <td className="num px-2 py-1.5 font-mono font-semibold text-accent-strong">第 {p.loadStepNo} 步</td>
@@ -691,7 +730,7 @@ export function Workbench3DPage() {
                   </tr>
                 </thead>
                 <tbody>
-                  {(bottomTab === 'removed' ? editorDraft.removedUnits : unplannedUnits).map((u) => (
+                  {(bottomTab === 'removed' ? matchedDraft.removedUnits : unplannedUnits).map((u) => (
                     <tr key={u.id} className="border-b border-line/60 hover:bg-black/[0.02]">
                       <td className="num px-2 py-2 font-mono font-semibold text-ink">{u.unitCode}</td>
                       <td className="px-2 py-2">{u.unitName}</td>
@@ -716,7 +755,7 @@ export function Workbench3DPage() {
                       </td>
                     </tr>
                   ))}
-                  {(bottomTab === 'removed' ? editorDraft.removedUnits : unplannedUnits).length === 0 && (
+                  {(bottomTab === 'removed' ? matchedDraft.removedUnits : unplannedUnits).length === 0 && (
                     <tr>
                       <td colSpan={6} className="py-6 text-center text-muted">
                         当前列表为空
@@ -846,7 +885,7 @@ export function Workbench3DPage() {
                   </tr>
                 </thead>
                 <tbody>
-                  {editorDraft.containers.map((c) => (
+                  {matchedDraft.containers.map((c) => (
                     <tr key={c.id} className="border-b border-line/60">
                       <td className="px-2 py-2">
                         <input
@@ -903,7 +942,7 @@ export function Workbench3DPage() {
       )}
 
       {/* Modal 4: Printable Instructions */}
-      {printCtn && (
+      {activePrintCtn && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4">
           <Card className="w-full max-w-4xl p-6">
             <div className="flex items-center justify-between border-b border-line pb-3">
@@ -919,10 +958,10 @@ export function Workbench3DPage() {
             </div>
             <div className="mt-4 max-h-[70vh] space-y-4 overflow-y-auto text-xs">
               <div className="grid grid-cols-4 gap-3 rounded-lg border border-line bg-canvas p-3">
-                <div>虚拟柜号：<b>{printCtn.virtualCtnNo ?? `草稿#${printCtn.containerSeq}`}</b></div>
-                <div>柜型：<b>{printCtn.containerCode}</b></div>
-                <div>满载率：<b>{printCtn.volumeLoadPct}%</b></div>
-                <div>VGM总重：<b>{printCtn.checks.vgmWeightKg} kg</b></div>
+                <div>虚拟柜号：<b>{activePrintCtn.virtualCtnNo ?? `草稿#${activePrintCtn.containerSeq}`}</b></div>
+                <div>柜型：<b>{activePrintCtn.containerCode}</b></div>
+                <div>满载率：<b>{activePrintCtn.volumeLoadPct}%</b></div>
+                <div>VGM总重：<b>{activePrintCtn.checks.vgmWeightKg} kg</b></div>
               </div>
               <table className="w-full border-collapse border border-line-strong text-left">
                 <thead>
@@ -936,7 +975,7 @@ export function Workbench3DPage() {
                   </tr>
                 </thead>
                 <tbody>
-                  {printCtn.placements.map((p) => (
+                  {activePrintCtn.placements.map((p) => (
                     <tr key={p.unitId}>
                       <td className="num border border-line-strong px-2 py-1.5 font-mono font-bold">{p.loadStepNo}</td>
                       <td className="num border border-line-strong px-2 py-1.5 font-mono">{p.unitCode}</td>

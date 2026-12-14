@@ -1,5 +1,6 @@
 import { create } from 'zustand';
 import { t } from '../i18n';
+import * as apiClient from './api/client';
 import { ApiError, authApi, setSessionExpiredHandler } from './api/client';
 import { useSmartPackStore } from './store';
 import type { AuthUser } from './types';
@@ -17,6 +18,17 @@ export interface AuthState {
   clearError: () => void;
 }
 
+let authEpoch = 0;
+
+function notifyApiSessionChanged(): void {
+  if (
+    Object.keys(apiClient).includes('bumpApiSessionEpoch') &&
+    typeof apiClient.bumpApiSessionEpoch === 'function'
+  ) {
+    apiClient.bumpApiSessionEpoch();
+  }
+}
+
 function syncSmartPackScopeFromUser(user: AuthUser) {
   useSmartPackStore.getState().syncAuthScope(user);
 }
@@ -28,25 +40,31 @@ export const useAuthStore = create<AuthState>((set) => ({
   sessionExpiredNotice: null,
 
   checkSession: async () => {
+    const reqEpoch = ++authEpoch;
     set({ status: 'loading', error: null });
     try {
       const { user } = await authApi.me();
+      if (authEpoch !== reqEpoch) return;
       syncSmartPackScopeFromUser(user);
       set({ status: 'authenticated', user, sessionExpiredNotice: null });
     } catch {
+      if (authEpoch !== reqEpoch) return;
       useSmartPackStore.getState().clearAuthScope();
       set({ status: 'unauthenticated', user: null });
     }
   },
 
   login: async (username, password, orgCode) => {
+    const reqEpoch = ++authEpoch;
     set({ error: null });
     try {
       const { user } = await authApi.login({ username, password, orgCode: orgCode || undefined });
+      if (authEpoch !== reqEpoch) return false;
       syncSmartPackScopeFromUser(user);
       set({ status: 'authenticated', user, error: null, sessionExpiredNotice: null });
       return true;
     } catch (err) {
+      if (authEpoch !== reqEpoch) return false;
       const msg = err instanceof ApiError ? err.message : t('sp.auth.loginFailed');
       set({ error: msg });
       return false;
@@ -54,24 +72,29 @@ export const useAuthStore = create<AuthState>((set) => ({
   },
 
   logout: async () => {
+    authEpoch += 1;
+    notifyApiSessionChanged();
+    useSmartPackStore.getState().clearAuthScope();
+    set({ status: 'unauthenticated', user: null, error: null });
     try {
       await authApi.logout();
     } catch {
       // ignore network error on logout
     }
-    useSmartPackStore.getState().clearAuthScope();
-    set({ status: 'unauthenticated', user: null, error: null });
   },
 
   changePassword: async (currentPassword, newPassword) => {
+    const reqEpoch = authEpoch;
     set({ error: null });
     try {
       const { user } = await authApi.changePassword({ currentPassword, newPassword });
+      if (authEpoch !== reqEpoch) return false;
       syncSmartPackScopeFromUser(user);
       useSmartPackStore.setState({ hydrateError: null });
       set({ user, error: null });
       return true;
     } catch (err) {
+      if (authEpoch !== reqEpoch) return false;
       const msg = err instanceof ApiError ? err.message : t('sp.auth.changePasswordFailed');
       set({ error: msg });
       return false;
@@ -79,6 +102,8 @@ export const useAuthStore = create<AuthState>((set) => ({
   },
 
   markSessionExpired: (message) => {
+    authEpoch += 1;
+    notifyApiSessionChanged();
     useSmartPackStore.getState().clearAuthScope();
     set({
       status: 'unauthenticated',

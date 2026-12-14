@@ -5,6 +5,7 @@ import { stopColor } from '../domain/colors';
 import { allowedOrientations, lineIdOfUnit, orientedSize, unitIdOf } from '../domain/geometry';
 import { uid } from '../domain/ids';
 import { createVehicle } from '../domain/presets';
+import { defaultSettings } from '../domain/settings';
 import type {
   CargoLine,
   ColorMode,
@@ -134,6 +135,7 @@ export interface StoreState {
   undo: () => void;
   redo: () => void;
   replacePlan: (plan: Plan, opts?: { keepHistory?: boolean }) => void;
+  resetSession: () => void;
 
   // plan meta / settings ------------------------------------------------
   renamePlan: (name: string) => void;
@@ -264,6 +266,31 @@ function normaliseSequences(d: Draft<Plan>) {
   [...d.stops].sort((a, b) => a.sequence - b.sequence).forEach((s, i) => (s.sequence = i + 1));
 }
 
+function createEmptySessionPlan(): Plan {
+  const emptyVehicle = createVehicle('container-40hc', 'empty-session-vehicle');
+  emptyVehicle.name = '';
+  return {
+    version: 1,
+    id: '',
+    name: '',
+    meta: {
+      date: '',
+      time: '',
+      dock: '',
+      route: '',
+      returnKm: 0,
+      driver: '',
+      notes: '',
+    },
+    customers: [],
+    stops: [],
+    lines: [],
+    vehicles: [emptyVehicle],
+    placements: {},
+    settings: defaultSettings(),
+  };
+}
+
 export const useStore = create<StoreState>()((set, get) => {
   const seed = createSeedPlan();
 
@@ -304,6 +331,18 @@ export const useStore = create<StoreState>()((set, get) => {
         past: opts?.keepHistory ? [...past, current].slice(-HISTORY_LIMIT) : [],
         future: [],
         ui: { ...initialUi(plan), view: ui.view, colorMode: ui.colorMode, toasts: ui.toasts, paletteOpen: ui.paletteOpen },
+      });
+    },
+    resetSession: () => {
+      optimiseJob?.cancel();
+      optimiseJob = null;
+      const empty = createEmptySessionPlan();
+      set({
+        plan: empty,
+        past: [],
+        future: [],
+        library: [],
+        ui: initialUi(empty),
       });
     },
 

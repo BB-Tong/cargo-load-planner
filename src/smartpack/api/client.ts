@@ -224,6 +224,19 @@ export function translateApiError(
 
 let sessionExpiredHandler: ((message: string) => void) | null = null;
 let activeRefreshPromise: Promise<boolean> | null = null;
+let activeRefreshEpoch = 0;
+let apiSessionEpoch = 0;
+
+export function getApiSessionEpoch(): number {
+  return apiSessionEpoch;
+}
+
+export function bumpApiSessionEpoch(): number {
+  apiSessionEpoch += 1;
+  activeRefreshPromise = null;
+  activeRefreshEpoch = 0;
+  return apiSessionEpoch;
+}
 
 export function setSessionExpiredHandler(fn: (message: string) => void): void {
   sessionExpiredHandler = fn;
@@ -255,22 +268,30 @@ async function parseErrorResponse(res: Response): Promise<ApiError> {
   return new ApiError(res.status, 'REQUEST_ERROR', translateApiError('REQUEST_ERROR', res.status));
 }
 
-async function tryRefreshSession(): Promise<boolean> {
-  if (activeRefreshPromise) return activeRefreshPromise;
-  activeRefreshPromise = (async () => {
+async function tryRefreshSession(expectedEpoch: number): Promise<boolean> {
+  if (activeRefreshPromise && activeRefreshEpoch === expectedEpoch) {
+    return activeRefreshPromise;
+  }
+  let pending!: Promise<boolean>;
+  pending = (async () => {
     try {
       const res = await fetch('/api/v1/auth/refresh', {
         method: 'POST',
         credentials: 'include',
       });
-      return res.ok;
+      return res.ok && apiSessionEpoch === expectedEpoch;
     } catch {
       return false;
     } finally {
-      activeRefreshPromise = null;
+      if (activeRefreshPromise === pending) {
+        activeRefreshPromise = null;
+        activeRefreshEpoch = 0;
+      }
     }
   })();
-  return activeRefreshPromise;
+  activeRefreshPromise = pending;
+  activeRefreshEpoch = expectedEpoch;
+  return pending;
 }
 
 export async function requestJson<T>(
@@ -278,6 +299,11 @@ export async function requestJson<T>(
   init: Omit<RequestInit, 'body'> & { body?: unknown } = {},
 ): Promise<T> {
   const url = path.startsWith('/api/') ? path : `/api/v1${path}`;
+  const reqSessionEpoch = apiSessionEpoch;
+  const isSessionScoped = !isAuthEndpoint(url);
+  if (url.includes('/auth/logout')) {
+    bumpApiSessionEpoch();
+  }
   const isFormData = typeof FormData !== 'undefined' && init.body instanceof FormData;
   const headers = new Headers(init.headers);
   let body: BodyInit | undefined;
@@ -309,13 +335,29 @@ export async function requestJson<T>(
     throw new ApiError(0, 'NETWORK_ERROR', translateApiError('NETWORK_ERROR', 0));
   }
 
+  if (isSessionScoped && apiSessionEpoch !== reqSessionEpoch) {
+    throw new ApiError(401, 'STALE_SESSION', translateApiError('UNAUTHORIZED', 401));
+  }
+
   if (res.status === 401 && !isAuthEndpoint(url)) {
-    const refreshed = await tryRefreshSession();
+    const refreshed = await tryRefreshSession(reqSessionEpoch);
+    if (apiSessionEpoch !== reqSessionEpoch) {
+      throw new ApiError(401, 'STALE_SESSION', translateApiError('UNAUTHORIZED', 401));
+    }
     if (refreshed) {
-      res = await doFetch();
+      try {
+        res = await doFetch();
+      } catch {
+        throw new ApiError(0, 'NETWORK_ERROR', translateApiError('NETWORK_ERROR', 0));
+      }
+      if (apiSessionEpoch !== reqSessionEpoch) {
+        throw new ApiError(401, 'STALE_SESSION', translateApiError('UNAUTHORIZED', 401));
+      }
     } else {
       const err = await parseErrorResponse(res);
-      sessionExpiredHandler?.(err.message);
+      if (apiSessionEpoch === reqSessionEpoch) {
+        sessionExpiredHandler?.(err.message);
+      }
       throw err;
     }
   }
@@ -324,11 +366,23 @@ export async function requestJson<T>(
     throw await parseErrorResponse(res);
   }
 
+  if (url.includes('/auth/login')) {
+    bumpApiSessionEpoch();
+  }
+
+  if (isSessionScoped && apiSessionEpoch !== reqSessionEpoch) {
+    throw new ApiError(401, 'STALE_SESSION', translateApiError('UNAUTHORIZED', 401));
+  }
+
   if (res.status === 204) {
     return undefined as T;
   }
 
-  return (await res.json()) as T;
+  const data = (await res.json()) as T;
+  if (isSessionScoped && apiSessionEpoch !== reqSessionEpoch) {
+    throw new ApiError(401, 'STALE_SESSION', translateApiError('UNAUTHORIZED', 401));
+  }
+  return data;
 }
 
 export const authApi = {

@@ -1,4 +1,11 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { useStore } from '../state/store';
+import {
+  areContainersMatchedToPlan,
+  syncSmartPackPlanToNativeStore,
+} from './components/SmartPackViewport';
+import { selectMatchedWorkbenchDraft } from './pages/Workbench3DPage';
+import { smartpackToPlannerPlan } from './plannerBridge';
 import {
   DEFAULT_STRATEGY,
   SEED_CONTAINERS,
@@ -49,7 +56,16 @@ const mockApiState = vi.hoisted(() => ({
   authChangePassword: vi.fn(),
   masterGetAll: vi.fn(),
   ordersList: vi.fn(),
+  ordersUpdateUnit: vi.fn(),
   plansList: vi.fn(),
+  plansSolve: vi.fn(),
+  plansSaveDraft: vi.fn(),
+  plansRepackContainer: vi.fn(),
+  plansRepackOrder: vi.fn(),
+  plansSelect: vi.fn(),
+  plansVoidContainers: vi.fn(),
+  plansListVersions: vi.fn(),
+  plansRollbackVersion: vi.fn(),
   integrationOverview: vi.fn(),
 }));
 
@@ -79,9 +95,20 @@ vi.mock('./api/client', () => {
     },
     ordersApi: {
       list: mockApiState.ordersList,
+      updateUnit: mockApiState.ordersUpdateUnit,
     },
     plansApi: {
       list: mockApiState.plansList,
+      solve: mockApiState.plansSolve,
+      saveDraft: mockApiState.plansSaveDraft,
+      repackContainer: mockApiState.plansRepackContainer,
+      repackOrder: mockApiState.plansRepackOrder,
+      select: mockApiState.plansSelect,
+      voidContainers: mockApiState.plansVoidContainers,
+      listVersions: mockApiState.plansListVersions,
+      rollbackVersion: mockApiState.plansRollbackVersion,
+      stepsCsvUrl: (planId: string, containerId: string) =>
+        `/api/v1/plans/${encodeURIComponent(planId)}/containers/${encodeURIComponent(containerId)}/steps.csv`,
     },
     integrationApi: {
       overview: mockApiState.integrationOverview,
@@ -90,6 +117,7 @@ vi.mock('./api/client', () => {
   };
 });
 
+import { ApiError } from './api/client';
 import { useAuthStore } from './authStore';
 import { loadDraftFromSession, saveDraftToSession } from './draftRecovery';
 import { buildUserScopeKey, useSmartPackStore } from './store';
@@ -426,5 +454,490 @@ describe('same-tab account isolation and stale response guards (R2-P0-8)', () =>
     expect(state.plans).toEqual([]);
     expect(state.orders).toEqual([]);
     expect(state.editorDraft).toBeNull();
+  });
+});
+
+describe('R3-P0-1 native 3D store, late write responses, workbench guard, and draft recovery', () => {
+  const userA: AuthUser = {
+    userId: 'user-a',
+    organizationId: 'org-1',
+    username: 'planner_aion',
+    displayName: 'AION Plan',
+    role: 'LOAD_PLANNER',
+    allowedBrands: ['GAC_AION'],
+    mustChangePassword: false,
+  };
+  const userB: AuthUser = {
+    userId: 'user-b',
+    organizationId: 'org-1',
+    username: 'planner_trumpchi',
+    displayName: 'Trumpchi Plan',
+    role: 'LOAD_PLANNER',
+    allowedBrands: ['GAC_TRUMPCHI'],
+    mustChangePassword: false,
+  };
+
+  const masterPayload = {
+    containers: SEED_CONTAINERS,
+    parts: [],
+    oceanRules: SEED_OCEAN_RULES,
+    loadingRule: SEED_LOADING_RULE,
+    repackConfig: SEED_REPACK_CONFIG,
+    ruleConfigVersion: 1,
+    thresholds: null,
+  };
+
+  const origWindow = (globalThis as { window?: unknown }).window;
+
+  function loadNativePlanWithHistory(
+    plan: LoadingPlanCandidate,
+    unit: LoadingUnit,
+  ) {
+    const plannerPlan = smartpackToPlannerPlan({
+      plan,
+      containers: plan.containers,
+      containerSpecs: SEED_CONTAINERS,
+      allUnits: [unit],
+      loadingRule: SEED_LOADING_RULE,
+      repackConfig: SEED_REPACK_CONFIG,
+    });
+    useStore.getState().replacePlan(plannerPlan, { keepHistory: false });
+    useStore.getState().moveUnit(`${unit.id}#0`, { x: 1, y: 0.5, z: 0 });
+    useStore.getState().moveUnit(`${unit.id}#0`, { x: 2, y: 0.5, z: 0 });
+    useStore.getState().undo();
+    expect(useStore.getState().plan.id).toBe(plan.id);
+    expect(useStore.getState().past.length).toBeGreaterThan(0);
+    expect(useStore.getState().future.length).toBeGreaterThan(0);
+  }
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    useSmartPackStore.getState().clearAuthScope();
+    useAuthStore.setState({
+      status: 'unauthenticated',
+      user: null,
+      error: null,
+      sessionExpiredNotice: null,
+    });
+    mockApiState.masterGetAll.mockResolvedValue(masterPayload);
+    mockApiState.authLogout.mockResolvedValue({ ok: true });
+    mockApiState.integrationOverview.mockResolvedValue({
+      inboundLogs: [],
+      outboundLogs: [],
+      actualRecords: [],
+    });
+  });
+
+  afterEach(() => {
+    if (origWindow === undefined) {
+      delete (globalThis as { window?: unknown }).window;
+    } else {
+      (globalThis as { window?: unknown }).window = origWindow;
+    }
+  });
+
+  it('clears native 3D plan and undo/redo history on account switch, logout, session expiry, and authorization narrowing', async () => {
+    const orderA = makeOrder('ord-a', 'AION-001', 'GAC_AION');
+    const unitA = makeUnit('unit-a', orderA.id, orderA.orderNo);
+    const planA = makePlan('plan-a', 'PLAN-A-01', 'GAC_AION', orderA.id, unitA.id);
+
+    const orderB = makeOrder('ord-b', 'TC-001', 'GAC_TRUMPCHI');
+    const unitB = makeUnit('unit-b', orderB.id, orderB.orderNo);
+    const planB = makePlan('plan-b', 'PLAN-B-01', 'GAC_TRUMPCHI', orderB.id, unitB.id);
+
+    // 1. Account switch: userA -> userB
+    mockApiState.authLogin.mockResolvedValueOnce({ user: userA });
+    await useAuthStore.getState().login('planner_aion', 'pass');
+    mockApiState.ordersList.mockResolvedValueOnce({ orders: [orderA], items: [], units: [unitA] });
+    mockApiState.plansList.mockResolvedValueOnce({ plans: [planA] });
+    await useSmartPackStore.getState().hydrateAll();
+
+    loadNativePlanWithHistory(planA, unitA);
+
+    mockApiState.authLogin.mockResolvedValueOnce({ user: userB });
+    await useAuthStore.getState().login('planner_trumpchi', 'pass');
+
+    let native = useStore.getState();
+    expect(native.plan.id).toBe('');
+    expect(native.plan.lines).toEqual([]);
+    expect(Object.keys(native.plan.placements)).toEqual([]);
+    expect(native.past).toEqual([]);
+    expect(native.future).toEqual([]);
+    expect(native.ui.selection).toEqual([]);
+
+    // 2. Logout
+    mockApiState.ordersList.mockResolvedValueOnce({ orders: [orderB], items: [], units: [unitB] });
+    mockApiState.plansList.mockResolvedValueOnce({ plans: [planB] });
+    await useSmartPackStore.getState().hydrateAll();
+    loadNativePlanWithHistory(planB, unitB);
+
+    await useAuthStore.getState().logout();
+    native = useStore.getState();
+    expect(native.plan.id).toBe('');
+    expect(native.plan.lines).toEqual([]);
+    expect(Object.keys(native.plan.placements)).toEqual([]);
+    expect(native.past).toEqual([]);
+    expect(native.future).toEqual([]);
+
+    // 3. Same-account authorization narrowing
+    const dualUser: AuthUser = { ...userA, allowedBrands: ['GAC_AION', 'GAC_TRUMPCHI'] };
+    const narrowedUser: AuthUser = { ...userA, allowedBrands: ['GAC_AION'] };
+    const orderTC = makeOrder('ord-tc', 'TC-900', 'GAC_TRUMPCHI');
+    const unitTC = makeUnit('unit-tc', orderTC.id, orderTC.orderNo);
+    const planTC = makePlan('plan-tc', 'PLAN-TC-900', 'GAC_TRUMPCHI', orderTC.id, unitTC.id);
+
+    mockApiState.authMe.mockResolvedValueOnce({ user: dualUser });
+    await useAuthStore.getState().checkSession();
+    mockApiState.ordersList.mockResolvedValueOnce({ orders: [orderTC], items: [], units: [unitTC] });
+    mockApiState.plansList.mockResolvedValueOnce({ plans: [planTC] });
+    await useSmartPackStore.getState().hydrateAll();
+    loadNativePlanWithHistory(planTC, unitTC);
+
+    mockApiState.authMe.mockResolvedValueOnce({ user: narrowedUser });
+    await useAuthStore.getState().checkSession();
+
+    // 4. Session expiry
+    mockApiState.authLogin.mockResolvedValueOnce({ user: userA });
+    await useAuthStore.getState().login('planner_aion', 'pass');
+    mockApiState.ordersList.mockResolvedValueOnce({ orders: [orderA], items: [], units: [unitA] });
+    mockApiState.plansList.mockResolvedValueOnce({ plans: [planA] });
+    await useSmartPackStore.getState().hydrateAll();
+    loadNativePlanWithHistory(planA, unitA);
+
+    useAuthStore.getState().markSessionExpired('expired');
+    native = useStore.getState();
+    expect(native.plan.id).toBe('');
+    expect(native.plan.lines).toEqual([]);
+    expect(Object.keys(native.plan.placements)).toEqual([]);
+    expect(native.past).toEqual([]);
+    expect(native.future).toEqual([]);
+  });
+
+  it('ignores late write/read responses and late auth checkSession from a previous session or wider authorization', async () => {
+    const orderA = makeOrder('ord-a', 'AION-001', 'GAC_AION');
+    const unitA = makeUnit('unit-a', orderA.id, orderA.orderNo);
+    const planA = makePlan('plan-a', 'PLAN-A-01', 'GAC_AION', orderA.id, unitA.id);
+    const planAUpdated = { ...planA, version: 2, currentVersionNo: 2 };
+
+    const orderB = makeOrder('ord-b', 'TC-001', 'GAC_TRUMPCHI');
+    const unitB = makeUnit('unit-b', orderB.id, orderB.orderNo);
+    const planB = makePlan('plan-b', 'PLAN-B-01', 'GAC_TRUMPCHI', orderB.id, unitB.id);
+
+    // Login & hydrate userA
+    mockApiState.authLogin.mockResolvedValueOnce({ user: userA });
+    await useAuthStore.getState().login('planner_aion', 'pass');
+    mockApiState.ordersList.mockResolvedValueOnce({ orders: [orderA], items: [], units: [unitA] });
+    mockApiState.plansList.mockResolvedValueOnce({ plans: [planA] });
+    await useSmartPackStore.getState().hydrateAll();
+
+    // Start slow write & read requests under userA
+    const deferredSolve = createDeferred<{ taskNo: string; plans: LoadingPlanCandidate[] }>();
+    const deferredSave = createDeferred<{ plan: LoadingPlanCandidate }>();
+    const deferredSaveConflict = createDeferred<{ plan: LoadingPlanCandidate }>();
+    const deferredRepackCtn = createDeferred<{ plan: LoadingPlanCandidate }>();
+    const deferredRepackOrder = createDeferred<{ plan: LoadingPlanCandidate }>();
+    const deferredVersions = createDeferred<{ versions: Array<{ versionNo: number }> }>();
+    const deferredSelect = createDeferred<{ plan: LoadingPlanCandidate }>();
+    const deferredRollback = createDeferred<{ plan: LoadingPlanCandidate }>();
+    const deferredVoidCtn = createDeferred<{ plan: LoadingPlanCandidate }>();
+    const deferredUpdateUnit = createDeferred<{ unit: LoadingUnit }>();
+    const deferredCheckMe = createDeferred<{ user: AuthUser }>();
+
+    mockApiState.plansSolve.mockReturnValueOnce(deferredSolve.promise);
+    mockApiState.plansSaveDraft
+      .mockReturnValueOnce(deferredSave.promise)
+      .mockReturnValueOnce(deferredSaveConflict.promise);
+    mockApiState.plansRepackContainer.mockReturnValueOnce(deferredRepackCtn.promise);
+    mockApiState.plansRepackOrder.mockReturnValueOnce(deferredRepackOrder.promise);
+    mockApiState.plansListVersions.mockReturnValueOnce(deferredVersions.promise);
+    mockApiState.plansSelect.mockReturnValueOnce(deferredSelect.promise);
+    mockApiState.plansRollbackVersion.mockReturnValueOnce(deferredRollback.promise);
+    mockApiState.plansVoidContainers.mockReturnValueOnce(deferredVoidCtn.promise);
+    mockApiState.ordersUpdateUnit.mockReturnValueOnce(deferredUpdateUnit.promise);
+    mockApiState.authMe.mockReturnValueOnce(deferredCheckMe.promise);
+
+    const pSolve = useSmartPackStore.getState().solveOrders([orderA.id], [unitA.id], DEFAULT_STRATEGY);
+    const pSave = useSmartPackStore.getState().saveEditorDraft();
+    const pSaveConflict = useSmartPackStore.getState().saveEditorDraft();
+    const pRepackCtn = useSmartPackStore.getState().repackDraftSingleContainer(planA.containers[0].id);
+    const pRepackOrder = useSmartPackStore.getState().repackDraftOrder();
+    const pVersions = useSmartPackStore.getState().fetchPlanVersions(planA.id);
+    const pSelect = useSmartPackStore.getState().selectPlan(planA.id);
+    const pRollback = useSmartPackStore.getState().rollbackPlanVersion(planA.id, 1);
+    const pVoidCtn = useSmartPackStore.getState().voidContainers(planA.id, [planA.containers[0].id]);
+    const pUpdateUnit = useSmartPackStore.getState().overrideUnitAttr(unitA.id, 'D', true, '9');
+    const pCheckMe = useAuthStore.getState().checkSession();
+
+    // Switch to userB and hydrate planB while all userA requests are still in flight
+    mockApiState.authLogin.mockResolvedValueOnce({ user: userB });
+    await useAuthStore.getState().login('planner_trumpchi', 'pass');
+    mockApiState.ordersList.mockResolvedValueOnce({ orders: [orderB], items: [], units: [unitB] });
+    mockApiState.plansList.mockResolvedValueOnce({ plans: [planB] });
+    await useSmartPackStore.getState().hydrateAll();
+
+    useSmartPackStore.getState().setPage('orders');
+
+    // Now resolve/reject all late userA responses
+    deferredSolve.resolve({ taskNo: planA.taskNo, plans: [planAUpdated] });
+    deferredSave.resolve({ plan: planAUpdated });
+    deferredSaveConflict.reject(new ApiError(409, 'OPTIMISTIC_LOCK_CONFLICT', 'stale conflict'));
+    deferredRepackCtn.resolve({ plan: planAUpdated });
+    deferredRepackOrder.resolve({ plan: planAUpdated });
+    deferredVersions.resolve({ versions: [{ versionNo: 99 }] });
+    deferredSelect.resolve({ plan: planAUpdated });
+    deferredRollback.resolve({ plan: planAUpdated });
+    deferredVoidCtn.resolve({ plan: planAUpdated });
+    deferredUpdateUnit.resolve({ unit: { ...unitA, bearingLevel: 'D', isHazmat: true } });
+    deferredCheckMe.resolve({ user: userA });
+
+    await Promise.all([
+      pSolve,
+      pSave,
+      pSaveConflict,
+      pRepackCtn,
+      pRepackOrder,
+      pVersions,
+      pSelect,
+      pRollback,
+      pVoidCtn,
+      pUpdateUnit,
+      pCheckMe,
+    ]);
+
+    const authAfter = useAuthStore.getState();
+    expect(authAfter.user?.userId).toBe('user-b');
+    expect(authAfter.status).toBe('authenticated');
+
+    const spAfter = useSmartPackStore.getState();
+    expect(spAfter.activeScopeKey).toBe(buildUserScopeKey(userB));
+    expect(spAfter.activePlanId).toBe('plan-b');
+    expect(spAfter.activeTaskNo).toBe('TASK-plan-b');
+    expect(spAfter.editorDraft?.planId).toBe('plan-b');
+    expect(spAfter.plans.map((p) => p.id)).toEqual(['plan-b']);
+    expect(spAfter.units.map((u) => u.id)).toEqual(['unit-b']);
+    expect(spAfter.planVersions).toEqual([]);
+    expect(spAfter.planConflictBanner).toBeNull();
+    expect(spAfter.savingDraft).toBe(false);
+    expect(spAfter.activePage).toBe('orders');
+
+    // Also verify same-account authorization narrowing discards late solveOrders
+    const dualUser: AuthUser = { ...userA, allowedBrands: ['GAC_AION', 'GAC_TRUMPCHI'] };
+    const narrowedUser: AuthUser = { ...userA, allowedBrands: ['GAC_AION'] };
+    const orderTC = makeOrder('ord-tc', 'TC-900', 'GAC_TRUMPCHI');
+    const unitTC = makeUnit('unit-tc', orderTC.id, orderTC.orderNo);
+    const planTC = makePlan('plan-tc', 'PLAN-TC-900', 'GAC_TRUMPCHI', orderTC.id, unitTC.id);
+
+    mockApiState.authMe.mockResolvedValueOnce({ user: dualUser });
+    await useAuthStore.getState().checkSession();
+    mockApiState.ordersList.mockResolvedValueOnce({ orders: [orderTC], items: [], units: [unitTC] });
+    mockApiState.plansList.mockResolvedValueOnce({ plans: [planTC] });
+    await useSmartPackStore.getState().hydrateAll();
+
+    const deferredDualSolve = createDeferred<{ taskNo: string; plans: LoadingPlanCandidate[] }>();
+    mockApiState.plansSolve.mockReturnValueOnce(deferredDualSolve.promise);
+    const pDualSolve = useSmartPackStore.getState().solveOrders([orderTC.id], [unitTC.id], DEFAULT_STRATEGY);
+
+    mockApiState.authMe.mockResolvedValueOnce({ user: narrowedUser });
+    await useAuthStore.getState().checkSession();
+    mockApiState.ordersList.mockResolvedValueOnce({ orders: [orderA], items: [], units: [unitA] });
+    mockApiState.plansList.mockResolvedValueOnce({ plans: [planA] });
+    await useSmartPackStore.getState().hydrateAll();
+
+    deferredDualSolve.resolve({ taskNo: planTC.taskNo, plans: [planTC] });
+    await pDualSolve;
+
+    expect(useSmartPackStore.getState().activePlanId).toBe('plan-a');
+    expect(useSmartPackStore.getState().editorDraft?.planId).toBe('plan-a');
+  });
+
+  it('refuses mismatched editorDraft in Workbench3DPage and SmartPackViewport guards and isolates native edit history across plan/user switch', () => {
+    const orderA = makeOrder('ord-a', 'AION-001', 'GAC_AION');
+    const unitA = makeUnit('unit-a', orderA.id, orderA.orderNo);
+    const planA = makePlan('plan-a', 'PLAN-A-01', 'GAC_AION', orderA.id, unitA.id);
+
+    const orderB = makeOrder('ord-b', 'TC-001', 'GAC_TRUMPCHI');
+    const unitB = makeUnit('unit-b', orderB.id, orderB.orderNo);
+    const planB = makePlan('plan-b', 'PLAN-B-01', 'GAC_TRUMPCHI', orderB.id, unitB.id);
+
+    const scopeB = buildUserScopeKey(userB);
+    const mismatchedDraft = {
+      planId: planA.id,
+      baseVersion: 1,
+      activeContainerId: planA.containers[0].id,
+      containers: planA.containers,
+      removedUnits: [],
+      selectedUnitId: unitA.id,
+      dirty: true,
+    };
+
+    // Workbench draft guard rejects mismatched planId or mismatched container planId or unready scope
+    expect(
+      selectMatchedWorkbenchDraft({
+        hydrated: true,
+        activeScopeKey: scopeB,
+        hydratedScopeKey: scopeB,
+        currentPlan: planB,
+        editorDraft: mismatchedDraft,
+      }),
+    ).toBeNull();
+
+    expect(
+      selectMatchedWorkbenchDraft({
+        hydrated: true,
+        activeScopeKey: scopeB,
+        hydratedScopeKey: scopeB,
+        currentPlan: planB,
+        editorDraft: { ...mismatchedDraft, planId: planB.id, containers: planA.containers },
+      }),
+    ).toBeNull();
+
+    const matchedDraftB = {
+      planId: planB.id,
+      baseVersion: 1,
+      activeContainerId: planB.containers[0].id,
+      containers: planB.containers,
+      removedUnits: [],
+      selectedUnitId: unitB.id,
+      dirty: false,
+    };
+    expect(
+      selectMatchedWorkbenchDraft({
+        hydrated: true,
+        activeScopeKey: scopeB,
+        hydratedScopeKey: scopeB,
+        currentPlan: planB,
+        editorDraft: matchedDraftB,
+      }),
+    ).toEqual(matchedDraftB);
+
+    // Viewport container match guard & native store sync guard
+    expect(areContainersMatchedToPlan(planB.id, planA.containers, planB.id)).toBe(false);
+    expect(areContainersMatchedToPlan(planB.id, planB.containers, planA.id)).toBe(false);
+    expect(areContainersMatchedToPlan(planB.id, planB.containers, planB.id)).toBe(true);
+
+    // Put planA with edit history into native store, then verify mismatched sync is rejected cleanly
+    loadNativePlanWithHistory(planA, unitA);
+    const rejected = syncSmartPackPlanToNativeStore({
+      mode: 'edit',
+      plan: planB,
+      containers: planA.containers,
+      containerSpecs: SEED_CONTAINERS,
+      allUnits: [unitB],
+      loadingRule: SEED_LOADING_RULE,
+      repackConfig: SEED_REPACK_CONFIG,
+      activeContainerId: planA.containers[0].id,
+    });
+    expect(rejected).toBe(false);
+    expect(useStore.getState().plan.id).toBe(planA.id);
+
+    // Now simulate switching to planB in edit mode: must NOT append planA into planB's undo history
+    const syncedB = syncSmartPackPlanToNativeStore({
+      mode: 'edit',
+      plan: planB,
+      containers: planB.containers,
+      containerSpecs: SEED_CONTAINERS,
+      allUnits: [unitB],
+      loadingRule: SEED_LOADING_RULE,
+      repackConfig: SEED_REPACK_CONFIG,
+      activeContainerId: planB.containers[0].id,
+    });
+    expect(syncedB).toBe(true);
+    expect(useStore.getState().plan.id).toBe(planB.id);
+    expect(useStore.getState().past).toEqual([]);
+    expect(useStore.getState().future).toEqual([]);
+    useStore.getState().undo();
+    expect(useStore.getState().plan.id).toBe(planB.id);
+
+    // Same-plan edit in edit mode DOES keep undo/redo history within planB
+    const movedContainersB = JSON.parse(JSON.stringify(planB.containers)) as typeof planB.containers;
+    movedContainersB[0].placements[0].posXMm += 100;
+    const syncedB2 = syncSmartPackPlanToNativeStore({
+      mode: 'edit',
+      plan: planB,
+      containers: movedContainersB,
+      containerSpecs: SEED_CONTAINERS,
+      allUnits: [unitB],
+      loadingRule: SEED_LOADING_RULE,
+      repackConfig: SEED_REPACK_CONFIG,
+      activeContainerId: planB.containers[0].id,
+    });
+    expect(syncedB2).toBe(true);
+    expect(useStore.getState().past).toHaveLength(1);
+    useStore.getState().undo();
+    expect(useStore.getState().plan.placements[`${unitB.id}#0`].pos.x).toBeCloseTo(
+      planB.containers[0].placements[0].posXMm / 1000,
+      3,
+    );
+    useStore.getState().redo();
+    expect(useStore.getState().plan.placements[`${unitB.id}#0`].pos.x).toBeCloseTo(
+      (planB.containers[0].placements[0].posXMm + 100) / 1000,
+      3,
+    );
+  });
+
+  it('preserves original account uncommitted draft recovery across 401 expiry and cross-user isolation', async () => {
+    const storage = createMemoryStorage();
+    (globalThis as { window?: unknown }).window = { sessionStorage: storage };
+
+    const orderA = makeOrder('ord-a', 'AION-001', 'GAC_AION');
+    const unitA = makeUnit('unit-a', orderA.id, orderA.orderNo);
+    const planA = makePlan('plan-a', 'PLAN-A-01', 'GAC_AION', orderA.id, unitA.id);
+
+    const orderB = makeOrder('ord-b', 'TC-001', 'GAC_TRUMPCHI');
+    const unitB = makeUnit('unit-b', orderB.id, orderB.orderNo);
+    const planB = makePlan('plan-b', 'PLAN-B-01', 'GAC_TRUMPCHI', orderB.id, unitB.id);
+
+    // Login as userA and edit planA
+    mockApiState.authLogin.mockResolvedValueOnce({ user: userA });
+    await useAuthStore.getState().login('planner_aion', 'pass');
+    mockApiState.ordersList.mockResolvedValueOnce({ orders: [orderA], items: [], units: [unitA] });
+    mockApiState.plansList.mockResolvedValueOnce({ plans: [planA] });
+    await useSmartPackStore.getState().hydrateAll();
+
+    useSmartPackStore.getState().updatePlacementInDraft(planA.containers[0].id, unitA.id, {
+      x: 1234,
+      y: 345,
+      z: 0,
+    });
+
+    // Simulate save triggering 401 session expiry while request rejects
+    mockApiState.plansSaveDraft.mockImplementationOnce(async () => {
+      useAuthStore.getState().markSessionExpired('expired');
+      throw new ApiError(401, 'TOKEN_INVALID', 'expired');
+    });
+    await useSmartPackStore.getState().saveEditorDraft();
+
+    expect(useSmartPackStore.getState().editorDraft).toBeNull();
+    expect(useStore.getState().plan.id).toBe('');
+
+    // User B logs in: cannot load or restore User A's draft
+    mockApiState.authLogin.mockResolvedValueOnce({ user: userB });
+    await useAuthStore.getState().login('planner_trumpchi', 'pass');
+    mockApiState.ordersList.mockResolvedValueOnce({ orders: [orderB], items: [], units: [unitB] });
+    mockApiState.plansList.mockResolvedValueOnce({ plans: [planB] });
+    await useSmartPackStore.getState().hydrateAll();
+
+    expect(loadDraftFromSession(userB.userId, planA.id, storage)).toBeNull();
+    const userADraftRecord = loadDraftFromSession(userA.userId, planA.id, storage);
+    expect(userADraftRecord).not.toBeNull();
+    useSmartPackStore.getState().restoreRecoveredDraft(userADraftRecord!);
+    expect(useSmartPackStore.getState().editorDraft?.planId).toBe(planB.id);
+
+    // User A logs back in and recovers their uncommitted draft intact
+    mockApiState.authLogin.mockResolvedValueOnce({ user: userA });
+    await useAuthStore.getState().login('planner_aion', 'pass');
+    mockApiState.ordersList.mockResolvedValueOnce({ orders: [orderA], items: [], units: [unitA] });
+    mockApiState.plansList.mockResolvedValueOnce({ plans: [planA] });
+    await useSmartPackStore.getState().hydrateAll();
+
+    const recovered = loadDraftFromSession(userA.userId, planA.id, storage);
+    expect(recovered).not.toBeNull();
+    useSmartPackStore.getState().restoreRecoveredDraft(recovered!);
+
+    const restoredDraft = useSmartPackStore.getState().editorDraft;
+    expect(restoredDraft?.planId).toBe(planA.id);
+    expect(restoredDraft?.dirty).toBe(true);
+    expect(restoredDraft?.baseVersion).toBe(1);
+    expect(restoredDraft?.containers[0].placements[0].posXMm).toBe(1234);
   });
 });

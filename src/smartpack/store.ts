@@ -1,5 +1,7 @@
 import { create } from 'zustand';
 import { t } from '../i18n';
+import { useStore } from '../state/store';
+import * as apiClient from './api/client';
 import {
   ApiError,
   adminApi,
@@ -69,6 +71,7 @@ export interface SmartPackState {
 
   hydrated: boolean;
   loadingData: boolean;
+  sessionEpoch: number;
   dataEpoch: number;
   activeScopeKey: string | null;
   hydratedScopeKey: string | null;
@@ -173,6 +176,7 @@ export interface SmartPackState {
     nextContainers: SolvedContainer[],
     nextRemovedUnits: LoadingUnit[] | null,
     selectedUnitId: string | null,
+    expectedPlanId?: string,
   ) => void;
   updatePlacementInDraft: (
     containerId: string,
@@ -202,6 +206,15 @@ export interface SmartPackState {
     diffReasonCode: ActualLoadingRecord['diffReasonCode'];
     diffNote: string;
   }) => Promise<boolean>;
+}
+
+function notifyApiSessionChanged(): void {
+  if (
+    Object.keys(apiClient).includes('bumpApiSessionEpoch') &&
+    typeof apiClient.bumpApiSessionEpoch === 'function'
+  ) {
+    apiClient.bumpApiSessionEpoch();
+  }
 }
 
 function persistDraftSnapshot(
@@ -264,7 +277,35 @@ const EMPTY_BUSINESS_SNAPSHOT = {
   actualRecords: [] as ActualLoadingRecord[],
 };
 
-export const useSmartPackStore = create<SmartPackState>((set, get) => ({
+export const useSmartPackStore = create<SmartPackState>((set, get) => {
+  type SessionRequestContext = {
+    sessionEpoch: number;
+    scopeKey: string | null;
+    userId: string | null;
+    brandFilter: BrandCode;
+  };
+
+  const captureSessionContext = (): SessionRequestContext => {
+    const s = get();
+    return {
+      sessionEpoch: s.sessionEpoch,
+      scopeKey: s.activeScopeKey,
+      userId: s.currentUserId,
+      brandFilter: s.brandFilter,
+    };
+  };
+
+  const isSameSessionContext = (ctx: SessionRequestContext): boolean => {
+    const s = get();
+    return (
+      s.sessionEpoch === ctx.sessionEpoch &&
+      s.activeScopeKey === ctx.scopeKey &&
+      s.currentUserId === ctx.userId &&
+      s.brandFilter === ctx.brandFilter
+    );
+  };
+
+  return {
   activePage: 'orders',
   activeRole: 'LOAD_PLANNER',
   currentUserId: null,
@@ -273,6 +314,7 @@ export const useSmartPackStore = create<SmartPackState>((set, get) => ({
 
   hydrated: false,
   loadingData: false,
+  sessionEpoch: 0,
   dataEpoch: 0,
   activeScopeKey: null,
   hydratedScopeKey: null,
@@ -305,24 +347,31 @@ export const useSmartPackStore = create<SmartPackState>((set, get) => ({
 
   setPage: (page) => set({ activePage: page }),
   setRole: (role) => set({ activeRole: role }),
-  setBrandFilter: (brand) =>
+  setBrandFilter: (brand) => {
+    if (get().brandFilter === brand) return;
+    useStore.getState().resetSession();
     set((s) =>
       s.brandFilter === brand
         ? {}
         : {
             ...EMPTY_BUSINESS_SNAPSHOT,
+            sessionEpoch: s.sessionEpoch + 1,
             dataEpoch: s.dataEpoch + 1,
             brandFilter: brand,
           },
-    ),
+    );
+  },
   showToast: (text, kind = 'ok') => set({ toast: { id: Date.now(), text, kind } }),
   clearToast: () => set({ toast: null }),
 
-  resetBusinessData: () =>
+  resetBusinessData: () => {
+    useStore.getState().resetSession();
     set((s) => ({
       ...EMPTY_BUSINESS_SNAPSHOT,
+      sessionEpoch: s.sessionEpoch + 1,
       dataEpoch: s.dataEpoch + 1,
-    })),
+    }));
+  },
 
   syncAuthScope: (user) => {
     const nextScope = buildUserScopeKey(user);
@@ -330,11 +379,17 @@ export const useSmartPackStore = create<SmartPackState>((set, get) => ({
       user.role === 'BIZ_ADMIN' || user.allowedBrands.length > 1
         ? 'ALL'
         : user.allowedBrands[0] ?? 'GAC_AION';
+    const scopeChanged = get().activeScopeKey !== nextScope;
+    if (scopeChanged) {
+      notifyApiSessionChanged();
+      useStore.getState().resetSession();
+    }
     set((s) => {
-      const scopeChanged = s.activeScopeKey !== nextScope;
+      const changed = s.activeScopeKey !== nextScope;
       return {
-        ...(scopeChanged ? EMPTY_BUSINESS_SNAPSHOT : {}),
-        dataEpoch: scopeChanged ? s.dataEpoch + 1 : s.dataEpoch,
+        ...(changed ? EMPTY_BUSINESS_SNAPSHOT : {}),
+        sessionEpoch: changed ? s.sessionEpoch + 1 : s.sessionEpoch,
+        dataEpoch: changed ? s.dataEpoch + 1 : s.dataEpoch,
         activeScopeKey: nextScope,
         currentUserId: user.userId,
         activeRole: user.role,
@@ -344,37 +399,37 @@ export const useSmartPackStore = create<SmartPackState>((set, get) => ({
     });
   },
 
-  clearAuthScope: () =>
+  clearAuthScope: () => {
+    notifyApiSessionChanged();
+    useStore.getState().resetSession();
     set((s) => ({
       ...EMPTY_BUSINESS_SNAPSHOT,
+      sessionEpoch: s.sessionEpoch + 1,
       dataEpoch: s.dataEpoch + 1,
       currentUserId: null,
       activeScopeKey: null,
-    })),
+    }));
+  },
 
   hydrateAll: async () => {
-    const reqScope = get().activeScopeKey;
-    const reqBrand = get().brandFilter;
+    const ctx = captureSessionContext();
     const reqEpoch = get().dataEpoch + 1;
     set({ dataEpoch: reqEpoch, loadingData: true, hydrateError: null });
     try {
       const [masterRes, ordersRes, plansRes, intRes] = await Promise.all([
         masterApi.getAll(),
-        ordersApi.list(reqBrand),
-        plansApi.list(reqBrand),
-        integrationApi.overview(reqBrand),
+        ordersApi.list(ctx.brandFilter),
+        plansApi.list(ctx.brandFilter),
+        integrationApi.overview(ctx.brandFilter),
       ]);
 
-      if (
-        get().dataEpoch !== reqEpoch ||
-        get().activeScopeKey !== reqScope ||
-        get().brandFilter !== reqBrand
-      ) {
+      if (!isSameSessionContext(ctx) || get().dataEpoch !== reqEpoch) {
         return;
       }
 
+      let nextActivePlanId = '';
       set((s) => {
-        if (s.dataEpoch !== reqEpoch || s.activeScopeKey !== reqScope || s.brandFilter !== reqBrand) {
+        if (!isSameSessionContext(ctx) || s.dataEpoch !== reqEpoch) {
           return {};
         }
         const nextPlans = plansRes.plans;
@@ -385,11 +440,18 @@ export const useSmartPackStore = create<SmartPackState>((set, get) => ({
             nextPlans.find((p) => p.isRecommended) ??
             nextPlans[0];
 
-        const keepDirtyDraft = s.editorDraft?.dirty && s.editorDraft.planId === preferredPlan?.id;
+        nextActivePlanId = preferredPlan?.id ?? '';
+
+        const keepDirtyDraft = Boolean(
+          s.editorDraft?.dirty &&
+            preferredPlan &&
+            s.editorDraft.planId === preferredPlan.id &&
+            s.editorDraft.containers.every((c) => c.planId === preferredPlan.id),
+        );
 
         return {
           hydrated: true,
-          hydratedScopeKey: reqScope,
+          hydratedScopeKey: ctx.scopeKey,
           hydrateError: null,
           loadingData: false,
           containers: masterRes.containers.length > 0 ? masterRes.containers : SEED_CONTAINERS,
@@ -411,14 +473,18 @@ export const useSmartPackStore = create<SmartPackState>((set, get) => ({
           actualRecords: intRes.actualRecords,
         };
       });
+
+      if (isSameSessionContext(ctx) && get().dataEpoch === reqEpoch) {
+        const nativePlanId = useStore.getState().plan.id;
+        if (!nextActivePlanId || (nativePlanId && nativePlanId !== nextActivePlanId)) {
+          useStore.getState().resetSession();
+        }
+      }
     } catch (err) {
-      if (
-        get().dataEpoch !== reqEpoch ||
-        get().activeScopeKey !== reqScope ||
-        get().brandFilter !== reqBrand
-      ) {
+      if (!isSameSessionContext(ctx) || get().dataEpoch !== reqEpoch) {
         return;
       }
+      useStore.getState().resetSession();
       const message = err instanceof ApiError || err instanceof Error ? err.message : t('sp.toast.loadFailed');
       set({
         ...EMPTY_BUSINESS_SNAPSHOT,
@@ -432,24 +498,32 @@ export const useSmartPackStore = create<SmartPackState>((set, get) => ({
   },
 
   createOrder: async (payload) => {
+    const ctx = captureSessionContext();
     try {
       const res = await ordersApi.create(payload);
+      if (!isSameSessionContext(ctx)) return false;
       await get().hydrateAll();
+      if (!isSameSessionContext(ctx)) return false;
       get().showToast(t('sp.toast.createOrderOk', { orderNo: res.order.orderNo }), 'ok');
       return true;
     } catch (err) {
+      if (!isSameSessionContext(ctx)) return false;
       get().showToast(err instanceof ApiError ? err.message : t('sp.toast.createOrderFailed'), 'err');
       return false;
     }
   },
 
   updateOrder: async (id, payload) => {
+    const ctx = captureSessionContext();
     try {
       const res = await ordersApi.update(id, payload);
+      if (!isSameSessionContext(ctx)) return false;
       await get().hydrateAll();
+      if (!isSameSessionContext(ctx)) return false;
       get().showToast(t('sp.toast.updateOrderOk', { orderNo: res.order.orderNo }), 'ok');
       return true;
     } catch (err) {
+      if (!isSameSessionContext(ctx)) return false;
       get().showToast(err instanceof ApiError ? err.message : t('sp.toast.updateOrderFailed'), 'err');
       if (err instanceof ApiError && err.status === 409) {
         await get().hydrateAll();
@@ -459,27 +533,35 @@ export const useSmartPackStore = create<SmartPackState>((set, get) => ({
   },
 
   createUnit: async (orderId, payload) => {
+    const ctx = captureSessionContext();
     try {
       const res = await ordersApi.createUnit(orderId, payload);
+      if (!isSameSessionContext(ctx)) return false;
       await get().hydrateAll();
+      if (!isSameSessionContext(ctx)) return false;
       get().showToast(t('sp.toast.createUnitOk', { unitCode: res.unit.unitCode }), 'ok');
       return true;
     } catch (err) {
+      if (!isSameSessionContext(ctx)) return false;
       get().showToast(err instanceof ApiError ? err.message : t('sp.toast.createUnitFailed'), 'err');
       return false;
     }
   },
 
   importOrdersCsv: async (file) => {
+    const ctx = captureSessionContext();
     try {
       const res = await ordersApi.importCsv(file);
+      if (!isSameSessionContext(ctx)) return { ok: false };
       await get().hydrateAll();
+      if (!isSameSessionContext(ctx)) return { ok: false };
       get().showToast(
         t('sp.toast.csvImportOk', { orders: res.importedOrders, units: res.importedUnits }),
         'ok',
       );
       return { ok: true };
     } catch (err) {
+      if (!isSameSessionContext(ctx)) return { ok: false };
       if (err instanceof ApiError) {
         const details = err.details as { rowErrors?: string[] } | undefined;
         return {
@@ -493,9 +575,12 @@ export const useSmartPackStore = create<SmartPackState>((set, get) => ({
   },
 
   seedDemoData: async () => {
+    const ctx = captureSessionContext();
     try {
       const res = await adminApi.seedDemo();
+      if (!isSameSessionContext(ctx)) return;
       await get().hydrateAll();
+      if (!isSameSessionContext(ctx)) return;
       get().showToast(
         t('sp.toast.seedDemoOk', {
           orders: res.summary.insertedOrders,
@@ -505,6 +590,7 @@ export const useSmartPackStore = create<SmartPackState>((set, get) => ({
         'ok',
       );
     } catch (err) {
+      if (!isSameSessionContext(ctx)) return;
       get().showToast(err instanceof ApiError ? err.message : t('sp.toast.seedDemoFailed'), 'err');
     }
   },
@@ -512,6 +598,7 @@ export const useSmartPackStore = create<SmartPackState>((set, get) => ({
   overrideUnitAttr: async (unitId, bearingLevel, isHazmat, hazmatClass) => {
     const unit = get().units.find((u) => u.id === unitId);
     if (!unit) return;
+    const ctx = captureSessionContext();
     try {
       const res = await ordersApi.updateUnit(unitId, {
         bearingLevel,
@@ -520,11 +607,15 @@ export const useSmartPackStore = create<SmartPackState>((set, get) => ({
         hazmatClass: isHazmat ? hazmatClass || '9' : undefined,
         expectedVersion: unit.version ?? 1,
       });
-      set((s) => ({
-        units: s.units.map((u) => (u.id === unitId ? res.unit : u)),
-      }));
+      if (!isSameSessionContext(ctx)) return;
+      set((s) =>
+        isSameSessionContext(ctx)
+          ? { units: s.units.map((u) => (u.id === unitId ? res.unit : u)) }
+          : {},
+      );
       get().showToast(t('sp.toast.unitOverrideSaved'), 'ok');
     } catch (err) {
+      if (!isSameSessionContext(ctx)) return;
       get().showToast(err instanceof ApiError ? err.message : t('sp.toast.unitOverrideFailed'), 'err');
       if (err instanceof ApiError && err.status === 409) {
         await get().hydrateAll();
@@ -535,14 +626,17 @@ export const useSmartPackStore = create<SmartPackState>((set, get) => ({
   clearPrecheckIssues: () => set({ lastPrecheckIssues: [] }),
 
   solveOrders: async (orderIds, unitIds, strategy) => {
+    const ctx = captureSessionContext();
     try {
       const res = await plansApi.solve({
         orderIds,
         unitIds: unitIds && unitIds.length > 0 ? unitIds : undefined,
         strategy,
       });
+      if (!isSameSessionContext(ctx)) return { ok: false };
       const recommended = res.plans.find((p) => p.isRecommended) ?? res.plans[0];
       await get().hydrateAll();
+      if (!isSameSessionContext(ctx)) return { ok: false };
       if (recommended) {
         set({
           activeTaskNo: res.taskNo,
@@ -558,6 +652,7 @@ export const useSmartPackStore = create<SmartPackState>((set, get) => ({
       }
       return { ok: true, taskNo: res.taskNo };
     } catch (err) {
+      if (!isSameSessionContext(ctx)) return { ok: false };
       if (err instanceof ApiError && err.code === 'PRECHECK_FAILED') {
         const details = err.details as { issues?: PrecheckIssue[] } | undefined;
         const issues = details?.issues ?? [];
@@ -571,9 +666,10 @@ export const useSmartPackStore = create<SmartPackState>((set, get) => ({
 
   setActivePlan: (planId) => {
     const plan = get().plans.find((p) => p.id === planId);
+    if (!plan) return;
     set({
-      activePlanId: planId,
-      activeTaskNo: plan?.taskNo ?? get().activeTaskNo,
+      activePlanId: plan.id,
+      activeTaskNo: plan.taskNo,
       editorDraft: buildDraftForPlan(plan),
       planVersions: [],
       planConflictBanner: null,
@@ -583,11 +679,14 @@ export const useSmartPackStore = create<SmartPackState>((set, get) => ({
   selectPlan: async (planId) => {
     const target = get().plans.find((p) => p.id === planId);
     if (!target) return;
+    const ctx = captureSessionContext();
     try {
       const res = await plansApi.select(planId, getPlanLockVersion(target));
-      clearDraftFromSession(get().currentUserId ?? '', planId);
+      if (!isSameSessionContext(ctx)) return;
+      clearDraftFromSession(ctx.userId ?? '', planId);
       set({ planConflictBanner: null, editorDraft: buildDraftForPlan(res.plan) });
       await get().hydrateAll();
+      if (!isSameSessionContext(ctx)) return;
       set({
         activePlanId: res.plan.id,
         activeTaskNo: res.plan.taskNo,
@@ -596,6 +695,7 @@ export const useSmartPackStore = create<SmartPackState>((set, get) => ({
       });
       get().showToast(t('sp.toast.planSelected', { planNo: res.plan.planNo }), 'ok');
     } catch (err) {
+      if (!isSameSessionContext(ctx)) return;
       if (err instanceof ApiError && err.status === 409) {
         set({ planConflictBanner: { planId, message: err.message } });
         get().showToast(t('sp.toast.selectConflict'), 'warn');
@@ -606,11 +706,15 @@ export const useSmartPackStore = create<SmartPackState>((set, get) => ({
   },
 
   voidOrderPlans: async (orderId) => {
+    const ctx = captureSessionContext();
     try {
       await plansApi.voidOrderPlans(orderId);
+      if (!isSameSessionContext(ctx)) return;
       await get().hydrateAll();
+      if (!isSameSessionContext(ctx)) return;
       get().showToast(t('sp.toast.voidOrderPlansOk'), 'warn');
     } catch (err) {
+      if (!isSameSessionContext(ctx)) return;
       get().showToast(err instanceof ApiError ? err.message : t('sp.toast.voidOrderPlansFailed'), 'err');
     }
   },
@@ -624,16 +728,20 @@ export const useSmartPackStore = create<SmartPackState>((set, get) => ({
       return;
     }
 
+    const ctx = captureSessionContext();
     try {
       const res = await plansApi.voidContainers(planId, containerIds, getPlanLockVersion(plan));
-      clearDraftFromSession(get().currentUserId ?? '', planId);
+      if (!isSameSessionContext(ctx)) return;
+      clearDraftFromSession(ctx.userId ?? '', planId);
       set({ planConflictBanner: null, editorDraft: buildDraftForPlan(res.plan) });
       await get().hydrateAll();
+      if (!isSameSessionContext(ctx)) return;
       set((s) => ({
         editorDraft: s.activePlanId === planId ? buildDraftForPlan(res.plan) : s.editorDraft,
       }));
       get().showToast(t('sp.toast.voidContainersOk', { count: toVoid.length }), 'warn');
     } catch (err) {
+      if (!isSameSessionContext(ctx)) return;
       if (err instanceof ApiError && err.status === 409) {
         set({ planConflictBanner: { planId, message: err.message } });
         get().showToast(t('sp.toast.voidContainersConflict'), 'warn');
@@ -644,11 +752,14 @@ export const useSmartPackStore = create<SmartPackState>((set, get) => ({
   },
 
   fetchPlanVersions: async (planId) => {
+    const ctx = captureSessionContext();
     set({ loadingVersions: true });
     try {
       const res = await plansApi.listVersions(planId);
+      if (!isSameSessionContext(ctx)) return;
       set({ planVersions: res.versions, loadingVersions: false });
     } catch (err) {
+      if (!isSameSessionContext(ctx)) return;
       set({ loadingVersions: false });
       get().showToast(err instanceof ApiError ? err.message : t('sp.toast.fetchVersionsFailed'), 'err');
     }
@@ -657,27 +768,32 @@ export const useSmartPackStore = create<SmartPackState>((set, get) => ({
   rollbackPlanVersion: async (planId, versionNo) => {
     const plan = get().plans.find((p) => p.id === planId);
     if (!plan) return;
+    const ctx = captureSessionContext();
     set({ savingDraft: true });
     try {
       const res = await plansApi.rollbackVersion(planId, versionNo, getPlanLockVersion(plan));
-      clearDraftFromSession(get().currentUserId ?? '', planId);
+      if (!isSameSessionContext(ctx)) return;
+      clearDraftFromSession(ctx.userId ?? '', planId);
       set({
         savingDraft: false,
         planConflictBanner: null,
         editorDraft: buildDraftForPlan(res.plan),
       });
       await get().hydrateAll();
+      if (!isSameSessionContext(ctx)) return;
       set({
         activePlanId: res.plan.id,
         activeTaskNo: res.plan.taskNo,
         editorDraft: buildDraftForPlan(res.plan),
       });
       await get().fetchPlanVersions(planId);
+      if (!isSameSessionContext(ctx)) return;
       get().showToast(
         t('sp.toast.rollbackOk', { versionNo, currentVersionNo: res.plan.currentVersionNo ?? 1 }),
         'ok',
       );
     } catch (err) {
+      if (!isSameSessionContext(ctx)) return;
       set({ savingDraft: false });
       if (err instanceof ApiError && err.status === 409) {
         set({ planConflictBanner: { planId, message: err.message } });
@@ -689,9 +805,12 @@ export const useSmartPackStore = create<SmartPackState>((set, get) => ({
   },
 
   restoreRecoveredDraft: (record) => {
-    const plan = get().plans.find((p) => p.id === record.planId);
+    const state = get();
+    if (!state.currentUserId || record.userId !== state.currentUserId) return;
+    const plan = state.plans.find((p) => p.id === record.planId);
     if (!plan) return;
-    const prevDraft = get().editorDraft;
+    if (record.containers.some((c) => c.planId !== plan.id)) return;
+    const prevDraft = state.editorDraft;
     const clonedContainers: SolvedContainer[] = JSON.parse(JSON.stringify(record.containers));
     const preferredCtn =
       clonedContainers.find((c) => c.id === prevDraft?.activeContainerId)?.id ??
@@ -733,9 +852,11 @@ export const useSmartPackStore = create<SmartPackState>((set, get) => ({
   },
 
   dismissConflictAndReload: async () => {
+    const ctx = captureSessionContext();
     const conflictPlanId = get().planConflictBanner?.planId;
     set({ planConflictBanner: null, editorDraft: null });
     await get().hydrateAll();
+    if (!isSameSessionContext(ctx)) return;
     if (conflictPlanId) {
       const refreshed = get().plans.find((p) => p.id === conflictPlanId);
       if (refreshed) {
@@ -781,9 +902,11 @@ export const useSmartPackStore = create<SmartPackState>((set, get) => ({
   setEditorSelectedUnit: (unitId) =>
     set((s) => (s.editorDraft ? { editorDraft: { ...s.editorDraft, selectedUnitId: unitId } } : s)),
 
-  syncDraftFromPlanner: (nextContainers, nextRemovedUnits, selectedUnitId) =>
+  syncDraftFromPlanner: (nextContainers, nextRemovedUnits, selectedUnitId, expectedPlanId) =>
     set((s) => {
       if (!s.editorDraft) return s;
+      if (expectedPlanId && s.editorDraft.planId !== expectedPlanId) return s;
+      if (nextContainers.some((c) => c.planId !== s.editorDraft!.planId)) return s;
       const nextDirty = nextRemovedUnits !== null ? true : s.editorDraft.dirty;
       if (nextDirty) {
         persistDraftSnapshot(
@@ -979,6 +1102,7 @@ export const useSmartPackStore = create<SmartPackState>((set, get) => ({
     const plan = state.plans.find((p) => p.id === draft.planId);
     if (!ctn || !plan) return;
     const unitIds = ctn.placements.map((p) => p.unitId);
+    const ctx = captureSessionContext();
 
     set({ savingDraft: true });
     try {
@@ -988,7 +1112,8 @@ export const useSmartPackStore = create<SmartPackState>((set, get) => ({
         unitIds,
         expectedVersion: draft.baseVersion,
       });
-      clearDraftFromSession(get().currentUserId ?? '', plan.id);
+      if (!isSameSessionContext(ctx)) return;
+      clearDraftFromSession(ctx.userId ?? '', plan.id);
       const nextDraft = buildDraftForPlan(res.plan);
       if (nextDraft) {
         const hasTarget = res.plan.containers.some((c) => c.id === containerId);
@@ -1002,6 +1127,7 @@ export const useSmartPackStore = create<SmartPackState>((set, get) => ({
         editorDraft: nextDraft,
       });
       await get().hydrateAll();
+      if (!isSameSessionContext(ctx)) return;
       set({
         activePlanId: res.plan.id,
         activeTaskNo: res.plan.taskNo,
@@ -1015,9 +1141,12 @@ export const useSmartPackStore = create<SmartPackState>((set, get) => ({
         'ok',
       );
     } catch (err) {
+      if (err instanceof ApiError && err.status === 409) {
+        persistDraftSnapshot(ctx.userId, draft.planId, draft.baseVersion, draft.containers);
+      }
+      if (!isSameSessionContext(ctx)) return;
       set({ savingDraft: false });
       if (err instanceof ApiError && err.status === 409) {
-        persistDraftSnapshot(state.currentUserId, draft.planId, draft.baseVersion, draft.containers);
         set({ planConflictBanner: { planId: plan.id, message: err.message } });
         get().showToast(t('sp.toast.repackConflict'), 'warn');
         return;
@@ -1032,11 +1161,13 @@ export const useSmartPackStore = create<SmartPackState>((set, get) => ({
     if (!draft) return;
     const plan = state.plans.find((p) => p.id === draft.planId);
     if (!plan) return;
+    const ctx = captureSessionContext();
 
     set({ savingDraft: true });
     try {
       const res = await plansApi.repackOrder(plan.id, draft.baseVersion);
-      clearDraftFromSession(get().currentUserId ?? '', plan.id);
+      if (!isSameSessionContext(ctx)) return;
+      clearDraftFromSession(ctx.userId ?? '', plan.id);
       const nextDraft = buildDraftForPlan(res.plan);
       set({
         savingDraft: false,
@@ -1044,6 +1175,7 @@ export const useSmartPackStore = create<SmartPackState>((set, get) => ({
         editorDraft: nextDraft,
       });
       await get().hydrateAll();
+      if (!isSameSessionContext(ctx)) return;
       set({
         activePlanId: res.plan.id,
         activeTaskNo: res.plan.taskNo,
@@ -1057,9 +1189,12 @@ export const useSmartPackStore = create<SmartPackState>((set, get) => ({
         'ok',
       );
     } catch (err) {
+      if (err instanceof ApiError && err.status === 409) {
+        persistDraftSnapshot(ctx.userId, draft.planId, draft.baseVersion, draft.containers);
+      }
+      if (!isSameSessionContext(ctx)) return;
       set({ savingDraft: false });
       if (err instanceof ApiError && err.status === 409) {
-        persistDraftSnapshot(state.currentUserId, draft.planId, draft.baseVersion, draft.containers);
         set({ planConflictBanner: { planId: plan.id, message: err.message } });
         get().showToast(t('sp.toast.repackConflict'), 'warn');
         return;
@@ -1074,6 +1209,7 @@ export const useSmartPackStore = create<SmartPackState>((set, get) => ({
     if (!draft) return;
     const plan = state.plans.find((p) => p.id === draft.planId);
     if (!plan) return;
+    const ctx = captureSessionContext();
 
     set({ savingDraft: true });
     try {
@@ -1082,7 +1218,8 @@ export const useSmartPackStore = create<SmartPackState>((set, get) => ({
         changeSummary: t('sp.draft.manualSaveSummary'),
         expectedVersion: draft.baseVersion,
       });
-      clearDraftFromSession(get().currentUserId ?? '', plan.id);
+      if (!isSameSessionContext(ctx)) return;
+      clearDraftFromSession(ctx.userId ?? '', plan.id);
       const savedDraft: Editor3DDraft = {
         planId: res.plan.id,
         baseVersion: getPlanLockVersion(res.plan),
@@ -1101,6 +1238,7 @@ export const useSmartPackStore = create<SmartPackState>((set, get) => ({
         editorDraft: savedDraft,
       });
       await get().hydrateAll();
+      if (!isSameSessionContext(ctx)) return;
       set({
         activePlanId: res.plan.id,
         activeTaskNo: res.plan.taskNo,
@@ -1108,8 +1246,9 @@ export const useSmartPackStore = create<SmartPackState>((set, get) => ({
       });
       get().showToast(t('sp.toast.saveDraftOk', { version: res.plan.currentVersionNo ?? 1 }), 'ok');
     } catch (err) {
+      persistDraftSnapshot(ctx.userId, draft.planId, draft.baseVersion, draft.containers);
+      if (!isSameSessionContext(ctx)) return;
       set({ savingDraft: false });
-      persistDraftSnapshot(state.currentUserId, draft.planId, draft.baseVersion, draft.containers);
       if (err instanceof ApiError && err.status === 409) {
         set({ planConflictBanner: { planId: plan.id, message: err.message } });
         get().showToast(t('sp.toast.saveDraftConflict'), 'warn');
@@ -1125,16 +1264,21 @@ export const useSmartPackStore = create<SmartPackState>((set, get) => ({
   updateContainerSpec: async (code, patch) => {
     const cur = get().containers.find((c) => c.code === code);
     if (!cur) return;
+    const ctx = captureSessionContext();
     try {
       const res = await masterApi.updateContainer(code, {
         ...patch,
         expectedVersion: cur.version ?? 1,
       });
-      set((s) => ({
-        containers: s.containers.map((c) => (c.code === code ? res.container : c)),
-      }));
+      if (!isSameSessionContext(ctx)) return;
+      set((s) =>
+        isSameSessionContext(ctx)
+          ? { containers: s.containers.map((c) => (c.code === code ? res.container : c)) }
+          : {},
+      );
       get().showToast(t('sp.toast.saveContainerSpecOk', { code }), 'ok');
     } catch (err) {
+      if (!isSameSessionContext(ctx)) return;
       get().showToast(err instanceof ApiError ? err.message : t('sp.toast.saveContainerSpecFailed'), 'err');
       if (err instanceof ApiError && err.status === 409) {
         await get().hydrateAll();
@@ -1143,11 +1287,13 @@ export const useSmartPackStore = create<SmartPackState>((set, get) => ({
   },
 
   updateLoadingRule: async (patch) => {
+    const ctx = captureSessionContext();
     try {
       const res = await masterApi.updateRules({
         loadingRule: patch,
         expectedVersion: get().ruleConfigVersion,
       });
+      if (!isSameSessionContext(ctx)) return;
       set({
         loadingRule: res.loadingRule,
         repackConfig: res.repackConfig,
@@ -1155,6 +1301,7 @@ export const useSmartPackStore = create<SmartPackState>((set, get) => ({
       });
       get().showToast(t('sp.toast.saveRulesOk'), 'ok');
     } catch (err) {
+      if (!isSameSessionContext(ctx)) return;
       get().showToast(err instanceof ApiError ? err.message : t('sp.toast.saveRulesFailed'), 'err');
       if (err instanceof ApiError && err.status === 409) {
         await get().hydrateAll();
@@ -1163,11 +1310,13 @@ export const useSmartPackStore = create<SmartPackState>((set, get) => ({
   },
 
   updateRepackConfig: async (patch) => {
+    const ctx = captureSessionContext();
     try {
       const res = await masterApi.updateRules({
         repackConfig: patch,
         expectedVersion: get().ruleConfigVersion,
       });
+      if (!isSameSessionContext(ctx)) return;
       set({
         loadingRule: res.loadingRule,
         repackConfig: res.repackConfig,
@@ -1175,6 +1324,7 @@ export const useSmartPackStore = create<SmartPackState>((set, get) => ({
       });
       get().showToast(t('sp.toast.saveRepackOk'), 'ok');
     } catch (err) {
+      if (!isSameSessionContext(ctx)) return;
       get().showToast(err instanceof ApiError ? err.message : t('sp.toast.saveRepackFailed'), 'err');
       if (err instanceof ApiError && err.status === 409) {
         await get().hydrateAll();
@@ -1183,26 +1333,31 @@ export const useSmartPackStore = create<SmartPackState>((set, get) => ({
   },
 
   injectMockOrder: async () => {
-    const brand = get().brandFilter;
-    const concreteBrand = brand === 'ALL' ? undefined : brand;
+    const ctx = captureSessionContext();
+    const concreteBrand = ctx.brandFilter === 'ALL' ? undefined : ctx.brandFilter;
     try {
       const res = await integrationApi.mockOrder(concreteBrand);
+      if (!isSameSessionContext(ctx)) return;
       await get().hydrateAll();
+      if (!isSameSessionContext(ctx)) return;
       get().showToast(t('sp.toast.mockOrderOk', { orderNo: res.orderNo, unitCount: res.unitCount }), 'ok');
     } catch (err) {
+      if (!isSameSessionContext(ctx)) return;
       get().showToast(err instanceof ApiError ? err.message : t('sp.toast.mockOrderFailed'), 'err');
     }
   },
 
   runActualRecalcMock: async () => {
-    const brand = get().brandFilter;
-    const concreteBrand = brand === 'ALL' ? undefined : brand;
+    const ctx = captureSessionContext();
+    const concreteBrand = ctx.brandFilter === 'ALL' ? undefined : ctx.brandFilter;
     try {
       const res = await integrationApi.createActualRecord({
         mode: 'mock_recalc',
         brandCode: concreteBrand,
       });
+      if (!isSameSessionContext(ctx)) return;
       await get().hydrateAll();
+      if (!isSameSessionContext(ctx)) return;
       get().showToast(
         t('sp.toast.actualRecalcOk', {
           planned: res.record.plannedLoadPct,
@@ -1211,21 +1366,27 @@ export const useSmartPackStore = create<SmartPackState>((set, get) => ({
         'ok',
       );
     } catch (err) {
+      if (!isSameSessionContext(ctx)) return;
       get().showToast(err instanceof ApiError ? err.message : t('sp.toast.actualRecalcFailed'), 'err');
     }
   },
 
   createActualRecord: async (payload) => {
+    const ctx = captureSessionContext();
     try {
       const res = await integrationApi.createActualRecord({ mode: 'manual', ...payload });
+      if (!isSameSessionContext(ctx)) return false;
       await get().hydrateAll();
+      if (!isSameSessionContext(ctx)) return false;
       get().showToast(t('sp.toast.actualAddOk', { ctnNo: res.record.realCtnNo }), 'ok');
       return true;
     } catch (err) {
+      if (!isSameSessionContext(ctx)) return false;
       get().showToast(err instanceof ApiError ? err.message : t('sp.toast.actualAddFailed'), 'err');
       return false;
     }
   },
-}));
+};
+});
 
 export { DEFAULT_STRATEGY };
