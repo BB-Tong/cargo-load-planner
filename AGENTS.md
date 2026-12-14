@@ -29,7 +29,7 @@
 - `src/i18n/`：中英双语词典与检验（`zh.ts`、`en.ts`、`domain.ts`、`i18n.test.ts`）。
 - `src/state/`、`src/scene/`、`src/ui/`、`src/io/`、`src/data/`：Zustand Store、R3F 3D 视口与坐标转换、界面组件、JSON/CSV/URL 持久化与模板。
 - `deploy/` & `docs/smartpack/`：Docker + Nginx 私有化部署套件（`Dockerfile`、`docker-compose.yml`、`nginx.conf`、`deploy.sh`）及 SmartPack 既有设计文档。
-- 工作流目录：`docs/specs/`（模块活文档）、`docs/changes/<slug>/`（单次变更）、`docs/learnings/`（复利经验库）、`checklists/saas-release-checklist.md`。
+- 工作流目录：`docs/specs/`（模块活文档）、`docs/changes/<slug>/`（单次变更；长任务含 `roadmap.md`/`state.json`/`progress.md`/`BLOCKED.md`）、`docs/learnings/`（复利经验库）、`checklists/saas-release-checklist.md`。
 
 ## 4. 核心领域、3D 与业务红线（不可违反）
 
@@ -57,3 +57,4 @@
 2. **微切片推进**：每次只做 1 个切片，改完即接通主流程（不留孤立代码），必须跑通 `npm run typecheck && npm test && npm run build`，通过后再提示 `git commit`。
 3. **两败即回滚**：同一问题连续改 2 次仍未解决或越改越乱时，立即停止，建议回退到上个干净提交重新审视设计。
 4. **严禁越权**：未在提案/设计中约定的核心数据结构改动、依赖新增或跨模块重构，必须先向用户确认。
+5. **长任务交接与熔断**：若变更目录存在 `state.json` / `progress.md`，冷启动必先只读对齐状态后再开工；存在 `BLOCKED.md` 时严禁推进；每棒结束必更新交接记录并保持工作区可编译。

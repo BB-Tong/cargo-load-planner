@@ -47,6 +47,7 @@
 | **Step 3：切片执行与测试** | 每次只做一个切片，跑通门禁就 Commit | [03-execute-slice.md](prompts/03-execute-slice.md) | 跨大模块建议换干净上下文 | 修改代码 + `typecheck/test/build` + **`git commit`** |
 | **Step 4：对抗性二审** | 专查坐标系、纯计算隔离、显存释放与回归测试 | [04-adversarial-review.md](prompts/04-adversarial-review.md) | **必须新开干净会话** | 输出 P0/P1/P2 清单，修完 P0 才能上线 |
 | **Step 5：复利沉淀与归档** | 同步活文档，把教训存进知识库 | [05-compound-and-archive.md](prompts/05-compound-and-archive.md) | 短会话 | 更新 `docs/specs/`、归档 `changes/`、写入 `docs/learnings/` |
+| **Step 6：长任务接棒（按需）** | >5 切片、跨天或多轮 Review→Fix 闭环 | [06-long-run-handoff.md](prompts/06-long-run-handoff.md) | 每棒新开或 `/clear` | 读 `state.json` + `progress.md` 接力，遇卡点写 `BLOCKED.md` |
 
 > **上线前最终防线**：准备合并 `main` 发布前，对照 [checklists/saas-release-checklist.md](checklists/saas-release-checklist.md) 逐项打钩。
 
@@ -62,7 +63,7 @@
 ├── docs/
 │   ├── specs/_template-module-spec.md     # 业务模块活文档模板
 │   ├── changes/
-│   │   ├── _template/                     # 单次需求模板（proposal / design / tasks）
+│   │   ├── _template/                     # 单次需求与长任务模板（proposal/design/tasks/roadmap/state/progress/BLOCKED）
 │   │   └── archive/                       # 已上线需求归档目录
 │   └── learnings/
 │       ├── README.md                      # 复利知识库管理规则
@@ -72,7 +73,24 @@
 │   ├── 02-plan-and-slice.md               # Step 2 Prompt
 │   ├── 03-execute-slice.md                # Step 3 Prompt
 │   ├── 04-adversarial-review.md           # Step 4 Prompt
-│   └── 05-compound-and-archive.md         # Step 5 Prompt
+│   ├── 05-compound-and-archive.md         # Step 5 Prompt
+│   └── 06-long-run-handoff.md             # Step 6 长任务跨会话接棒与 Fix 回路 Prompt
 └── checklists/
     └── saas-release-checklist.md          # 发布前自检清单
 ```
+
+---
+
+## 六、长任务工作流模式（>5 个切片或跨天多轮迭代）
+
+当单次需求较大（例如全栈后端接入、3D 核心引擎重构），普通 5 步流容易因会话过长导致上下文腐化或中断遗忘，可叠加启用长任务套组：
+
+1. **初始化长任务**：从 `docs/changes/_template/` 额外拷贝 `roadmap.md`、`state.json`、`progress.md` 到 `docs/changes/<epic-slug>/`（严禁在 `main` 分支直接长跑）。
+2. **双层闭环运转**：
+   - 每个 Milestone 内用 [prompts/06-long-run-handoff.md](prompts/06-long-run-handoff.md) 的 **Prompt A** 接棒逐片推进（在 Antigravity 中也可在单 Milestone 内配合 `/goal` 持续推进）；
+   - 切片全完 → **必须新开干净会话**跑 Step 4（`review-0N.md`）→ 若有 P0，用 **Prompt B** 自动拆为 `Fix Slice` 写入 `tasks.md` 与 `state.json`，再切回 **Prompt A** 逐片清零（最多 2 轮 Review→Fix）。
+3. **4 类自动停机熔断（生成 `BLOCKED.md` 等你拍板）**：
+   - 涉及产品/兼容/CI 策略取舍；
+   - 需新增第三方依赖或破坏性数据库迁移；
+   - 同一切片连续 2 次门禁失败；
+   - 单个 Milestone 完工等待 Human Gate 验收，或 Review→Fix 已满 2 轮仍有 P0。

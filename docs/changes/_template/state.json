@@ -1,0 +1,38 @@
+{
+  "epic": "TODO-YYYYMMDD-epic-slug",
+  "branch": "feat/TODO-branch-name",
+  "currentMilestone": "M1",
+  "phase": "execute",
+  "reviewRound": 0,
+  "maxReviewRounds": 2,
+  "currentSlice": "Slice 1",
+  "retries": 0,
+  "maxRetriesPerSlice": 2,
+  "gateCommand": "npm run typecheck && npm test && npm run build",
+  "milestones": [
+    {
+      "id": "M1",
+      "title": "TODO: 里程碑 1 名称",
+      "status": "in_progress",
+      "humanGateApproved": false
+    }
+  ],
+  "slices": [
+    {
+      "id": "Slice 1",
+      "milestone": "M1",
+      "status": "pending",
+      "commit": null,
+      "lastError": null
+    },
+    {
+      "id": "Slice 2",
+      "milestone": "M1",
+      "status": "pending",
+      "commit": null,
+      "lastError": null
+    }
+  ],
+  "blockedReason": null,
+  "updatedAt": "2026-01-01T00:00:00+08:00"
+}
