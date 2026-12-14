@@ -75,6 +75,9 @@
 │   ├── 04-adversarial-review.md           # Step 4 Prompt
 │   ├── 05-compound-and-archive.md         # Step 5 Prompt
 │   └── 06-long-run-handoff.md             # Step 6 长任务跨会话接棒与 Fix 回路 Prompt
+├── scripts/
+│   ├── preflight.sh                       # 长任务环境/分支/工作区/阻塞状态预检
+│   └── long-run.py                        # 断点续跑调度器（Claude Code 编码 + Codex 审查）
 └── checklists/
     └── saas-release-checklist.md          # 发布前自检清单
 ```
@@ -94,3 +97,19 @@
    - 需新增第三方依赖或破坏性数据库迁移；
    - 同一切片连续 2 次门禁失败；
    - 单个 Milestone 完工等待 Human Gate 验收，或 Review→Fix 已满 2 轮仍有 P0。
+
+### 一键长跑调度器用法（Claude Code 编码 + Codex 只读审查）
+
+```bash
+# 1) 环境与安全预检（可加 --run-gate 先跑一次基线测试）
+bash scripts/preflight.sh <epic-slug> --run-gate
+
+# 2) 演练模式：只打印即将执行的 CLI 命令与状态，不消耗模型额度
+python3 scripts/long-run.py --epic <epic-slug> --dry-run
+
+# 3) 正式挂机运行（默认 Claude Code 编码 + Codex 只读审查，最多 8 棒，单棒 30 分钟超时）
+python3 scripts/long-run.py --epic <epic-slug> --max-budget-usd 5
+
+# 4) 遇 BLOCKED.md 人工拍板并删除 BLOCKED.md、重置 state.json 后，同一条命令断点续跑
+python3 scripts/long-run.py --epic <epic-slug>
+```
