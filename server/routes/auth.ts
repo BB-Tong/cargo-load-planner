@@ -3,18 +3,23 @@ import { z } from 'zod';
 import {
   clearAuthCookies,
   REFRESH_COOKIE,
-  REFRESH_TTL_SEC,
   setAuthCookies,
   signAccessToken,
-  type AppRoleCode,
 } from '../auth/jwt';
 import {
-  generateRefreshToken,
   hashPassword,
   hashToken,
   parseRefreshTokenOrgId,
   verifyPassword,
 } from '../auth/password';
+import {
+  issueRefreshToken,
+  lockSessionUser,
+  lockSessionUserByUsername,
+  revokeAllRefreshTokens,
+  revokeRefreshTokenById,
+  type SessionUserRow,
+} from '../auth/session';
 import type { AppEnv } from '../config/env';
 import { withTenantTx, withTx, type DbPool } from '../db/pool';
 import {
@@ -36,20 +41,7 @@ const changePasswordSchema = z.object({
   newPassword: z.string().min(8, '新密码长度至少 8 位').max(128),
 });
 
-interface FullUserRow {
-  id: string;
-  organization_id: string;
-  username: string;
-  display_name: string;
-  password_hash: string;
-  role_code: AppRoleCode;
-  allowed_brands: string[];
-  status: 'ACTIVE' | 'DISABLED';
-  must_change_password: boolean;
-  version?: number;
-}
-
-function toAuthContext(row: FullUserRow): AuthContext {
+function toAuthContext(row: SessionUserRow): AuthContext {
   return {
     userId: row.id,
     organizationId: row.organization_id,
@@ -93,15 +85,12 @@ export function registerAuthRoutes(
         throw new AppHttpError(401, 'INVALID_CREDENTIALS', '账号或密码错误');
       }
 
+      // R3-P0-2: the credential check and token issuance happen under the same
+      // `users` row lock that change-password / reset-password / disable take.
+      // A password change that commits between reading and issuing therefore
+      // cannot leave a successor refresh token behind.
       const authResult = await withTenantTx(pool, org.id, async (client) => {
-        const userRes = await client.query<FullUserRow>(
-          `SELECT id, organization_id, username, display_name, password_hash,
-                  role_code, allowed_brands, status, must_change_password, version
-           FROM users
-           WHERE organization_id = $1 AND username = $2`,
-          [org.id, body.username],
-        );
-        const user = userRes.rows[0];
+        const user = await lockSessionUserByUsername(client, org.id, body.username);
         if (!user || user.status !== 'ACTIVE') {
           return null;
         }
@@ -114,15 +103,7 @@ export function registerAuthRoutes(
           user.id,
         ]);
 
-        const rawRefresh = generateRefreshToken(user.organization_id);
-        const tokenHash = hashToken(rawRefresh);
-        const expiresAt = new Date(Date.now() + REFRESH_TTL_SEC * 1000).toISOString();
-
-        await client.query(
-          `INSERT INTO auth_refresh_tokens (organization_id, user_id, token_hash, expires_at)
-           VALUES ($1, $2, $3, $4)`,
-          [user.organization_id, user.id, tokenHash, expiresAt],
-        );
+        const rawRefresh = await issueRefreshToken(client, user.organization_id, user.id);
 
         await recordAuditLog(client, {
           organizationId: user.organization_id,
@@ -172,67 +153,52 @@ export function registerAuthRoutes(
     const tokenHash = hashToken(rawRefresh);
 
     const rotated = await withTenantTx(pool, orgId, async (client) => {
-      const tokenRes = await client.query<{
-        token_id: string;
-        user_id: string;
-        revoked_at: string | null;
-        expires_at: string;
-        username: string;
-        display_name: string;
-        role_code: AppRoleCode;
-        allowed_brands: string[];
-        user_status: 'ACTIVE' | 'DISABLED';
-        must_change_password: boolean;
-        user_version?: number;
-      }>(
-        `SELECT t.id AS token_id, t.user_id, t.revoked_at, t.expires_at,
-                u.username, u.display_name, u.role_code, u.allowed_brands,
-                u.status AS user_status, u.must_change_password, u.version AS user_version
+      // Locate the presented token first only to learn which user row to lock.
+      // Nothing is issued or revoked until that lock is held, and the token row
+      // is re-read under the lock, so a concurrent change-password / reset /
+      // disable either sees this rotation or is seen by it — never both blind.
+      const tokenRes = await client.query<{ token_id: string; user_id: string }>(
+        `SELECT t.id AS token_id, t.user_id
          FROM auth_refresh_tokens t
-         JOIN users u ON u.id = t.user_id
          WHERE t.token_hash = $1 AND t.organization_id = $2`,
         [tokenHash, orgId],
       );
+      const located = tokenRes.rows[0];
+      if (!located) {
+        return null;
+      }
 
-      const rec = tokenRes.rows[0];
+      const user = await lockSessionUser(client, located.user_id, orgId);
+      if (!user || user.status !== 'ACTIVE') {
+        return null;
+      }
+
+      const tokenRes2 = await client.query<{
+        revoked_at: string | null;
+        expires_at: string;
+      }>(
+        `SELECT revoked_at, expires_at
+         FROM auth_refresh_tokens
+         WHERE id = $1 AND user_id = $2
+         FOR UPDATE`,
+        [located.token_id, user.id],
+      );
+      const rec = tokenRes2.rows[0];
       if (
         !rec ||
         rec.revoked_at !== null ||
-        new Date(rec.expires_at).getTime() <= Date.now() ||
-        rec.user_status !== 'ACTIVE'
+        new Date(rec.expires_at).getTime() <= Date.now()
       ) {
         return null;
       }
 
-      const revokeRes = await client.query<{ id: string }>(
-        'UPDATE auth_refresh_tokens SET revoked_at = NOW() WHERE id = $1 AND revoked_at IS NULL RETURNING id',
-        [rec.token_id],
-      );
-      if (revokeRes.rows.length === 0) {
+      if (!(await revokeRefreshTokenById(client, located.token_id))) {
         return null;
       }
 
-      const nextRefresh = generateRefreshToken(orgId);
-      const nextHash = hashToken(nextRefresh);
-      const nextExpires = new Date(Date.now() + REFRESH_TTL_SEC * 1000).toISOString();
+      const nextRefresh = await issueRefreshToken(client, orgId, user.id);
 
-      await client.query(
-        `INSERT INTO auth_refresh_tokens (organization_id, user_id, token_hash, expires_at)
-         VALUES ($1, $2, $3, $4)`,
-        [orgId, rec.user_id, nextHash, nextExpires],
-      );
-
-      const user: AuthContext = {
-        userId: rec.user_id,
-        organizationId: orgId,
-        username: rec.username,
-        displayName: rec.display_name,
-        role: rec.role_code,
-        allowedBrands: normalizeAllowedBrands(rec.allowed_brands),
-        mustChangePassword: rec.must_change_password,
-      };
-
-      return { user, userVersion: rec.user_version ?? 1, nextRefresh };
+      return { user: toAuthContext(user), userVersion: user.version ?? 1, nextRefresh };
     });
 
     if (!rotated) {
@@ -262,6 +228,14 @@ export function registerAuthRoutes(
       if (orgId) {
         const tokenHash = hashToken(rawRefresh);
         await withTenantTx(pool, orgId, async (client) => {
+          const tokenRes = await client.query<{ user_id: string }>(
+            'SELECT user_id FROM auth_refresh_tokens WHERE token_hash = $1 AND organization_id = $2',
+            [tokenHash, orgId],
+          );
+          const located = tokenRes.rows[0];
+          if (!located) return;
+          // Same lock order as issuance/revocation (users -> auth_refresh_tokens).
+          await lockSessionUser(client, located.user_id, orgId);
           await client.query(
             'UPDATE auth_refresh_tokens SET revoked_at = NOW() WHERE token_hash = $1 AND revoked_at IS NULL',
             [tokenHash],
@@ -289,14 +263,11 @@ export function registerAuthRoutes(
 
       const nextHash = await hashPassword(body.newPassword);
 
+      // R3-P0-2: lock the user row before validating the current password and
+      // before revoking every refresh token, so any rotation that is in flight
+      // either completes before the revocation scan or is rejected by it.
       const updated = await withTenantTx(pool, auth.organizationId, async (client) => {
-        const userRes = await client.query<FullUserRow>(
-          `SELECT id, organization_id, username, display_name, password_hash,
-                  role_code, allowed_brands, status, must_change_password, version
-           FROM users WHERE id = $1 AND organization_id = $2`,
-          [auth.userId, auth.organizationId],
-        );
-        const user = userRes.rows[0];
+        const user = await lockSessionUser(client, auth.userId, auth.organizationId);
         if (!user || user.status !== 'ACTIVE') {
           throw new AppHttpError(401, 'USER_DISABLED_OR_MISSING', '账号不存在或已被禁用');
         }
@@ -314,20 +285,8 @@ export function registerAuthRoutes(
         );
         const nextVersion = updUserRes.rows[0]?.version ?? (user.version ?? 1) + 1;
 
-        await client.query(
-          'UPDATE auth_refresh_tokens SET revoked_at = NOW() WHERE user_id = $1 AND revoked_at IS NULL',
-          [auth.userId],
-        );
-
-        const nextRefresh = generateRefreshToken(auth.organizationId);
-        const nextRefreshHash = hashToken(nextRefresh);
-        const expiresAt = new Date(Date.now() + REFRESH_TTL_SEC * 1000).toISOString();
-
-        await client.query(
-          `INSERT INTO auth_refresh_tokens (organization_id, user_id, token_hash, expires_at)
-           VALUES ($1, $2, $3, $4)`,
-          [auth.organizationId, auth.userId, nextRefreshHash, expiresAt],
-        );
+        await revokeAllRefreshTokens(client, auth.userId);
+        const nextRefresh = await issueRefreshToken(client, auth.organizationId, auth.userId);
 
         await recordAuditLog(client, {
           organizationId: auth.organizationId,

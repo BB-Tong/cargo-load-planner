@@ -2,6 +2,7 @@ import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
 import { createInitialSeedState } from '../../src/smartpack/seedData';
 import { hashPassword } from '../auth/password';
+import { lockSessionUser, revokeAllRefreshTokens } from '../auth/session';
 import type { AppEnv } from '../config/env';
 import { UUID_RE, withTenantTx, type DbPool } from '../db/pool';
 import { AppHttpError, normalizeAllowedBrands, type AuthGuards } from '../middleware/auth';
@@ -224,10 +225,15 @@ export function registerAdminRoutes(
       }
 
       const updatedUser = await withTenantTx(pool, auth.organizationId, async (client) => {
+        // R3-P0-2: take the same per-user row lock as login / refresh /
+        // change-password before validating the expected version, so a
+        // concurrent session rotation cannot slip a successor token past the
+        // revocation below when this update disables the account.
         const currentRes = await client.query<AdminUserRow>(
           `SELECT id, organization_id, username, display_name, role_code, allowed_brands,
                   status, must_change_password, last_login_at, version, created_at, updated_at
-           FROM users WHERE id = $1 AND organization_id = $2`,
+           FROM users WHERE id = $1 AND organization_id = $2
+           FOR UPDATE`,
           [targetId, auth.organizationId],
         );
         const current = currentRes.rows[0];
@@ -267,10 +273,7 @@ export function registerAdminRoutes(
         }
 
         if (nextStatus === 'DISABLED') {
-          await client.query(
-            'UPDATE auth_refresh_tokens SET revoked_at = NOW() WHERE user_id = $1 AND revoked_at IS NULL',
-            [targetId],
-          );
+          await revokeAllRefreshTokens(client, targetId);
         }
 
         const updated = mapAdminUser(updateRes.rows[0]);
@@ -303,6 +306,13 @@ export function registerAdminRoutes(
       const nextHash = await hashPassword(body.newPassword);
 
       const user = await withTenantTx(pool, auth.organizationId, async (client) => {
+        // R3-P0-2: lock the target user row first (users -> auth_refresh_tokens),
+        // then re-read it under the lock so the reset cannot interleave with a
+        // login or refresh that is about to issue a successor token.
+        const locked = await lockSessionUser(client, targetId, auth.organizationId);
+        if (!locked) {
+          throw new AppHttpError(404, 'USER_NOT_FOUND', '目标账号不存在');
+        }
         const res = await client.query<AdminUserRow>(
           `UPDATE users
            SET password_hash = $1, must_change_password = TRUE, version = version + 1, updated_at = NOW()
@@ -314,10 +324,7 @@ export function registerAdminRoutes(
         if (res.rows.length === 0) {
           throw new AppHttpError(404, 'USER_NOT_FOUND', '目标账号不存在');
         }
-        await client.query(
-          'UPDATE auth_refresh_tokens SET revoked_at = NOW() WHERE user_id = $1 AND revoked_at IS NULL',
-          [targetId],
-        );
+        await revokeAllRefreshTokens(client, targetId);
         const mapped = mapAdminUser(res.rows[0]);
         await recordAuditLog(client, {
           organizationId: auth.organizationId,

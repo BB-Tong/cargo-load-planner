@@ -78,6 +78,27 @@ function createAuthTestPool(orgId: string, initialUsers: StoredUser[]): DbPool {
       });
       return { rows: [], rowCount: 1 };
     }
+    if (q.startsWith('SELECT t.id AS token_id, t.user_id FROM auth_refresh_tokens t')) {
+      const t = tokens.find((x) => x.token_hash === values[0] && x.organization_id === values[1]);
+      if (!t) return { rows: [], rowCount: 0 };
+      return {
+        rows: [{ token_id: t.id, user_id: t.user_id }] as unknown as T[],
+        rowCount: 1,
+      };
+    }
+    if (q.startsWith('SELECT user_id FROM auth_refresh_tokens WHERE token_hash = $1')) {
+      const t = tokens.find((x) => x.token_hash === values[0] && x.organization_id === values[1]);
+      if (!t) return { rows: [], rowCount: 0 };
+      return { rows: [{ user_id: t.user_id }] as unknown as T[], rowCount: 1 };
+    }
+    if (q.startsWith('SELECT revoked_at, expires_at FROM auth_refresh_tokens WHERE id = $1')) {
+      const t = tokens.find((x) => x.id === values[0] && x.user_id === values[1]);
+      if (!t) return { rows: [], rowCount: 0 };
+      return {
+        rows: [{ revoked_at: t.revoked_at, expires_at: t.expires_at }] as unknown as T[],
+        rowCount: 1,
+      };
+    }
     if (q.includes('FROM auth_refresh_tokens t JOIN users u ON u.id = t.user_id')) {
       const t = tokens.find((x) => x.token_hash === values[0] && x.organization_id === values[1]);
       if (!t) return { rows: [], rowCount: 0 };
