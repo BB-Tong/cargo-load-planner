@@ -18,6 +18,7 @@ import re
 import shlex
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -33,27 +34,7 @@ CLAUDE_ALLOWED_TOOLS = (
     "Glob",
     "Grep",
     "LS",
-    "Bash(npm run *)",
-    "Bash(npm test*)",
-    "Bash(npx vitest*)",
-    "Bash(npx tsx*)",
-    "Bash(npx tsc*)",
-    "Bash(node *)",
-    "Bash(git status*)",
-    "Bash(git diff*)",
-    "Bash(git log*)",
-    "Bash(git show*)",
-    "Bash(ls *)",
-    "Bash(cat *)",
-    "Bash(rg *)",
-    "Bash(grep *)",
-    "Bash(find *)",
-    "Bash(head *)",
-    "Bash(tail *)",
-    "Bash(wc *)",
-    "Bash(psql *)",
-    "Bash(bash -n *)",
-    "Bash(openssl *)",
+    "Bash",
 )
 
 FATAL_CLI_PATTERNS = (
@@ -61,6 +42,8 @@ FATAL_CLI_PATTERNS = (
     "Use another permission mode",
     "Invalid API key",
     "authentication_error",
+    "Exceeded USD budget",
+    "error_max_budget_usd",
 )
 
 
@@ -69,6 +52,163 @@ def detect_fatal_cli_error(output: str) -> str | None:
         if pattern in output:
             return pattern
     return None
+
+
+def now_stamp() -> str:
+    return datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+
+
+def update_latest_symlink(log_dir: Path, log_file: Path) -> None:
+    latest_link = log_dir / "latest.log"
+    try:
+        if latest_link.is_symlink() or latest_link.exists():
+            latest_link.unlink()
+        latest_link.symlink_to(log_file.name)
+    except OSError:
+        pass
+
+
+def format_stream_json_line(raw_line: str) -> str:
+    stripped = raw_line.strip()
+    if not stripped:
+        return ""
+    try:
+        ev = json.loads(stripped)
+    except json.JSONDecodeError:
+        return stripped
+    if not isinstance(ev, dict):
+        return stripped
+
+    ev_type = ev.get("type", "unknown")
+    if ev_type == "system":
+        subtype = ev.get("subtype", "")
+        model = ev.get("model", "")
+        perm = ev.get("permissionMode", "")
+        return f"[SYSTEM:{subtype}] model={model} permissionMode={perm}".strip()
+
+    if ev_type == "assistant":
+        msg = ev.get("message") or {}
+        parts: list[str] = []
+        for block in msg.get("content") or []:
+            if not isinstance(block, dict):
+                continue
+            btype = block.get("type")
+            if btype == "text":
+                text = (block.get("text") or "").strip()
+                if text:
+                    parts.append(f"[TEXT] {text}")
+            elif btype == "tool_use":
+                name = block.get("name", "tool")
+                inp = block.get("input") or {}
+                if isinstance(inp, dict):
+                    detail = inp.get("command") or inp.get("file_path") or inp.get("pattern") or inp.get("path") or ""
+                else:
+                    detail = str(inp)
+                detail_s = str(detail).replace("\n", " ")[:180]
+                parts.append(f"[TOOL] {name} {detail_s}".strip())
+        return "\n".join(parts)
+
+    if ev_type == "user":
+        msg = ev.get("message") or {}
+        parts = []
+        for block in msg.get("content") or []:
+            if not isinstance(block, dict) or block.get("type") != "tool_result":
+                continue
+            content = block.get("content", "")
+            if isinstance(content, list):
+                content_str = " ".join(
+                    str(c.get("text", "")) for c in content if isinstance(c, dict)
+                )
+            else:
+                content_str = str(content)
+            content_str = content_str.strip()
+            if block.get("is_error"):
+                parts.append(f"[TOOL ERROR] {content_str[:400]}")
+            else:
+                parts.append(f"[TOOL OK] ({len(content_str)} chars)")
+        return "\n".join(parts)
+
+    if ev_type == "result":
+        subtype = ev.get("subtype", "")
+        is_err = ev.get("is_error", False)
+        cost = ev.get("total_cost_usd")
+        dur = ev.get("duration_ms")
+        errors = ev.get("errors") or []
+        result_txt = (ev.get("result") or "").strip()
+        tail = " | ".join(str(e) for e in errors) if errors else result_txt[:400]
+        cost_s = f"${cost:.4f}" if isinstance(cost, (int, float)) else str(cost)
+        return f"[RESULT:{subtype}] is_error={is_err} cost={cost_s} duration={dur}ms | {tail}".strip()
+
+    return f"[EVENT:{ev_type}] {stripped[:240]}"
+
+
+def stream_cmd_to_log(
+    cmd: list[str],
+    cwd: Path,
+    log_file: Path,
+    log_dir: Path,
+    *,
+    input_text: str,
+    timeout: int,
+    stream_json: bool = False,
+) -> tuple[int, str, bool]:
+    update_latest_symlink(log_dir, log_file)
+    proc = subprocess.Popen(
+        cmd,
+        cwd=str(cwd),
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        bufsize=1,
+    )
+
+    def feed_stdin() -> None:
+        if proc.stdin is None:
+            return
+        try:
+            proc.stdin.write(input_text)
+            proc.stdin.close()
+        except Exception:
+            pass
+
+    timed_out = False
+
+    def kill_on_timeout() -> None:
+        nonlocal timed_out
+        timed_out = True
+        try:
+            proc.kill()
+        except Exception:
+            pass
+
+    stdin_thread = threading.Thread(target=feed_stdin, daemon=True)
+    stdin_thread.start()
+    timer = threading.Timer(timeout, kill_on_timeout)
+    timer.start()
+
+    collected: list[str] = []
+    try:
+        with log_file.open("w", encoding="utf-8") as log_fh:
+            log_fh.write(f"=== START {now_iso()} | CMD: {shlex.join(cmd)} ===\n")
+            log_fh.flush()
+            if proc.stdout is not None:
+                for raw_line in proc.stdout:
+                    formatted = format_stream_json_line(raw_line) if stream_json else raw_line.rstrip("\r\n")
+                    if formatted:
+                        line_out = f"[{now_hm()}] {formatted}\n"
+                        log_fh.write(line_out)
+                        log_fh.flush()
+                        collected.append(formatted + "\n")
+            rc = proc.wait()
+            if timed_out:
+                log_fh.write(f"[{now_hm()}] [TIMEOUT] Exceeded {timeout}s\n")
+                log_fh.flush()
+                rc = 124
+    finally:
+        timer.cancel()
+
+    return rc, "".join(collected), timed_out
 
 
 def now_iso() -> str:
@@ -313,6 +453,9 @@ def build_coder_command(args: argparse.Namespace, repo_root: Path) -> list[str]:
             "claude",
             "-p",
             "--no-session-persistence",
+            "--output-format",
+            "stream-json",
+            "--verbose",
             "--permission-mode",
             args.claude_permission_mode,
         ]
@@ -327,6 +470,7 @@ def build_coder_command(args: argparse.Namespace, repo_root: Path) -> list[str]:
             "Bash(rm -rf *)",
             "Bash(*db:migrate*--down*)",
             "Bash(*migrate*--down*)",
+            "Bash(sudo *)",
         ])
         if args.coder_model:
             cmd.extend(["--model", args.coder_model])
@@ -601,24 +745,20 @@ def main() -> int:
                 prompt = build_coder_prompt(args.epic, slice_id, phase, gate_command, target.get("lastError"))
                 cmd = build_coder_command(args, repo_root)
 
-                log_file = log_dir / f"iter-{run_idx:02d}-{re.sub(r'[^a-zA-Z0-9_-]+', '-', slice_id)}.log"
-                print(f"[RUN] phase={phase} slice='{slice_id}' coder={args.coder} retry={retries}/{max_retries}")
+                log_file = log_dir / f"{now_stamp()}-iter-{run_idx:02d}-{re.sub(r'[^a-zA-Z0-9_-]+', '-', slice_id)}.log"
+                print(f"[RUN] phase={phase} slice='{slice_id}' coder={args.coder} retry={retries}/{max_retries} log={log_file}")
 
-                timed_out = False
                 start_ts = time.time()
-                try:
-                    proc = run_cmd(cmd, repo_root, input_text=prompt, timeout=args.step_timeout)
-                    agent_rc = proc.returncode
-                    agent_out = (proc.stdout or "") + "\n" + (proc.stderr or "")
-                except subprocess.TimeoutExpired as exc:
-                    timed_out = True
-                    agent_rc = 124
-                    out_s = exc.stdout.decode("utf-8", "replace") if isinstance(exc.stdout, bytes) else (exc.stdout or "")
-                    err_s = exc.stderr.decode("utf-8", "replace") if isinstance(exc.stderr, bytes) else (exc.stderr or "")
-                    agent_out = out_s + "\n[TIMEOUT]\n" + err_s
-
+                agent_rc, agent_out, timed_out = stream_cmd_to_log(
+                    cmd,
+                    repo_root,
+                    log_file,
+                    log_dir,
+                    input_text=prompt,
+                    timeout=args.step_timeout,
+                    stream_json=(args.coder == "claude"),
+                )
                 elapsed = int(time.time() - start_ts)
-                log_file.write_text(agent_out, encoding="utf-8")
 
                 if blocked_file.exists():
                     state["phase"] = "blocked"
@@ -790,7 +930,8 @@ def main() -> int:
             review_base = resolve_review_base(repo_root, args.review_base)
             cmd = build_reviewer_command(args, repo_root, review_file)
             prompt = build_reviewer_prompt(args.epic, review_base, next_round)
-            log_file = log_dir / f"iter-{run_idx:02d}-review-{next_round:02d}.log"
+            log_file = log_dir / f"{now_stamp()}-iter-{run_idx:02d}-review-{next_round:02d}.log"
+            update_latest_symlink(log_dir, log_file)
 
             print(f"[REVIEW] Running read-only {args.reviewer} for review-{next_round:02d}.md (base={review_base})")
             try:

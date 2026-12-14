@@ -110,6 +110,9 @@ python3 scripts/long-run.py --epic <epic-slug> --dry-run
 # 3) 正式挂机运行（默认 Claude Code 编码 + Codex 只读审查，最多 8 棒，单棒 30 分钟超时）
 python3 scripts/long-run.py --epic <epic-slug> --max-budget-usd 5
 
+# 实时查看当前棒次的流式日志（不覆盖历史，自动指向最新日志）
+tail -f /tmp/long-run-logs/<repo-name>/<epic-slug>/latest.log
+
 # 4) 遇 BLOCKED.md 人工拍板并删除 BLOCKED.md、重置 state.json 后，同一条命令断点续跑
 python3 scripts/long-run.py --epic <epic-slug>
 ```
