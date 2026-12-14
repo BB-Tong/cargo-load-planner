@@ -80,8 +80,12 @@ def format_stream_json_line(raw_line: str) -> str:
         return stripped
 
     ev_type = ev.get("type", "unknown")
+    if ev_type == "tool_progress":
+        return ""
     if ev_type == "system":
         subtype = ev.get("subtype", "")
+        if subtype in ("thinking_tokens", "task_started", "task_progress", "task_notification"):
+            return ""
         model = ev.get("model", "")
         perm = ev.get("permissionMode", "")
         return f"[SYSTEM:{subtype}] model={model} permissionMode={perm}".strip()
@@ -553,6 +557,7 @@ def build_coder_prompt(
         "3. 如果遇到需要人工拍板的产品/发布策略取舍、需要新增未在 `design.md` 批准的 npm 依赖、或涉及破坏性数据库操作，"
         f"请不要猜测，直接参考 `docs/changes/_template/BLOCKED.md` 写入 `docs/changes/{epic}/BLOCKED.md` 后停止。\n"
         f"4. 完成编码与对应单元测试后，请运行 `{gate_command}` 自检确认通过再结束本轮。\n"
+        "5. 若全量门禁中出现与本切片完全无关的既有基线失败，**严禁反复 `git stash` 耗时排查**；请直接恢复工作区、把失败文件与原因写入 `BLOCKED.md` 停机，交由人工调整切片顺序。\n"
     )
 
 
