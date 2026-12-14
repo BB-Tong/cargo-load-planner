@@ -724,7 +724,7 @@ export function packUnitsIntoSingleContainer(
     const ra = BEARING_RANK[a.bearingLevel];
     const rb = BEARING_RANK[b.bearingLevel];
     if (ra !== rb) return ra - rb;
-    if (opts.samePartPriority && a.unitName !== b.unitName) return a.unitName.localeCompare(b.unitName);
+    if (opts.samePartPriority && a.unitName !== b.unitName) return a.unitName < b.unitName ? -1 : 1;
     if (opts.heavyMiddle) return b.grossWeightKg - a.grossWeightKg;
     return b.lengthMm * b.widthMm - a.lengthMm * a.widthMm;
   });

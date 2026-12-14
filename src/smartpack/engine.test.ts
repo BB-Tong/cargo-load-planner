@@ -6,13 +6,14 @@ import {
   escapeCsvCell,
   evaluateContainer,
   getHardConstraintFailures,
+  packUnitsIntoSingleContainer,
   repackSingleContainer,
   resolveOceanDestRuleForContainer,
   runPrecheck,
   solveBatch3Candidates,
   validateUnitMove,
 } from './engine';
-import type { ContainerCheckReport, OceanDestRule, Placement3D, SolvedContainer } from './types';
+import type { ContainerCheckReport, LoadingUnit, OceanDestRule, Placement3D, SolvedContainer } from './types';
 import {
   createInitialSeedState,
   DEFAULT_STRATEGY,
@@ -606,5 +607,39 @@ describe('smartpack pure engine (Node environment)', () => {
       expect(Number(row[12])).toBe(420.5);
       expect(row[15]).toBe('\'=HYPERLINK("http://bad"), strap "L1"\ncheck');
     }
+  });
+
+  it('sorts samePartPriority Chinese unitNames deterministically by codepoint regardless of OS locale', () => {
+    const c20 = SEED_CONTAINERS.find((c) => c.code === '20GP')!;
+    const makeUnit = (id: string, unitName: string, posHintIndex: number): LoadingUnit => ({
+      id,
+      orderId: 'ord-locale',
+      orderNo: 'ORD-LOCALE',
+      unitCode: `PLT-${posHintIndex}`,
+      unitName,
+      partSummary: unitName,
+      lengthMm: 1000,
+      widthMm: 1000,
+      heightMm: 1000,
+      grossWeightKg: 500,
+      bearingLevel: 'D',
+      bearingSource: 'MANUAL',
+      allowYaw90: false,
+      allowSideLying: false,
+      maxLoadOnTopKg: 0,
+      loadPriority: 50,
+      isHazmat: false,
+      isIrregular: false,
+      planStatus: 'UNPLANNED',
+    });
+
+    // Codepoint order: '四' (U+56DB) < '弹' (U+5F39), whereas zh-CN pinyin puts '弹' (d) before '四' (s)
+    const unitDoor = makeUnit('u-door', '四门钣金件周转木箱', 1);
+    const unitBat = makeUnit('u-bat', '弹匣电池模组箱 (9类危)', 2);
+    const res = packUnitsIntoSingleContainer([unitBat, unitDoor], c20, SEED_LOADING_RULE, SEED_REPACK_CONFIG, {
+      samePartPriority: true,
+      crossPalletSupport: false,
+    });
+    expect(res.placements.map((p) => p.unitId)).toEqual(['u-door', 'u-bat']);
   });
 });
