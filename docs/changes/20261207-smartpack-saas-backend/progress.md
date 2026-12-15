@@ -111,3 +111,10 @@
 - **真实门禁验证**：`npm run typecheck && npm test && npm run build && npm run build:server` 失败 · Commit：`602e412`
 - **踩坑 / 新约束**：sed -n '264,300p' server/routes/plans.ts; echo "=== LoadingUnit type ==="; grep -n "export interface LoadingUnit" -A 30 src/smartpack/types.ts; echo "=== plan select unitIds payloa | [TOOL] Bash grep -n "updateOrderSchema" -A 20 server/routes/orders.ts | head -30; echo "=== UnitRow interface ==="; grep -n "interface UnitRow" -A 35 server/routes/orders.ts | [TOOL OK] (2508 chars) | [TOOL OK] (2300 chars)
 - **下一棒入口**：下一棒冷启动重做 `R3-P0-3`
+
+### [2026-12-15 09:39] 棒次 #14｜阶段：fix｜切片：R3-P0-3
+- **结果**：`blocked`
+- **本棒完成与改动文件**：`R3-P0-3` 第 2/2 次尝试未通过门禁，已回退脏改动（日志：`/tmp/long-run-logs/cargo-load-planner/20261207-smartpack-saas-backend/20261215-090943-iter-02-R3-P0-3.log`）
+- **真实门禁验证**：`npm run typecheck && npm test && npm run build && npm run build:server` 失败 · Commit：`03fad8d`
+- **踩坑 / 新约束**：[TOOL OK] (4578 chars) | [TOOL OK] (3419 chars) | [TOOL] Bash sed -n '1539,1660p' server/routes/plans.test.ts | [TOOL] Bash sed -n '309,420p' server/routes/plans.solve.integration.test.ts | [TOOL OK] (2829 chars) | [TOOL OK] (5179 chars)
+- **下一棒入口**：已达重试上限，写入 `BLOCKED.md` 等待人工介入
