@@ -104,3 +104,10 @@
 - **真实门禁验证**：`npm run typecheck && npm test && npm run build && npm run build:server` 失败 · Commit：`ad44548`
 - **踩坑 / 新约束**：| tail -5 | [TOOL OK] (227 chars) | [TOOL] Bash tail -c 3000 /tmp/long-run-logs/cargo-load-planner/20261207-smartpack-saas-backend/20261215-032220-iter-03-R3-P0-3.log | [TOOL OK] (2999 chars) | [TOOL] Bash which postgres psql pg_ctl initdb brew 2>/dev/null; ls /opt/homebrew/opt 2>/dev/null | grep -i postgres; ls /Applications | grep -i docker; echo "---"; env -u TEST_DATABASE_ADMIN_U | [TOOL OK] (101 chars)
 - **下一棒入口**：已达重试上限，写入 `BLOCKED.md` 等待人工介入
+
+### [2026-12-15 09:09] 棒次 #13｜阶段：fix｜切片：R3-P0-3
+- **结果**：`failed_retry`
+- **本棒完成与改动文件**：`R3-P0-3` 第 1/2 次尝试未通过门禁，已回退脏改动（日志：`/tmp/long-run-logs/cargo-load-planner/20261207-smartpack-saas-backend/20261215-083942-iter-01-R3-P0-3.log`）
+- **真实门禁验证**：`npm run typecheck && npm test && npm run build && npm run build:server` 失败 · Commit：`602e412`
+- **踩坑 / 新约束**：sed -n '264,300p' server/routes/plans.ts; echo "=== LoadingUnit type ==="; grep -n "export interface LoadingUnit" -A 30 src/smartpack/types.ts; echo "=== plan select unitIds payloa | [TOOL] Bash grep -n "updateOrderSchema" -A 20 server/routes/orders.ts | head -30; echo "=== UnitRow interface ==="; grep -n "interface UnitRow" -A 35 server/routes/orders.ts | [TOOL OK] (2508 chars) | [TOOL OK] (2300 chars)
+- **下一棒入口**：下一棒冷启动重做 `R3-P0-3`
