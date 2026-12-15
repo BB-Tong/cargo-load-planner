@@ -451,6 +451,17 @@ def safe_auto_commit(repo_root: Path, commit_msg: str) -> str | None:
     return get_head_sha(repo_root, short=True)
 
 
+def should_enable_codex_network(args: argparse.Namespace) -> bool:
+    if args.codex_network == "on":
+        return True
+    if args.codex_network == "off":
+        return False
+    return any(
+        bool(os.environ.get(k))
+        for k in ("TEST_DATABASE_URL", "TEST_DATABASE_ADMIN_URL", "DATABASE_URL")
+    )
+
+
 def build_coder_command(args: argparse.Namespace, repo_root: Path) -> list[str]:
     if args.coder == "claude":
         cmd = [
@@ -485,6 +496,8 @@ def build_coder_command(args: argparse.Namespace, repo_root: Path) -> list[str]:
         return cmd
 
     cmd = ["codex", "exec", "--ephemeral", "-C", str(repo_root), "-s", "workspace-write"]
+    if should_enable_codex_network(args):
+        cmd.extend(["-c", "sandbox_workspace_write.network_access=true"])
     if args.coder_model:
         cmd.extend(["-m", args.coder_model])
     cmd.append("-")
@@ -538,6 +551,7 @@ def build_coder_prompt(
     gate_command: str,
     last_error: str | None,
     review_rel_path: str | None = None,
+    coder: str = "claude",
 ) -> str:
     retry_note = ""
     if last_error:
@@ -546,6 +560,13 @@ def build_coder_prompt(
             f"```text\n{last_error}\n```\n"
         )
     review_line = f"- `{review_rel_path}`（最新对抗性审查报告，直接按其中指出的精确文件与行号定位问题）\n" if review_rel_path else ""
+    codex_fallback = ""
+    if coder == "codex":
+        codex_fallback = (
+            "7. **Codex 沙箱断网兜底**：若沙箱内运行实库集成测试仍因沙箱网络限制触发 `connect EPERM`（并非代码或数据库故障），"
+            "**严禁因此写入 `BLOCKED.md` 或撤回已完成代码**；请在沙箱内完成所有离线单测、`typecheck` 与 `build` 自检后直接保留改动并正常结束本轮，"
+            "交由外层调度脚本在宿主环境执行含实库的完整门禁验收。\n"
+        )
     return (
         f"你正在无人值守长任务流水线中冷启动执行【{epic}】的单个切片。\n\n"
         "请严格阅读：\n"
@@ -564,6 +585,7 @@ def build_coder_prompt(
         f"4. 完成编码与对应单元测试后，请运行 `{gate_command}` 自检确认通过再结束本轮。\n"
         "5. 若全量门禁中出现与本切片完全无关的既有基线失败，**严禁反复 `git stash` 耗时排查**；请直接恢复工作区、把失败文件与原因写入 `BLOCKED.md` 停机，交由人工调整切片顺序。\n"
         "6. **快速收敛**：仅读取 `tasks.md` 与最新审查报告点名的相关文件与行号，禁止漫游无关模块，尽快进入编码与测试闭环。\n"
+        f"{codex_fallback}"
     )
 
 
@@ -640,6 +662,17 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--log-dir", default=None)
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--no-notify", action="store_true")
+    parser.add_argument(
+        "--codex-network",
+        choices=("auto", "on", "off"),
+        default="auto",
+        help="Allow network access inside Codex workspace-write sandbox (auto enables when DB env vars are set).",
+    )
+    parser.add_argument(
+        "--verify-worktree",
+        action="store_true",
+        help="Run deterministic gateCommand on current worktree edits for the active slice without invoking a coder agent.",
+    )
     return parser.parse_args()
 
 
@@ -700,6 +733,7 @@ def main() -> int:
                     state.get("gateCommand", "npm run typecheck && npm test && npm run build"),
                     target.get("lastError"),
                     rev_rel,
+                    coder=args.coder,
                 )
                 print(f"[DRY-RUN] Target slice: {target['id']} (retries={state.get('retries', 0)})")
                 print(f"[DRY-RUN] Coder command: {shlex.join(cmd)}")
@@ -714,6 +748,89 @@ def main() -> int:
             print("[DRY-RUN] Prompt preview:\n" + "\n".join(prompt.splitlines()[:12]))
         else:
             print(f"[DRY-RUN] Current phase is '{phase}'; waiting for human action or already done.")
+        return 0
+
+    if args.verify_worktree:
+        branch_res = run_cmd(["git", "rev-parse", "--abbrev-ref", "HEAD"], repo_root)
+        branch = branch_res.stdout.strip()
+        if branch_res.returncode != 0 or branch in ("main", "master", ""):
+            print(f"[ERROR] Refusing to verify/commit on protected branch '{branch}'.", file=sys.stderr)
+            return 1
+        if blocked_file.exists():
+            print(f"[ERROR] BLOCKED.md exists at {blocked_file}. Resolve and remove it first.", file=sys.stderr)
+            return 2
+
+        state = load_state(state_file)
+        phase = state.get("phase", "execute")
+        if phase not in ("execute", "fix"):
+            print(f"[ERROR] --verify-worktree requires phase 'execute' or 'fix', got '{phase}'.", file=sys.stderr)
+            return 1
+        target = find_target_slice(state)
+        if target is None:
+            print("[ERROR] No pending slice found in state.json.", file=sys.stderr)
+            return 1
+
+        slice_id = target["id"]
+        gate_command = (state.get("gateCommand") or "npm run typecheck && npm test && npm run build").strip()
+        log_file = log_dir / f"{now_stamp()}-verify-{re.sub(r'[^a-zA-Z0-9_-]+', '-', slice_id)}.log"
+        update_latest_symlink(log_dir, log_file)
+        print(f"[VERIFY-WORKTREE] slice='{slice_id}' gate='{gate_command}' log={log_file}")
+
+        try:
+            gate_res = run_cmd(gate_command, repo_root, shell=True, timeout=args.step_timeout)
+        except subprocess.TimeoutExpired:
+            print(f"[FAIL] {slice_id} gate timed out after {args.step_timeout}s. Worktree preserved.", file=sys.stderr)
+            return 1
+
+        gate_output = (gate_res.stdout or "") + "\n" + (gate_res.stderr or "")
+        log_file.write_text(
+            f"=== VERIFY-WORKTREE ({gate_command}) exit={gate_res.returncode} ===\n{gate_output}\n",
+            encoding="utf-8",
+        )
+        if gate_res.returncode != 0:
+            err_tail = tail_text(gate_output)
+            if err_tail:
+                print(err_tail, file=sys.stderr)
+            print(
+                f"[FAIL] {slice_id} gate failed (exit={gate_res.returncode}). Worktree preserved (not reverted). See {log_file}",
+                file=sys.stderr,
+            )
+            return 1
+
+        target["status"] = "done"
+        target["lastError"] = None
+        state["retries"] = 0
+        state["blockedReason"] = None
+        next_id = next_pending_slice_id(state)
+        state["currentSlice"] = next_id
+        if next_id is None:
+            state["phase"] = "review"
+        mark_task_checkbox(tasks_file, slice_id)
+        save_state(state_file, state)
+
+        append_progress(
+            progress_file,
+            phase=phase,
+            slice_id=slice_id,
+            result="completed",
+            summary=f"基于当前工作区补丁完成 `{slice_id}` 实库/全量门禁验收（日志：`{log_file}`）",
+            verification=f"`{gate_command}` 通过",
+            commit_sha="pending-commit" if not args.no_auto_commit else "no-auto-commit",
+            notes="无",
+            next_entry=(
+                f"进入 `{next_id}`" if next_id else "本阶段切片已全部完成，下一棒进入独立对抗性审查（`review`）"
+            ),
+        )
+
+        if not args.no_auto_commit:
+            prefix = "fix" if phase == "fix" else "feat"
+            sha = safe_auto_commit(repo_root, f"{prefix}({args.epic}): complete {slice_id}")
+            if sha:
+                target["commit"] = sha
+                save_state(state_file, state)
+                safe_auto_commit(repo_root, f"chore({args.epic}): record commit {sha} for {slice_id}")
+        print(f"[PASS] {slice_id} verified from worktree and committed.")
+        notify_macos("Long-Run 工作区验收通过", f"{args.epic}: {slice_id} 已通过门禁并提交。", notify_enabled)
         return 0
 
     for run_idx in range(1, args.max_runs + 1):
@@ -763,7 +880,15 @@ def main() -> int:
                 untracked_before = get_untracked_files(repo_root)
                 rev_round = int(state.get("reviewRound", 0))
                 rev_rel = f"{change_rel_dir}/review-{rev_round:02d}.md" if rev_round > 0 and (change_dir / f"review-{rev_round:02d}.md").exists() else None
-                prompt = build_coder_prompt(args.epic, slice_id, phase, gate_command, target.get("lastError"), rev_rel)
+                prompt = build_coder_prompt(
+                    args.epic,
+                    target["id"],
+                    phase,
+                    gate_command,
+                    target.get("lastError"),
+                    rev_rel,
+                    coder=args.coder,
+                )
                 cmd = build_coder_command(args, repo_root)
 
                 log_file = log_dir / f"{now_stamp()}-iter-{run_idx:02d}-{re.sub(r'[^a-zA-Z0-9_-]+', '-', slice_id)}.log"
