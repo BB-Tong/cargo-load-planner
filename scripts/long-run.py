@@ -478,6 +478,8 @@ def build_coder_command(args: argparse.Namespace, repo_root: Path) -> list[str]:
         ])
         if args.coder_model:
             cmd.extend(["--model", args.coder_model])
+        if args.claude_effort:
+            cmd.extend(["--effort", args.claude_effort])
         if args.max_budget_usd is not None:
             cmd.extend(["--max-budget-usd", str(args.max_budget_usd)])
         return cmd
@@ -535,6 +537,7 @@ def build_coder_prompt(
     phase: str,
     gate_command: str,
     last_error: str | None,
+    review_rel_path: str | None = None,
 ) -> str:
     retry_note = ""
     if last_error:
@@ -542,12 +545,14 @@ def build_coder_prompt(
             "\n上一轮尝试未通过门禁，以下是失败摘要（请先定位根因再修复）：\n"
             f"```text\n{last_error}\n```\n"
         )
+    review_line = f"- `{review_rel_path}`（最新对抗性审查报告，直接按其中指出的精确文件与行号定位问题）\n" if review_rel_path else ""
     return (
         f"你正在无人值守长任务流水线中冷启动执行【{epic}】的单个切片。\n\n"
         "请严格阅读：\n"
         "- `AGENTS.md`\n"
         f"- `docs/changes/{epic}/design.md`\n"
         f"- `docs/changes/{epic}/tasks.md`\n"
+        f"{review_line}"
         f"- `docs/changes/{epic}/progress.md`（若存在，重点看最近 2 条交接记录）\n\n"
         f"本次任务：当前阶段为 `{phase}`，**仅实现 `tasks.md` 中的 `{slice_id}`**。\n"
         f"{retry_note}\n"
@@ -558,6 +563,7 @@ def build_coder_prompt(
         f"请不要猜测，直接参考 `docs/changes/_template/BLOCKED.md` 写入 `docs/changes/{epic}/BLOCKED.md` 后停止。\n"
         f"4. 完成编码与对应单元测试后，请运行 `{gate_command}` 自检确认通过再结束本轮。\n"
         "5. 若全量门禁中出现与本切片完全无关的既有基线失败，**严禁反复 `git stash` 耗时排查**；请直接恢复工作区、把失败文件与原因写入 `BLOCKED.md` 停机，交由人工调整切片顺序。\n"
+        "6. **快速收敛**：仅读取 `tasks.md` 与最新审查报告点名的相关文件与行号，禁止漫游无关模块，尽快进入编码与测试闭环。\n"
     )
 
 
@@ -621,6 +627,11 @@ def parse_args() -> argparse.Namespace:
         choices=("dontAsk", "acceptEdits", "auto"),
         default="dontAsk",
     )
+    parser.add_argument(
+        "--claude-effort",
+        choices=("low", "medium", "high", "xhigh", "max"),
+        default=None,
+    )
     parser.add_argument("--max-runs", type=int, default=8)
     parser.add_argument("--step-timeout", type=int, default=1800)
     parser.add_argument("--max-budget-usd", type=float, default=None)
@@ -680,12 +691,15 @@ def main() -> int:
                 print("[DRY-RUN] Prompt preview:\n" + "\n".join(prompt.splitlines()[:12]))
             else:
                 cmd = build_coder_command(args, repo_root)
+                rev_round = int(state.get("reviewRound", 0))
+                rev_rel = f"{change_rel_dir}/review-{rev_round:02d}.md" if rev_round > 0 and (change_dir / f"review-{rev_round:02d}.md").exists() else None
                 prompt = build_coder_prompt(
                     args.epic,
                     target["id"],
                     phase,
                     state.get("gateCommand", "npm run typecheck && npm test && npm run build"),
                     target.get("lastError"),
+                    rev_rel,
                 )
                 print(f"[DRY-RUN] Target slice: {target['id']} (retries={state.get('retries', 0)})")
                 print(f"[DRY-RUN] Coder command: {shlex.join(cmd)}")
@@ -747,7 +761,9 @@ def main() -> int:
 
                 head_before = get_head_sha(repo_root)
                 untracked_before = get_untracked_files(repo_root)
-                prompt = build_coder_prompt(args.epic, slice_id, phase, gate_command, target.get("lastError"))
+                rev_round = int(state.get("reviewRound", 0))
+                rev_rel = f"{change_rel_dir}/review-{rev_round:02d}.md" if rev_round > 0 and (change_dir / f"review-{rev_round:02d}.md").exists() else None
+                prompt = build_coder_prompt(args.epic, slice_id, phase, gate_command, target.get("lastError"), rev_rel)
                 cmd = build_coder_command(args, repo_root)
 
                 log_file = log_dir / f"{now_stamp()}-iter-{run_idx:02d}-{re.sub(r'[^a-zA-Z0-9_-]+', '-', slice_id)}.log"
