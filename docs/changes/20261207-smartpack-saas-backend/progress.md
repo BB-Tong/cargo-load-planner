@@ -174,3 +174,10 @@
 - **真实门禁验证**：`npm run typecheck && npm test && npm run build && npm run build:server` 失败 · Commit：`498ab2e`
 - **踩坑 / 新约束**：.ts; ech | [TOOL OK] (6876 chars) | [TOOL] Bash grep -rn "posXMm - b.posXMm\|posXMm - a.posXMm" src server --include="*.ts" 2>/dev/null | head -30; echo ===; grep -rn "loadStepNo: idx + 1\|loadStepNo: i + 1\|loadStepNo = idx" sr | [TOOL OK] (955 chars) | [TOOL] Bash grep -n "^export function\|^export const" src/smartpack/engine.ts; echo ===; sed -n '690,830p' src/smartpack/engine.ts | [TOOL OK] (5992 chars)
 - **下一棒入口**：已达重试上限，写入 `BLOCKED.md` 等待人工介入
+
+### [2026-12-16 16:25] 棒次 #23｜阶段：fix｜切片：R3-P0-4 / R3-P0-5a
+- **结果**：`reopened`
+- **本棒完成与改动文件**：审计日志核实 `f5c4e71`（`R3-P0-4`）与 `36c2bc6`（`R3-P0-5a`）均因 `DeepSeek-V4.1-Flash-1214` 退化零改动退出 `0` 并命中基线门禁而产生误判（无业务代码与测试改动）；已重新打开 `R3-P0-4` 与 `R3-P0-5a`，清理 `BLOCKED.md`，并给 `scripts/long-run.py` 启用零改动拦截、流式退化秒杀和空闲超时看门狗（`4516c2d`）。
+- **真实门禁验证**：历史审计确认 `R3-P1-4`（`6d4f876`）、`R3-P0-2`（`85d5db3`）、`R3-P0-3`（`ed0446b`）为真实代码与测试提交，其余待重跑。 · Commit：`pending-commit`
+- **踩坑 / 新约束**：`DeepSeek-V4.1-Flash-1214` 通过 `127.0.0.1:15721` 在本项目上 0/7 成功且多次退化输出，严禁在无保护下继续用于编码切片。
+- **下一棒入口**：已回到 `R3-P0-4`，由用户确认切换到健康编码器（Antigravity / Codex / 真实 Claude 模型）后继续。
