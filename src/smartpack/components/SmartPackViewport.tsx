@@ -9,6 +9,7 @@ import { PlanView } from '../../ui/shell/PlanView';
 import { SimulationPanel } from '../../ui/shell/SimulationPanel';
 import { useLoadSimulation } from '../../ui/shell/navigation';
 import { reevaluateContainersWithOceanRules } from '../engine';
+import { getEffectiveOperationalContainers } from '../operationalContainers';
 import { extractDraftFromPlannerPlan, smartpackToPlannerPlan } from '../plannerBridge';
 import { useSmartPackStore } from '../store';
 import type {
@@ -112,25 +113,30 @@ export function SmartPackViewport({
   const setAnimation = useStore((s) => s.setAnimation);
   const startLoadSim = useLoadSimulation();
 
+  const effectiveContainers = useMemo(
+    () => getEffectiveOperationalContainers(containers),
+    [containers],
+  );
+
   const pushingFromSmartPack = useRef(false);
   const lastPushedSignature = useRef('');
 
   const draftMatchesPlan =
     Boolean(hydrated && activeScopeKey && hydratedScopeKey === activeScopeKey) &&
-    areContainersMatchedToPlan(plan.id, containers, editorDraft?.planId ?? null);
+    areContainersMatchedToPlan(plan.id, effectiveContainers, editorDraft?.planId ?? null);
 
   // Signature of SmartPack state pushed into native store
   const sourceSignature = useMemo(
     () =>
       JSON.stringify({
         planId: plan.id,
-        ctns: containers.map((c) => ({
+        ctns: effectiveContainers.map((c) => ({
           id: c.id,
           code: c.containerCode,
           pls: c.placements.map((p) => [p.unitId, p.posXMm, p.posYMm, p.posZMm, p.rotated90]),
         })),
       }),
-    [plan.id, containers],
+    [plan.id, effectiveContainers],
   );
 
   // Push SmartPack plan -> native cargo-load-planner store whenever SmartPack changes
@@ -146,7 +152,7 @@ export function SmartPackViewport({
     syncSmartPackPlanToNativeStore({
       mode,
       plan,
-      containers,
+      containers: effectiveContainers,
       containerSpecs,
       allUnits: units,
       loadingRule,
@@ -162,7 +168,7 @@ export function SmartPackViewport({
     draftMatchesPlan,
     sourceSignature,
     plan,
-    containers,
+    effectiveContainers,
     containerSpecs,
     units,
     loadingRule,
@@ -222,7 +228,7 @@ export function SmartPackViewport({
       if (placementsChanged) {
         const extracted = extractDraftFromPlannerPlan({
           plannerPlan: state.plan,
-          prevContainers: containers,
+          prevContainers: effectiveContainers,
           containerSpecs,
           allUnits: units,
           loadingRule,
@@ -248,12 +254,12 @@ export function SmartPackViewport({
         });
         syncDraftFromPlanner(reevaluatedContainers, extracted.removedUnits, selectedId, plan.id);
       } else if (selChanged) {
-        syncDraftFromPlanner(containers, null, selectedId, plan.id);
+        syncDraftFromPlanner(effectiveContainers, null, selectedId, plan.id);
       }
     });
 
     return unsub;
-  }, [mode, draftMatchesPlan, plan.id, plan.destCountry, containers, containerSpecs, orders, units, loadingRule, repackConfig, oceanRules, syncDraftFromPlanner]);
+  }, [mode, draftMatchesPlan, plan.id, plan.destCountry, effectiveContainers, containerSpecs, orders, units, loadingRule, repackConfig, oceanRules, syncDraftFromPlanner]);
 
   const viewOptions: { value: ViewMode; label: string }[] = [
     { value: '3d', label: '3D 视图' },

@@ -11,6 +11,7 @@ import {
   plansApi,
 } from './api/client';
 import { evaluateContainer, repackSingleContainer, resolveOceanDestRuleForContainer } from './engine';
+import { getEffectiveOperationalContainers } from './operationalContainers';
 import {
   clearDraftFromSession,
   getPlanLockVersion,
@@ -235,7 +236,9 @@ function persistDraftSnapshot(
 
 function buildDraftForPlan(plan: LoadingPlanCandidate | undefined): Editor3DDraft | null {
   if (!plan) return null;
-  const clonedContainers: SolvedContainer[] = JSON.parse(JSON.stringify(plan.containers));
+  const clonedContainers: SolvedContainer[] = getEffectiveOperationalContainers(
+    JSON.parse(JSON.stringify(plan.containers)) as SolvedContainer[],
+  );
   const activeContainerId = clonedContainers[0]?.id ?? '';
   const firstUnit = clonedContainers[0]?.placements[0]?.unitId ?? null;
   return {
@@ -811,7 +814,9 @@ export const useSmartPackStore = create<SmartPackState>((set, get) => {
     if (!plan) return;
     if (record.containers.some((c) => c.planId !== plan.id)) return;
     const prevDraft = state.editorDraft;
-    const clonedContainers: SolvedContainer[] = JSON.parse(JSON.stringify(record.containers));
+    const clonedContainers: SolvedContainer[] = getEffectiveOperationalContainers(
+      JSON.parse(JSON.stringify(record.containers)) as SolvedContainer[],
+    );
     const preferredCtn =
       clonedContainers.find((c) => c.id === prevDraft?.activeContainerId)?.id ??
       clonedContainers[0]?.id ??
@@ -1116,10 +1121,12 @@ export const useSmartPackStore = create<SmartPackState>((set, get) => {
       clearDraftFromSession(ctx.userId ?? '', plan.id);
       const nextDraft = buildDraftForPlan(res.plan);
       if (nextDraft) {
-        const hasTarget = res.plan.containers.some((c) => c.id === containerId);
+        const effectivePlanContainers = getEffectiveOperationalContainers(res.plan.containers);
+        const hasTarget = effectivePlanContainers.some((c) => c.id === containerId);
         nextDraft.activeContainerId = hasTarget ? containerId : nextDraft.activeContainerId;
         nextDraft.selectedUnitId =
-          res.plan.containers.find((c) => c.id === nextDraft.activeContainerId)?.placements[0]?.unitId ?? null;
+          effectivePlanContainers.find((c) => c.id === nextDraft.activeContainerId)?.placements[0]?.unitId ??
+          null;
       }
       set({
         savingDraft: false,
@@ -1225,9 +1232,11 @@ export const useSmartPackStore = create<SmartPackState>((set, get) => {
         baseVersion: getPlanLockVersion(res.plan),
         activeContainerId:
           res.plan.containers.find((c) => c.id === draft.activeContainerId)?.id ??
-          res.plan.containers[0]?.id ??
+          getEffectiveOperationalContainers(res.plan.containers)[0]?.id ??
           '',
-        containers: JSON.parse(JSON.stringify(res.plan.containers)) as SolvedContainer[],
+        containers: getEffectiveOperationalContainers(
+          JSON.parse(JSON.stringify(res.plan.containers)) as SolvedContainer[],
+        ),
         removedUnits: [],
         selectedUnitId: draft.selectedUnitId,
         dirty: false,

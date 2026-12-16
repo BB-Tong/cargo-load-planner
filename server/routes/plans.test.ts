@@ -248,6 +248,11 @@ function createPlansTestPool(users: MockUser[]) {
       const rows = orders.filter((o) => ids.includes(o.id));
       return { rows: rows as unknown as T[], rowCount: rows.length };
     }
+    if (q.startsWith('SELECT EXISTS ( SELECT 1 FROM loading_units')) {
+      const planId = String(values[1]);
+      const has = units.some((u) => u.current_plan_id === planId);
+      return { rows: [{ has_operational_occupancy: has }] as unknown as T[], rowCount: 1 };
+    }
     if (q.includes('FROM loading_units WHERE organization_id = $1 AND order_id = ANY($2::text[])')) {
       const ids = values[1] as string[];
       const rows = units.filter((u) => ids.includes(u.order_id));
@@ -2828,6 +2833,207 @@ describe('plans solver worker, 3D revalidation, versioning, rollback & RBAC', ()
         payload: { orderIds: [readyOrder.id], strategy: DEFAULT_STRATEGY },
       });
       expect(reSolveOrd1.statusCode).toBe(201);
+    } finally {
+      await app.close();
+    }
+  }, 20_000);
+
+  it('keeps remaining effective containers operable after partial void and blocks voided or candidate-partial access (R3-P0-7)', async () => {
+    const env = loadEnv({ NODE_ENV: 'test' });
+    const { pool, units, readyOrder } = createPlansTestPool(users);
+    const runner: PackingRunner = createWorkerPackingRunner();
+    const app = await buildApp({ env, pool, logger: false, packingRunner: runner });
+
+    try {
+      const plannerToken = await signAccessToken(
+        { sub: plannerId, orgId, role: 'LOAD_PLANNER', username: 'planner_aion' },
+        env.JWT_SECRET,
+      );
+      const opToken = await signAccessToken(
+        { sub: operatorId, orgId, role: 'OPERATOR', username: 'operator_aion' },
+        env.JWT_SECRET,
+      );
+
+      // 1. Selected plan partially voided -> remaining active container stays operational for OPERATOR
+      const solveRes = await app.inject({
+        method: 'POST',
+        url: '/api/v1/plans/solve',
+        headers: { authorization: `Bearer ${plannerToken}` },
+        payload: { orderIds: [readyOrder.id], strategy: DEFAULT_STRATEGY },
+      });
+      expect(solveRes.statusCode).toBe(201);
+      const solvePlans = solveRes.json().plans as LoadingPlanCandidate[];
+      const selectedCandidate = solvePlans.find((p) => p.containers.length >= 2)!;
+      expect(selectedCandidate).toBeDefined();
+
+      const selectRes = await app.inject({
+        method: 'POST',
+        url: `/api/v1/plans/${selectedCandidate.id}/select`,
+        headers: { authorization: `Bearer ${plannerToken}` },
+        payload: { expectedVersion: selectedCandidate.version },
+      });
+      expect(selectRes.statusCode).toBe(200);
+      const selectedPlan = selectRes.json().plan as LoadingPlanCandidate;
+
+      const voidedCtn = selectedPlan.containers[0];
+      const activeCtn = selectedPlan.containers[1];
+      const partialRes = await app.inject({
+        method: 'POST',
+        url: `/api/v1/plans/${selectedPlan.id}/void-containers`,
+        headers: { authorization: `Bearer ${plannerToken}` },
+        payload: { containerIds: [voidedCtn.id], expectedVersion: selectedPlan.version },
+      });
+      expect(partialRes.statusCode).toBe(200);
+      const partialPlan = partialRes.json().plan as LoadingPlanCandidate;
+      expect(partialPlan.planStatus).toBe('PARTIAL_VOID');
+
+      // Occupancy: active container keeps units occupied, voided container releases its units.
+      const activeUnitIds = new Set(activeCtn.placements.map((p) => p.unitId));
+      const voidedUnitIds = new Set(voidedCtn.placements.map((p) => p.unitId));
+      for (const u of units) {
+        if (activeUnitIds.has(u.id)) {
+          expect(u.plan_status).toBe('PLANNED');
+          expect(u.current_plan_id).toBe(selectedPlan.id);
+        }
+        if (voidedUnitIds.has(u.id)) {
+          expect(u.plan_status).toBe('UNPLANNED');
+          expect(u.current_plan_id).toBeNull();
+        }
+      }
+
+      // OPERATOR list exposes the partially voided plan with effective containers only.
+      const opListRes = await app.inject({
+        method: 'GET',
+        url: '/api/v1/plans',
+        headers: { authorization: `Bearer ${opToken}` },
+      });
+      expect(opListRes.statusCode).toBe(200);
+      const opPlans = opListRes.json().plans as LoadingPlanCandidate[];
+      const visiblePartial = opPlans.find((p) => p.id === selectedPlan.id);
+      expect(visiblePartial).toBeDefined();
+      expect(visiblePartial!.planStatus).toBe('PARTIAL_VOID');
+      expect(visiblePartial!.containers.every((c) => c.status !== 'VOIDED')).toBe(true);
+      expect(visiblePartial!.containers.map((c) => c.id)).toContain(activeCtn.id);
+      expect(visiblePartial!.containers.map((c) => c.id)).not.toContain(voidedCtn.id);
+
+      // OPERATOR CSV: active container allowed, voided container rejected.
+      const opActiveCsv = await app.inject({
+        method: 'GET',
+        url: `/api/v1/plans/${selectedPlan.id}/containers/${encodeURIComponent(activeCtn.id)}/steps.csv`,
+        headers: { authorization: `Bearer ${opToken}` },
+      });
+      expect(opActiveCsv.statusCode).toBe(200);
+      const opVoidedCsv = await app.inject({
+        method: 'GET',
+        url: `/api/v1/plans/${selectedPlan.id}/containers/${encodeURIComponent(voidedCtn.id)}/steps.csv`,
+        headers: { authorization: `Bearer ${opToken}` },
+      });
+      expect(opVoidedCsv.statusCode).toBe(409);
+      expect(opVoidedCsv.json().error.code).toBe('CONTAINER_VOIDED');
+
+      // OPERATOR can still inspect selected-origin partial plan history.
+      const opVersionsRes = await app.inject({
+        method: 'GET',
+        url: `/api/v1/plans/${selectedPlan.id}/versions`,
+        headers: { authorization: `Bearer ${opToken}` },
+      });
+      expect(opVersionsRes.statusCode).toBe(200);
+
+      // Planner side: PARTIAL_VOID is locked read-only for edits/repack/rollback.
+      const lockedDraftRes = await app.inject({
+        method: 'PUT',
+        url: `/api/v1/plans/${selectedPlan.id}/draft`,
+        headers: { authorization: `Bearer ${plannerToken}` },
+        payload: { containers: partialPlan.containers, expectedVersion: partialPlan.version },
+      });
+      expect(lockedDraftRes.statusCode).toBe(409);
+      expect(lockedDraftRes.json().error.code).toBe('PLAN_LOCKED');
+      const lockedRepackRes = await app.inject({
+        method: 'POST',
+        url: `/api/v1/plans/${selectedPlan.id}/repack-order`,
+        headers: { authorization: `Bearer ${plannerToken}` },
+        payload: { expectedVersion: partialPlan.version },
+      });
+      expect(lockedRepackRes.statusCode).toBe(409);
+      expect(lockedRepackRes.json().error.code).toBe('PLAN_LOCKED');
+      const lockedRollbackRes = await app.inject({
+        method: 'POST',
+        url: `/api/v1/plans/${selectedPlan.id}/versions/1/rollback`,
+        headers: { authorization: `Bearer ${plannerToken}` },
+        payload: { expectedVersion: partialPlan.version },
+      });
+      expect(lockedRollbackRes.statusCode).toBe(409);
+      expect(lockedRollbackRes.json().error.code).toBe('PLAN_LOCKED');
+
+      // Planner still exports effective container; voided container is rejected for planner too.
+      const plannerActiveCsv = await app.inject({
+        method: 'GET',
+        url: `/api/v1/plans/${selectedPlan.id}/containers/${encodeURIComponent(activeCtn.id)}/steps.csv`,
+        headers: { authorization: `Bearer ${plannerToken}` },
+      });
+      expect(plannerActiveCsv.statusCode).toBe(200);
+      const plannerVoidedCsv = await app.inject({
+        method: 'GET',
+        url: `/api/v1/plans/${selectedPlan.id}/containers/${encodeURIComponent(voidedCtn.id)}/steps.csv`,
+        headers: { authorization: `Bearer ${plannerToken}` },
+      });
+      expect(plannerVoidedCsv.statusCode).toBe(409);
+      expect(plannerVoidedCsv.json().error.code).toBe('CONTAINER_VOIDED');
+
+      // 2. Candidate plan partially voided must NOT gain operational permission for OPERATOR
+      const candidateSource = solvePlans.find(
+        (p) => p.id !== selectedCandidate.id && p.containers.length >= 2,
+      )!;
+      expect(candidateSource).toBeDefined();
+      const plannerListRes = await app.inject({
+        method: 'GET',
+        url: '/api/v1/plans',
+        headers: { authorization: `Bearer ${plannerToken}` },
+      });
+      expect(plannerListRes.statusCode).toBe(200);
+      const candidatePlan = (plannerListRes.json().plans as LoadingPlanCandidate[]).find(
+        (p) => p.id === candidateSource.id,
+      )!;
+      expect(candidatePlan).toBeDefined();
+
+      const voidCandidateRes = await app.inject({
+        method: 'POST',
+        url: `/api/v1/plans/${candidatePlan.id}/void-containers`,
+        headers: { authorization: `Bearer ${plannerToken}` },
+        payload: { containerIds: [candidatePlan.containers[0].id], expectedVersion: candidatePlan.version },
+      });
+      expect(voidCandidateRes.statusCode).toBe(200);
+      const partialCandidate = voidCandidateRes.json().plan as LoadingPlanCandidate;
+      expect(partialCandidate.planStatus).toBe('PARTIAL_VOID');
+      expect(partialCandidate.containers.some((c) => c.status !== 'VOIDED')).toBe(true);
+
+      const opListAfterCandidateVoid = await app.inject({
+        method: 'GET',
+        url: '/api/v1/plans',
+        headers: { authorization: `Bearer ${opToken}` },
+      });
+      expect(opListAfterCandidateVoid.statusCode).toBe(200);
+      expect(
+        (opListAfterCandidateVoid.json().plans as LoadingPlanCandidate[]).some(
+          (p) => p.id === candidatePlan.id,
+        ),
+      ).toBe(false);
+
+      const candidateActiveCtn = partialCandidate.containers.find((c) => c.status !== 'VOIDED')!;
+      const opCandidateCsv = await app.inject({
+        method: 'GET',
+        url: `/api/v1/plans/${candidatePlan.id}/containers/${encodeURIComponent(candidateActiveCtn.id)}/steps.csv`,
+        headers: { authorization: `Bearer ${opToken}` },
+      });
+      expect(opCandidateCsv.statusCode).toBe(403);
+      expect(opCandidateCsv.json().error.code).toBe('FORBIDDEN');
+
+      const opCandidateVersions = await app.inject({
+        method: 'GET',
+        url: `/api/v1/plans/${candidatePlan.id}/versions`,
+        headers: { authorization: `Bearer ${opToken}` },
+      });
+      expect(opCandidateVersions.statusCode).toBe(403);
     } finally {
       await app.close();
     }

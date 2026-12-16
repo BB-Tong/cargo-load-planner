@@ -36,6 +36,8 @@ describe.skipIf(!hasLivePg)(
     let orgId = '';
     let plannerId = '';
     let plannerToken = '';
+    let operatorId = '';
+    let operatorToken = '';
     let order1Id = '';
     let order2Id = '';
     const order1Units: string[] = [];
@@ -87,6 +89,16 @@ describe.skipIf(!hasLivePg)(
         );
         plannerId = uRes.rows[0].id;
 
+        const opRes = await client.query<{ id: string }>(
+          `INSERT INTO users (
+             organization_id, username, display_name, password_hash,
+             role_code, allowed_brands, status, must_change_password
+           ) VALUES ($1, $2, $3, $4, 'OPERATOR', ARRAY['GAC_AION']::TEXT[], 'ACTIVE', FALSE)
+           RETURNING id`,
+          [orgId, `operator_occ_${suffix}`, '占用测试现场作业', 'scrypt$test$00'],
+        );
+        operatorId = opRes.rows[0].id;
+
         const specs = [
           { idx: 1, priority: 1, list: order1Units },
           { idx: 2, priority: 2, list: order2Units },
@@ -131,6 +143,10 @@ describe.skipIf(!hasLivePg)(
 
       plannerToken = await signAccessToken(
         { sub: plannerId, orgId, role: 'LOAD_PLANNER', username: `planner_occ_${suffix}` },
+        env.JWT_SECRET,
+      );
+      operatorToken = await signAccessToken(
+        { sub: operatorId, orgId, role: 'OPERATOR', username: `operator_occ_${suffix}` },
         env.JWT_SECRET,
       );
     });
@@ -300,7 +316,9 @@ describe.skipIf(!hasLivePg)(
         const twoCtnPlan2 =
           batch2Plans.find((p) => p.containers.length === 2 && p.unplacedCount === 0) ??
           batch2Plans.find((p) => p.containers.length >= 2)!;
-        const unselectedBatchPlan = batch2Plans.find((p) => p.id !== twoCtnPlan2.id)!;
+        const unselectedBatchPlan =
+          batch2Plans.find((p) => p.id !== twoCtnPlan2.id && p.containers.length >= 2) ??
+          batch2Plans.find((p) => p.id !== twoCtnPlan2.id)!;
 
         const sel2Res = await app.inject({
           method: 'POST',
@@ -347,6 +365,31 @@ describe.skipIf(!hasLivePg)(
         expect(afterUnselectedVoid.units.every((u) => u.current_plan_id === sel2.id && u.plan_status === 'PLANNED')).toBe(true);
         expect(afterUnselectedVoid.orders.every((o) => o.plan_status === 'SELECTED')).toBe(true);
 
+        // Candidate partially voided must not become an operational plan for OPERATOR.
+        if (latestUnselected.containers.length >= 2) {
+          const unselectedPartial = voidUnselectedCtnRes.json().plan as LoadingPlanCandidate;
+          expect(unselectedPartial.planStatus).toBe('PARTIAL_VOID');
+          const opListBeforeSelPartial = await app.inject({
+            method: 'GET',
+            url: '/api/v1/plans',
+            headers: { authorization: `Bearer ${operatorToken}` },
+          });
+          expect(opListBeforeSelPartial.statusCode).toBe(200);
+          expect(
+            (opListBeforeSelPartial.json().plans as LoadingPlanCandidate[]).some(
+              (p) => p.id === unselectedBatchPlan.id,
+            ),
+          ).toBe(false);
+          const unselectedActiveCtn = unselectedPartial.containers.find((c) => c.status !== 'VOIDED')!;
+          const opUnselectedCsv = await app.inject({
+            method: 'GET',
+            url: `/api/v1/plans/${unselectedBatchPlan.id}/containers/${encodeURIComponent(unselectedActiveCtn.id)}/steps.csv`,
+            headers: { authorization: `Bearer ${operatorToken}` },
+          });
+          expect(opUnselectedCsv.statusCode).toBe(403);
+          expect(opUnselectedCsv.json().error.code).toBe('FORBIDDEN');
+        }
+
         // Partial void on sel2 (all containers except last)
         const ctnToVoidFirst = sel2.containers.slice(0, -1).map((c) => c.id);
         const lastCtn = sel2.containers[sel2.containers.length - 1];
@@ -360,8 +403,71 @@ describe.skipIf(!hasLivePg)(
         const partialPlan = partialRes.json().plan as LoadingPlanCandidate;
         expect(partialPlan.planStatus).toBe('PARTIAL_VOID');
 
-        // Active order(s) in remaining container must still be blocked with 409 ORDER_ALREADY_SELECTED
+        // Occupancy: remaining active container keeps units occupied; voided containers release theirs.
+        const afterPartialStates = await fetchOrderStates();
         const remainingUnitIds = new Set(lastCtn.placements.map((p) => p.unitId));
+        const releasedUnitIds = new Set(
+          sel2.containers.slice(0, -1).flatMap((c) => c.placements.map((p) => p.unitId)),
+        );
+        for (const u of afterPartialStates.units) {
+          if (remainingUnitIds.has(u.id)) {
+            expect(u.plan_status).toBe('PLANNED');
+            expect(u.current_plan_id).toBe(sel2.id);
+          }
+          if (releasedUnitIds.has(u.id)) {
+            expect(u.plan_status).toBe('UNPLANNED');
+            expect(u.current_plan_id).toBeNull();
+          }
+        }
+
+        // OPERATOR sees the remaining effective container of the selected-origin partial plan.
+        const opListPartial = await app.inject({
+          method: 'GET',
+          url: '/api/v1/plans',
+          headers: { authorization: `Bearer ${operatorToken}` },
+        });
+        expect(opListPartial.statusCode).toBe(200);
+        const opPartialPlans = opListPartial.json().plans as LoadingPlanCandidate[];
+        const opPartialPlan = opPartialPlans.find((p) => p.id === sel2.id);
+        expect(opPartialPlan).toBeDefined();
+        expect(opPartialPlan!.planStatus).toBe('PARTIAL_VOID');
+        expect(opPartialPlan!.containers.every((c) => c.status !== 'VOIDED')).toBe(true);
+        expect(opPartialPlan!.containers.map((c) => c.id)).toContain(lastCtn.id);
+        for (const voidedCtnId of ctnToVoidFirst) {
+          expect(opPartialPlan!.containers.map((c) => c.id)).not.toContain(voidedCtnId);
+        }
+
+        const opActiveCsv = await app.inject({
+          method: 'GET',
+          url: `/api/v1/plans/${sel2.id}/containers/${encodeURIComponent(lastCtn.id)}/steps.csv`,
+          headers: { authorization: `Bearer ${operatorToken}` },
+        });
+        expect(opActiveCsv.statusCode).toBe(200);
+        const opVoidedCsv = await app.inject({
+          method: 'GET',
+          url: `/api/v1/plans/${sel2.id}/containers/${encodeURIComponent(ctnToVoidFirst[0])}/steps.csv`,
+          headers: { authorization: `Bearer ${operatorToken}` },
+        });
+        expect(opVoidedCsv.statusCode).toBe(409);
+        expect(opVoidedCsv.json().error.code).toBe('CONTAINER_VOIDED');
+        const opVersionsRes = await app.inject({
+          method: 'GET',
+          url: `/api/v1/plans/${sel2.id}/versions`,
+          headers: { authorization: `Bearer ${operatorToken}` },
+        });
+        expect(opVersionsRes.statusCode).toBe(200);
+
+        // Planner cannot edit a partially voided selected-origin plan.
+        const lockedPartialDraft = await app.inject({
+          method: 'PUT',
+          url: `/api/v1/plans/${sel2.id}/draft`,
+          headers: { authorization: `Bearer ${plannerToken}` },
+          payload: { containers: partialPlan.containers, expectedVersion: partialPlan.version },
+        });
+        expect(lockedPartialDraft.statusCode).toBe(409);
+        expect(lockedPartialDraft.json().error.code).toBe('PLAN_LOCKED');
+
+        // Active order(s) in remaining container must still be blocked with 409 ORDER_ALREADY_SELECTED
         const activeOrderId = order2Units.some((id) => remainingUnitIds.has(id)) ? order2Id : order1Id;
         const blockedPartial = await app.inject({
           method: 'POST',

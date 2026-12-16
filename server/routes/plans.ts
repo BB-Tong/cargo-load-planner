@@ -7,6 +7,10 @@ import {
   runPrecheck,
   validateUnitMove,
 } from '../../src/smartpack/engine';
+import {
+  getEffectiveOperationalContainers,
+  isEffectiveOperationalContainer,
+} from '../../src/smartpack/operationalContainers';
 import type {
   BearingLevel,
   ContainerTypeSpec,
@@ -460,6 +464,45 @@ interface UnitOccupancyRow {
   current_plan_id: string | null;
 }
 
+async function planHasOperationalOccupancy(
+  client: DbClient,
+  organizationId: string,
+  planId: string,
+): Promise<boolean> {
+  const res = await client.query<{ has_operational_occupancy: boolean }>(
+    `SELECT EXISTS (
+       SELECT 1 FROM loading_units
+       WHERE organization_id = $1 AND current_plan_id = $2
+     ) AS has_operational_occupancy`,
+    [organizationId, planId],
+  );
+  return Boolean(res.rows[0]?.has_operational_occupancy);
+}
+
+/**
+ * Operational plans are plans selected for field execution. A partially voided plan
+ * keeps operational authorization only while it still owns active occupancy from its
+ * original selection; a candidate/unselected plan partially voided later never gains
+ * field-execution permission.
+ */
+async function isOperationalPlanForOperator(
+  client: DbClient,
+  organizationId: string,
+  plan: Pick<PlanRow, 'id' | 'plan_status'>,
+): Promise<boolean> {
+  if (plan.plan_status === 'SELECTED') return true;
+  if (plan.plan_status !== 'PARTIAL_VOID') return false;
+  return planHasOperationalOccupancy(client, organizationId, plan.id);
+}
+
+function isPlanLockedForEdit(plan: Pick<PlanRow, 'plan_status'>): boolean {
+  return (
+    plan.plan_status === 'SELECTED' ||
+    plan.plan_status === 'PARTIAL_VOID' ||
+    plan.plan_status === 'VOIDED'
+  );
+}
+
 async function loadUnitOccupancyMap(
   client: DbClient,
   organizationId: string,
@@ -671,15 +714,30 @@ export function registerPlanRoutes(
       }
 
       const plans = await withTenantTx(pool, auth.organizationId, async (client) => {
-        const statusClause = auth.role === 'OPERATOR' ? "AND plan_status = 'SELECTED'" : '';
         const res = await client.query<PlanRow>(
           `SELECT ${PLAN_SELECT_COLS}
            FROM loading_plans
-           WHERE organization_id = $1 AND brand_code = ANY($2::text[]) ${statusClause}
+           WHERE organization_id = $1 AND brand_code = ANY($2::text[])
            ORDER BY created_at DESC, candidate_idx ASC`,
           [auth.organizationId, targetBrands],
         );
-        return res.rows.map(mapPlanRow);
+        let rows = res.rows;
+        if (auth.role === 'OPERATOR') {
+          const visibleRows: PlanRow[] = [];
+          for (const row of res.rows) {
+            if (await isOperationalPlanForOperator(client, auth.organizationId, row)) {
+              visibleRows.push(row);
+            }
+          }
+          rows = visibleRows;
+        }
+        return rows.map((row) => {
+          const plan = mapPlanRow(row);
+          if (auth.role === 'OPERATOR') {
+            plan.containers = getEffectiveOperationalContainers(plan.containers);
+          }
+          return plan;
+        });
       });
 
       return reply.status(200).send({ plans });
@@ -990,7 +1048,7 @@ export function registerPlanRoutes(
         }
         assertBrandAllowed(auth, plan.brand_code);
 
-        if (plan.plan_status === 'SELECTED' || plan.plan_status === 'VOIDED') {
+        if (isPlanLockedForEdit(plan)) {
           throw new AppHttpError(409, 'PLAN_LOCKED', `当前方案状态为 ${plan.plan_status}，已锁定只读`);
         }
         if (plan.version !== body.expectedVersion) {
@@ -1103,8 +1161,8 @@ export function registerPlanRoutes(
         const plan = pRes.rows[0];
         if (!plan) throw new AppHttpError(404, 'PLAN_NOT_FOUND', '未找到目标装柜方案');
         assertBrandAllowed(auth, plan.brand_code);
-        if (plan.plan_status === 'SELECTED' || plan.plan_status === 'VOIDED') {
-          throw new AppHttpError(409, 'PLAN_LOCKED', '已选定或已废止方案禁止重排');
+        if (isPlanLockedForEdit(plan)) {
+          throw new AppHttpError(409, 'PLAN_LOCKED', '已选定、部分作废或已废止方案禁止重排');
         }
         if (plan.version !== body.expectedVersion) {
           throw new AppHttpError(409, 'OPTIMISTIC_LOCK_CONFLICT', '方案已被他人更新，请刷新后重试');
@@ -1370,8 +1428,8 @@ export function registerPlanRoutes(
         );
         const plan = lockedPlanRes.rows[0];
         if (!plan) throw new AppHttpError(404, 'PLAN_NOT_FOUND', '未找到目标装柜方案');
-        if (plan.plan_status === 'SELECTED' || plan.plan_status === 'VOIDED') {
-          throw new AppHttpError(409, 'PLAN_LOCKED', '已选定或已废止方案禁止重排');
+        if (isPlanLockedForEdit(plan)) {
+          throw new AppHttpError(409, 'PLAN_LOCKED', '已选定、部分作废或已废止方案禁止重排');
         }
         if (plan.version !== body.expectedVersion) {
           throw new AppHttpError(409, 'OPTIMISTIC_LOCK_CONFLICT', '方案已被他人更新，请刷新后重试');
@@ -1521,7 +1579,10 @@ export function registerPlanRoutes(
         const plan = pRes.rows[0];
         if (!plan) throw new AppHttpError(404, 'PLAN_NOT_FOUND', '未找到目标装柜方案');
         assertBrandAllowed(auth, plan.brand_code);
-        if (auth.role === 'OPERATOR' && plan.plan_status !== 'SELECTED') {
+        if (
+          auth.role === 'OPERATOR' &&
+          !(await isOperationalPlanForOperator(client, auth.organizationId, plan))
+        ) {
           throw new AppHttpError(403, 'FORBIDDEN', '现场作业仅可查看已选定方案的历史版本');
         }
 
@@ -1568,8 +1629,8 @@ export function registerPlanRoutes(
         const plan = pRes.rows[0];
         if (!plan) throw new AppHttpError(404, 'PLAN_NOT_FOUND', '未找到目标装柜方案');
         assertBrandAllowed(auth, plan.brand_code);
-        if (plan.plan_status === 'SELECTED' || plan.plan_status === 'VOIDED') {
-          throw new AppHttpError(409, 'PLAN_LOCKED', '已选定或已废止方案不允许回滚');
+        if (isPlanLockedForEdit(plan)) {
+          throw new AppHttpError(409, 'PLAN_LOCKED', '已选定、部分作废或已废止方案不允许回滚');
         }
         if (plan.version !== body.expectedVersion) {
           throw new AppHttpError(409, 'OPTIMISTIC_LOCK_CONFLICT', '方案已被他人更新，请刷新后重试');
@@ -2167,12 +2228,15 @@ export function registerPlanRoutes(
         const plan = pRes.rows[0];
         if (!plan) throw new AppHttpError(404, 'PLAN_NOT_FOUND', '未找到目标装柜方案');
         assertBrandAllowed(auth, plan.brand_code);
-        if (auth.role === 'OPERATOR' && plan.plan_status !== 'SELECTED') {
-          throw new AppHttpError(403, 'FORBIDDEN', '现场作业仅可导出已选定方案的作业步骤表');
+        if (
+          auth.role === 'OPERATOR' &&
+          !(await isOperationalPlanForOperator(client, auth.organizationId, plan))
+        ) {
+          throw new AppHttpError(403, 'FORBIDDEN', '现场作业仅可导出已选定方案的有效集装箱作业步骤表');
         }
         const ctn = plan.containers_json.find((c) => c.id === req.params.containerId);
         if (!ctn) throw new AppHttpError(404, 'CONTAINER_NOT_FOUND', '未找到目标集装箱');
-        if (ctn.status === 'VOIDED') {
+        if (!isEffectiveOperationalContainer(ctn)) {
           throw new AppHttpError(409, 'CONTAINER_VOIDED', '已作废集装箱禁止导出装柜作业步骤表');
         }
         if (ctn.placements.length === 0) {

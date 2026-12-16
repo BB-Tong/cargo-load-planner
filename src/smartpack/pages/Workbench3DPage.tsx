@@ -27,6 +27,11 @@ import { SmartPackViewport } from '../components/SmartPackViewport';
 import { exportContainerStepsCsv } from '../csvDownload';
 import { loadDraftFromSession } from '../draftRecovery';
 import { validateUnitMove } from '../engine';
+import {
+  getEffectiveOperationalContainers,
+  isEffectiveOperationalContainer,
+  resolveEffectiveActiveContainer,
+} from '../operationalContainers';
 import { useSmartPackStore, type Editor3DDraft } from '../store';
 import type { LoadingPlanCandidate, SolvedContainer } from '../types';
 
@@ -152,8 +157,12 @@ export function Workbench3DPage() {
     );
   }
 
-  const isLockedStatus = currentPlan.planStatus === 'SELECTED' || currentPlan.planStatus === 'VOIDED';
+  const isLockedStatus =
+    currentPlan.planStatus === 'SELECTED' ||
+    currentPlan.planStatus === 'PARTIAL_VOID' ||
+    currentPlan.planStatus === 'VOIDED';
   const canEditPlan = canWriteRole && !isLockedStatus;
+  const effectiveContainers = getEffectiveOperationalContainers(matchedDraft.containers);
   const currentVersionNo = currentPlan.currentVersionNo ?? 1;
   const activeConflict =
     planConflictBanner && planConflictBanner.planId === currentPlan.id ? planConflictBanner : null;
@@ -165,17 +174,21 @@ export function Workbench3DPage() {
       ? loadDraftFromSession(currentUserId, currentPlan.id)
       : null;
 
-  const activeCtn =
-    matchedDraft.containers.find((c) => c.id === matchedDraft.activeContainerId) ?? matchedDraft.containers[0];
+  const activeCtn = resolveEffectiveActiveContainer(
+    matchedDraft.containers,
+    matchedDraft.activeContainerId,
+  );
   const containerSpec = containers.find((c) => c.code === activeCtn?.containerCode) ?? containers[0];
   const selectedPlacement = activeCtn?.placements.find((p) => p.unitId === matchedDraft.selectedUnitId) ?? null;
 
-  const placedInDraftIds = new Set(matchedDraft.containers.flatMap((c) => c.placements.map((p) => p.unitId)));
+  const placedInDraftIds = new Set(effectiveContainers.flatMap((c) => c.placements.map((p) => p.unitId)));
   const unplannedUnits = units.filter((u) => currentPlan.orderIds.includes(u.orderId) && !placedInDraftIds.has(u.id));
-  const activePrintCtn = printCtn && printCtn.planId === currentPlan.id ? printCtn : null;
+  const activePrintCtn = printCtn
+    ? effectiveContainers.find((c) => c.id === printCtn.id && c.planId === currentPlan.id) ?? null
+    : null;
 
   const handleExportSteps = () => {
-    if (!activeCtn) return;
+    if (!activeCtn || !isEffectiveOperationalContainer(activeCtn)) return;
     if (matchedDraft.dirty) {
       exportContainerStepsCsv(activeCtn, currentPlan.orderNos);
       showToast('当前草稿尚未保存至服务端，已按本地 3D 草稿导出步骤卡', 'warn');
@@ -270,7 +283,7 @@ export function Workbench3DPage() {
             规则轨迹 ({currentPlan.ruleHits.length})
           </Button>
           <Button size="sm" variant="ghost" icon={<FileSpreadsheet className="h-3.5 w-3.5" />} onClick={() => setSummaryModalOpen(true)}>
-            柜级总览 ({matchedDraft.containers.length})
+            柜级总览 ({effectiveContainers.length})
           </Button>
         </div>
 
@@ -293,7 +306,7 @@ export function Workbench3DPage() {
           >
             历史版本
           </Button>
-          {canEditPlan && (
+          {canEditPlan && currentPlan.planStatus === 'CANDIDATE' && (
             <Button
               size="sm"
               variant="primary"
@@ -416,7 +429,7 @@ export function Workbench3DPage() {
           )}
 
           <div className="space-y-1.5 overflow-y-auto">
-            {matchedDraft.containers.map((c) => {
+            {effectiveContainers.map((c) => {
               const active = c.id === activeCtn?.id;
               return (
                 <div
@@ -517,7 +530,7 @@ export function Workbench3DPage() {
                 mode={canEditPlan ? 'edit' : 'preview'}
                 kdMode={true}
                 plan={currentPlan}
-                containers={matchedDraft.containers}
+                containers={effectiveContainers}
                 activeContainerId={activeCtn.id}
                 selectedUnitId={matchedDraft.selectedUnitId}
                 heightClass="h-[490px]"
@@ -807,7 +820,7 @@ export function Workbench3DPage() {
                     >
                       在 3D 中查看
                     </Button>
-                    {canWriteRole && p.planStatus !== 'SELECTED' && p.planStatus !== 'VOIDED' && (
+                    {canWriteRole && p.planStatus === 'CANDIDATE' && (
                       <Button
                         size="sm"
                         variant="primary"
@@ -885,7 +898,7 @@ export function Workbench3DPage() {
                   </tr>
                 </thead>
                 <tbody>
-                  {matchedDraft.containers.map((c) => (
+                  {effectiveContainers.map((c) => (
                     <tr key={c.id} className="border-b border-line/60">
                       <td className="px-2 py-2">
                         <input
