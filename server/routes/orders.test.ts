@@ -51,7 +51,14 @@ function createOrderMasterPool(orgId: string, users: MockUser[]) {
   const orders: Array<Record<string, unknown>> = [];
   const items: Array<Record<string, unknown>> = [];
   const units: Array<Record<string, unknown>> = [];
-  const plans: Array<{ id: string; organization_id: string; order_ids: string[] }> = [];
+  const plans: Array<{
+    id: string;
+    organization_id: string;
+    order_ids: string[];
+    plan_no?: string;
+    plan_status?: string;
+    containers_json?: unknown[];
+  }> = [];
 
   const runningOrders = new Set<string>();
   const orderLocks: string[] = [];
@@ -154,6 +161,10 @@ function createOrderMasterPool(orgId: string, users: MockUser[]) {
       const exists = plans.some((p) => p.order_ids.includes(String(values[1])));
       return { rows: [{ exists }] as unknown as T[], rowCount: 1 };
     }
+    if (q.startsWith('SELECT id, plan_no, plan_status, containers_json FROM loading_plans WHERE id = $1 AND organization_id = $2')) {
+      const found = plans.filter((p) => p.id === values[0] && p.organization_id === values[1]);
+      return { rows: found as unknown as T[], rowCount: found.length };
+    }
     if (q.startsWith('SELECT id, brand_code FROM kd_orders WHERE organization_id = $1 AND order_no = $2')) {
       const found = orders.filter((o) => o.order_no === values[1]);
       return { rows: found as T[], rowCount: found.length };
@@ -254,9 +265,23 @@ function createOrderMasterPool(orgId: string, users: MockUser[]) {
     if (q.startsWith('UPDATE loading_units SET unit_code = $1')) {
       const u = units.find((x) => x.id === values[18] && x.version === values[20]);
       if (!u) return { rows: [], rowCount: 0 };
+      u.unit_code = values[0];
+      u.unit_name = values[1];
+      u.part_summary = values[2];
+      u.length_mm = values[3];
+      u.width_mm = values[4];
+      u.height_mm = values[5];
+      u.gross_weight_kg = values[6];
       u.bearing_level = values[7];
+      u.bearing_source = values[8];
+      u.max_load_on_top_kg = values[9];
+      u.allow_yaw_90 = values[10];
+      u.allow_side_lying = values[11];
+      u.load_priority = values[12];
       u.is_hazmat = values[13];
       u.hazmat_class = values[14];
+      u.un_number = values[15];
+      u.is_irregular = values[16];
       u.version = Number(u.version) + 1;
       return { rows: [u] as T[], rowCount: 1 };
     }
@@ -813,6 +838,153 @@ describe('masterData & orders routes (RBAC, brand isolation, optimistic lock, CS
       });
       expect(editNormalUnit.statusCode).toBe(403);
       expect(editNormalUnit.json().error.code).toBe('FORBIDDEN_BRAND');
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('locks unit safety attributes while occupied by an active selected/partially voided plan and allows edits after release (R3-P0-6)', async () => {
+    const env = loadEnv({ NODE_ENV: 'test' });
+    const { pool, orders, units, plans, orderLocks } = createOrderMasterPool(orgId, users);
+    const app = await buildApp({ env, pool, logger: false });
+
+    try {
+      const aionToken = await signAccessToken(
+        { sub: aionPlannerId, orgId, role: 'LOAD_PLANNER', username: 'planner_aion' },
+        env.JWT_SECRET,
+      );
+
+      const createdRes = await app.inject({
+        method: 'POST',
+        url: '/api/v1/orders',
+        headers: { authorization: `Bearer ${aionToken}` },
+        payload: {
+          orderNo: 'KD-UNIT-SAFETY-01',
+          brandCode: 'GAC_AION',
+          kdMode: 'SKD',
+          destCountry: 'TH',
+          vehicleModel: 'AION Y',
+          setQty: 20,
+          etdDate: '2026-12-30',
+          units: [
+            {
+              unitCode: 'PLT-SAFETY-1',
+              unitName: '安全属性托盘',
+              lengthMm: 1200,
+              widthMm: 1000,
+              heightMm: 900,
+              grossWeightKg: 750,
+              bearingLevel: 'A',
+            },
+          ],
+        },
+      });
+      expect(createdRes.statusCode).toBe(201);
+      const orderId = createdRes.json().order.id as string;
+      const unitId = createdRes.json().units[0].id as string;
+
+      // Normal edit works while the unit is unoccupied.
+      const normalEdit = await app.inject({
+        method: 'PUT',
+        url: `/api/v1/units/${encodeURIComponent(unitId)}`,
+        headers: { authorization: `Bearer ${aionToken}` },
+        payload: { grossWeightKg: 800, expectedVersion: 1 },
+      });
+      expect(normalEdit.statusCode).toBe(200);
+      expect(normalEdit.json().unit.version).toBe(2);
+      expect(units.find((u) => u.id === unitId)?.gross_weight_kg).toBe(800);
+
+      // Occupy the unit with a SELECTED plan.
+      const activePlanId = `${orgId}:plan-active`;
+      const activePlan = {
+        id: activePlanId,
+        organization_id: orgId,
+        order_ids: [orderId],
+        plan_no: 'PLAN-ACTIVE-1',
+        plan_status: 'SELECTED',
+        containers_json: [
+          { id: 'ctn-active-1', status: 'WAIT_OP', placements: [{ unitId }] },
+        ],
+      };
+      plans.push(activePlan);
+      const unitRow = units.find((u) => u.id === unitId)!;
+      unitRow.plan_status = 'PLANNED';
+      unitRow.current_plan_id = activePlanId;
+      unitRow.current_container_id = 'ctn-active-1';
+
+      const blockedPayloads = [
+        { lengthMm: 1300 },
+        { grossWeightKg: 900 },
+        { bearingLevel: 'B' },
+        { maxLoadOnTopKg: 0 },
+        { isHazmat: true, hazmatClass: '3' },
+      ];
+      for (const blockedPatch of blockedPayloads) {
+        const blocked = await app.inject({
+          method: 'PUT',
+          url: `/api/v1/units/${encodeURIComponent(unitId)}`,
+          headers: { authorization: `Bearer ${aionToken}` },
+          payload: { ...blockedPatch, expectedVersion: 2 },
+        });
+        expect(blocked.statusCode).toBe(409);
+        expect(blocked.json().error.code).toBe('UNIT_SAFETY_LOCKED');
+      }
+      expect(units.find((u) => u.id === unitId)).toMatchObject({
+        length_mm: 1200,
+        gross_weight_kg: 800,
+        bearing_level: 'A',
+        is_hazmat: false,
+        version: 2,
+      });
+
+      // PARTIAL_VOID with the unit still in an active container remains locked.
+      activePlan.plan_status = 'PARTIAL_VOID';
+      activePlan.containers_json.push({
+        id: 'ctn-voided-1',
+        status: 'VOIDED',
+        placements: [],
+      });
+      const stillBlocked = await app.inject({
+        method: 'PUT',
+        url: `/api/v1/units/${encodeURIComponent(unitId)}`,
+        headers: { authorization: `Bearer ${aionToken}` },
+        payload: { grossWeightKg: 850, expectedVersion: 2 },
+      });
+      expect(stillBlocked.statusCode).toBe(409);
+      expect(stillBlocked.json().error.code).toBe('UNIT_SAFETY_LOCKED');
+
+      // Non-safety identity metadata may still be edited on an occupied unit.
+      const renameRes = await app.inject({
+        method: 'PUT',
+        url: `/api/v1/units/${encodeURIComponent(unitId)}`,
+        headers: { authorization: `Bearer ${aionToken}` },
+        payload: { unitName: '更名托盘', expectedVersion: 2 },
+      });
+      expect(renameRes.statusCode).toBe(200);
+      expect(renameRes.json().unit.version).toBe(3);
+
+      // Releasing the container/plan unlocks safety attribute edits.
+      activePlan.plan_status = 'VOIDED';
+      unitRow.plan_status = 'UNPLANNED';
+      unitRow.current_plan_id = null;
+      unitRow.current_container_id = null;
+      const releasedEdit = await app.inject({
+        method: 'PUT',
+        url: `/api/v1/units/${encodeURIComponent(unitId)}`,
+        headers: { authorization: `Bearer ${aionToken}` },
+        payload: { grossWeightKg: 900, isHazmat: true, hazmatClass: '3', expectedVersion: 3 },
+      });
+      expect(releasedEdit.statusCode).toBe(200);
+      expect(releasedEdit.json().unit.version).toBe(4);
+      expect(units.find((u) => u.id === unitId)).toMatchObject({
+        gross_weight_kg: 900,
+        is_hazmat: true,
+        hazmat_class: '3',
+      });
+
+      // Unit edits follow the same ordered order-lock protocol as select/void.
+      expect(orderLocks).toContain(`${orgId}:order:${orderId}`);
+      expect(orders).toHaveLength(1);
     } finally {
       await app.close();
     }

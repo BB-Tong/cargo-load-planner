@@ -225,6 +225,95 @@ function mapUnit(r: UnitRow): LoadingUnit {
   };
 }
 
+interface UnitOccupancyContainer {
+  id?: string;
+  status?: string;
+  placements?: Array<{ unitId?: string }>;
+}
+
+interface ActivePlanOccupancy {
+  planId: string;
+  planNo: string;
+  containerId: string;
+}
+
+interface UnitSafetyAttributes {
+  length_mm: number;
+  width_mm: number;
+  height_mm: number;
+  gross_weight_kg: number;
+  bearing_level: BearingLevel;
+  max_load_on_top_kg: number | null;
+  allow_yaw_90: boolean;
+  allow_side_lying: boolean;
+  is_hazmat: boolean;
+  hazmat_class: string | null;
+  un_number: string | null;
+  is_irregular: boolean;
+}
+
+/**
+ * A unit is actively occupied only while it sits in a non-voided container of
+ * a selected (or partially voided) plan. Released units from voided containers
+ * or voided plans have no active occupancy and may be edited again.
+ */
+async function findActivePlanOccupancy(
+  client: DbClient,
+  organizationId: string,
+  unit: Pick<UnitRow, 'id' | 'current_plan_id'>,
+): Promise<ActivePlanOccupancy | null> {
+  if (!unit.current_plan_id) return null;
+  const planRes = await client.query<{
+    id: string;
+    plan_no: string;
+    plan_status: string;
+    containers_json: UnitOccupancyContainer[];
+  }>(
+    `SELECT id, plan_no, plan_status, containers_json
+     FROM loading_plans
+     WHERE id = $1 AND organization_id = $2`,
+    [unit.current_plan_id, organizationId],
+  );
+  const plan = planRes.rows[0];
+  if (!plan) return null;
+  if (plan.plan_status !== 'SELECTED' && plan.plan_status !== 'PARTIAL_VOID') {
+    return null;
+  }
+  const containers = Array.isArray(plan.containers_json) ? plan.containers_json : [];
+  const activeContainer = containers.find(
+    (container) =>
+      container &&
+      container.status !== 'VOIDED' &&
+      Array.isArray(container.placements) &&
+      container.placements.some((placement) => placement?.unitId === unit.id),
+  );
+  if (!activeContainer?.id) return null;
+  return {
+    planId: plan.id,
+    planNo: plan.plan_no,
+    containerId: activeContainer.id,
+  };
+}
+
+function unitSafetyAttributesChanged(cur: UnitRow, next: UnitSafetyAttributes): boolean {
+  const curHazmatClass = cur.is_hazmat ? (cur.hazmat_class ?? '9') : null;
+  const nextHazmatClass = next.is_hazmat ? (next.hazmat_class ?? '9') : null;
+  return (
+    next.length_mm !== cur.length_mm ||
+    next.width_mm !== cur.width_mm ||
+    next.height_mm !== cur.height_mm ||
+    next.gross_weight_kg !== cur.gross_weight_kg ||
+    next.bearing_level !== cur.bearing_level ||
+    next.max_load_on_top_kg !== cur.max_load_on_top_kg ||
+    next.allow_yaw_90 !== cur.allow_yaw_90 ||
+    next.allow_side_lying !== cur.allow_side_lying ||
+    next.is_hazmat !== cur.is_hazmat ||
+    nextHazmatClass !== curHazmatClass ||
+    next.un_number !== cur.un_number ||
+    next.is_irregular !== cur.is_irregular
+  );
+}
+
 function isPgUniqueViolation(err: unknown): boolean {
   return typeof err === 'object' && err !== null && (err as { code?: string }).code === '23505';
 }
@@ -679,6 +768,20 @@ export function registerOrderRoutes(
       const { expectedVersion, ...patch } = body;
 
       const updated = await withTenantTx(pool, auth.organizationId, async (client) => {
+        // Same ordered order-lock protocol as brand change, solve, select and
+        // void: read the owning order first, take the advisory lock, then the
+        // row locks. This closes the write boundary between unit edits and
+        // selection/voiding of any plan that contains this unit.
+        const ownerRes = await client.query<{ id: string; order_id: string }>(
+          'SELECT id, order_id FROM loading_units WHERE id = $1 AND organization_id = $2',
+          [req.params.id, auth.organizationId],
+        );
+        const owner = ownerRes.rows[0];
+        if (!owner) {
+          throw new AppHttpError(404, 'UNIT_NOT_FOUND', '未找到目标托盘/装柜单元');
+        }
+        await acquireOrderedOrderLocks(client, auth.organizationId, [owner.order_id]);
+
         const curRes = await client.query<UnitRow & { order_brand_code: ConcreteBrandCode }>(
           `SELECT u.id, u.order_id, u.order_no, o.brand_code AS order_brand_code, u.brand_code,
                   u.unit_code, u.unit_name, u.part_summary,
@@ -690,7 +793,7 @@ export function registerOrderRoutes(
            INNER JOIN kd_orders o
              ON o.id = u.order_id AND o.organization_id = u.organization_id
            WHERE u.id = $1 AND u.organization_id = $2
-           FOR UPDATE OF o`,
+           FOR UPDATE OF u, o`,
           [req.params.id, auth.organizationId],
         );
         const cur = curRes.rows[0];
@@ -698,13 +801,40 @@ export function registerOrderRoutes(
           throw new AppHttpError(404, 'UNIT_NOT_FOUND', '未找到目标托盘/装柜单元');
         }
         assertBrandAllowed(auth, cur.order_brand_code);
-        if (cur.version !== expectedVersion) {
-          throw new AppHttpError(409, 'OPTIMISTIC_LOCK_CONFLICT', '托盘属性已被他人更新，请刷新后重试');
-        }
 
         const nextIsHazmat = patch.isHazmat ?? cur.is_hazmat;
         const nextHazmatClass = nextIsHazmat ? (patch.hazmatClass ?? cur.hazmat_class ?? '9') : null;
         const nextBearing = patch.bearingLevel ?? cur.bearing_level;
+        const nextSafety: UnitSafetyAttributes = {
+          length_mm: patch.lengthMm ?? cur.length_mm,
+          width_mm: patch.widthMm ?? cur.width_mm,
+          height_mm: patch.heightMm ?? cur.height_mm,
+          gross_weight_kg: patch.grossWeightKg ?? cur.gross_weight_kg,
+          bearing_level: nextBearing,
+          max_load_on_top_kg:
+            patch.maxLoadOnTopKg !== undefined ? patch.maxLoadOnTopKg : cur.max_load_on_top_kg,
+          allow_yaw_90: patch.allowYaw90 ?? cur.allow_yaw_90,
+          allow_side_lying: patch.allowSideLying ?? cur.allow_side_lying,
+          is_hazmat: nextIsHazmat,
+          hazmat_class: nextHazmatClass,
+          un_number: patch.unNumber !== undefined ? patch.unNumber : cur.un_number,
+          is_irregular: patch.isIrregular ?? cur.is_irregular,
+        };
+
+        if (unitSafetyAttributesChanged(cur, nextSafety)) {
+          const occupancy = await findActivePlanOccupancy(client, auth.organizationId, cur);
+          if (occupancy) {
+            throw new AppHttpError(
+              409,
+              'UNIT_SAFETY_LOCKED',
+              `托盘 ${cur.unit_code} 已被有效作业方案 ${occupancy.planNo} 的集装箱占用，禁止修改尺寸、重量、承重或危品等安全属性；请先作废受影响集装箱并重新核验后再修改`,
+            );
+          }
+        }
+
+        if (cur.version !== expectedVersion) {
+          throw new AppHttpError(409, 'OPTIMISTIC_LOCK_CONFLICT', '托盘属性已被他人更新，请刷新后重试');
+        }
 
         const updRes = await client.query<UnitRow>(
           `UPDATE loading_units
@@ -724,20 +854,20 @@ export function registerOrderRoutes(
             patch.unitCode ?? cur.unit_code,
             patch.unitName ?? cur.unit_name,
             patch.partSummary ?? cur.part_summary,
-            patch.lengthMm ?? cur.length_mm,
-            patch.widthMm ?? cur.width_mm,
-            patch.heightMm ?? cur.height_mm,
-            patch.grossWeightKg ?? cur.gross_weight_kg,
-            nextBearing,
+            nextSafety.length_mm,
+            nextSafety.width_mm,
+            nextSafety.height_mm,
+            nextSafety.gross_weight_kg,
+            nextSafety.bearing_level,
             patch.bearingSource ?? cur.bearing_source,
-            patch.maxLoadOnTopKg !== undefined ? patch.maxLoadOnTopKg : cur.max_load_on_top_kg,
-            patch.allowYaw90 ?? cur.allow_yaw_90,
-            patch.allowSideLying ?? cur.allow_side_lying,
+            nextSafety.max_load_on_top_kg,
+            nextSafety.allow_yaw_90,
+            nextSafety.allow_side_lying,
             patch.loadPriority ?? cur.load_priority,
-            nextIsHazmat,
-            nextHazmatClass,
-            patch.unNumber !== undefined ? patch.unNumber : cur.un_number,
-            patch.isIrregular ?? cur.is_irregular,
+            nextSafety.is_hazmat,
+            nextSafety.hazmat_class,
+            nextSafety.un_number,
+            nextSafety.is_irregular,
             auth.userId,
             req.params.id,
             auth.organizationId,
