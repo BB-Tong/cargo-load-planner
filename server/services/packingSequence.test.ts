@@ -1,0 +1,125 @@
+import { describe, expect, it } from 'vitest';
+import { buildContainerStepsCsv } from '../../src/smartpack/engine';
+import {
+  DEFAULT_STRATEGY,
+  SEED_CONTAINERS,
+  SEED_LOADING_RULE,
+  SEED_REPACK_CONFIG,
+} from '../../src/smartpack/seedData';
+import type { BearingLevel, KdOrder, LoadingUnit } from '../../src/smartpack/types';
+import { revalidateDraftContainers } from './packingWorker';
+
+const order: KdOrder = {
+  id: 'ord-seq',
+  orderNo: 'ORD-SEQ',
+  orderBatchNo: 'OB-SEQ',
+  prodBatchNo: 'PB-SEQ',
+  shipBatchNo: 'SB-SEQ',
+  brandCode: 'GAC_AION',
+  kdMode: 'SKD',
+  destCountry: 'SA',
+  destCountryName: '沙特阿拉伯',
+  shippingLine: 'COSCO',
+  vehicleModel: 'AION Y',
+  setQty: 10,
+  etdDate: '2026-12-30',
+  planStatus: 'CANDIDATE',
+  version: 1,
+};
+
+function makeUnit(
+  id: string,
+  bearingLevel: BearingLevel,
+  grossWeightKg: number,
+  maxLoadOnTopKg?: number,
+): LoadingUnit {
+  return {
+    id,
+    orderId: order.id,
+    orderNo: order.orderNo,
+    unitCode: `PLT-${id}`,
+    unitName: `Pallet ${id}`,
+    partSummary: 'Part',
+    lengthMm: 1000,
+    widthMm: 1000,
+    heightMm: 1000,
+    grossWeightKg,
+    bearingLevel,
+    bearingSource: 'MANUAL',
+    ...(maxLoadOnTopKg !== undefined ? { maxLoadOnTopKg } : {}),
+    allowYaw90: false,
+    allowSideLying: false,
+    loadPriority: 1,
+    isHazmat: false,
+    isIrregular: false,
+    planStatus: 'UNPLANNED',
+  };
+}
+
+describe('server draft revalidation support-aware construction order (R3-P0-5b)', () => {
+  it('returns the supporter first for an overhanging layout even when client order and X sort favor the upper pallet', () => {
+    const lower = makeUnit('lower', 'A', 400, 1000);
+    const upper = makeUnit('upper', 'B', 600, 100);
+    const result = revalidateDraftContainers({
+      draftContainers: [
+        {
+          id: 'ctn-seq-1',
+          containerCode: '20GP',
+          // Client sends the upper pallet first; lower is deeper in the bay (X=2000 vs upper X=1800).
+          placements: [
+            { unitId: upper.id, posXMm: 1800, posYMm: 0, posZMm: 1000 },
+            { unitId: lower.id, posXMm: 2000, posYMm: 0, posZMm: 0 },
+          ],
+        },
+      ],
+      planUnitIds: [lower.id, upper.id],
+      units: [lower, upper],
+      containerSpecs: SEED_CONTAINERS,
+      rule: SEED_LOADING_RULE,
+      repack: SEED_REPACK_CONFIG,
+      strategySnapshot: DEFAULT_STRATEGY,
+    });
+
+    const placements = result.containers[0].placements;
+    expect(placements.map((p) => p.unitId)).toEqual(['lower', 'upper']);
+    expect(placements.map((p) => p.loadStepNo)).toEqual([1, 2]);
+
+    const csv = buildContainerStepsCsv(result.containers[0], [order.orderNo]);
+    const rows = csv.content
+      .replace(/^﻿/, '')
+      .split('\n')
+      .slice(4)
+      .filter((line) => /^\d+,/.test(line));
+    expect(rows.map((line) => line.split(',')[2])).toEqual(['PLT-lower', 'PLT-upper']);
+    expect(rows.map((line) => line.split(',')[0])).toEqual(['1', '2']);
+  });
+
+  it('keeps independent pallets in cargo order and places dependent pallets right after their supporters', () => {
+    const independent = makeUnit('indep', 'A', 300, 1000);
+    const lower = makeUnit('lower2', 'A', 400, 1000);
+    const upper = makeUnit('upper2', 'B', 600, 100);
+    const result = revalidateDraftContainers({
+      draftContainers: [
+        {
+          id: 'ctn-seq-2',
+          containerCode: '20GP',
+          placements: [
+            { unitId: upper.id, posXMm: 1800, posYMm: 0, posZMm: 1000 },
+            { unitId: lower.id, posXMm: 2000, posYMm: 0, posZMm: 0 },
+            { unitId: independent.id, posXMm: 100, posYMm: 0, posZMm: 0 },
+          ],
+        },
+      ],
+      planUnitIds: [independent.id, lower.id, upper.id],
+      units: [independent, lower, upper],
+      containerSpecs: SEED_CONTAINERS,
+      rule: SEED_LOADING_RULE,
+      repack: SEED_REPACK_CONFIG,
+      strategySnapshot: DEFAULT_STRATEGY,
+    });
+
+    const placements = result.containers[0].placements;
+    expect(placements.map((p) => p.unitId)).toEqual(['indep', 'lower2', 'upper2']);
+    expect(placements.map((p) => p.loadStepNo)).toEqual([1, 2, 3]);
+  });
+});

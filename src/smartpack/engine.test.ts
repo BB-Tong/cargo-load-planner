@@ -10,6 +10,7 @@ import {
   repackSingleContainer,
   resolveOceanDestRuleForContainer,
   runPrecheck,
+  sequencePlacementsBySupport,
   solveBatch3Candidates,
   validateUnitMove,
 } from './engine';
@@ -914,5 +915,157 @@ describe('pallet load-on-top support validation (R3-P0-5a)', () => {
     expect(repacked.placements.map((p) => p.posZMm)).toEqual([0, 0]);
     expect(repacked.placements.find((p) => p.unitId === 'base')?.maxLoadOnTopKg).toBe(0);
     expect(repacked.placements.find((p) => p.unitId === 'upper')?.maxLoadOnTopKg).toBe(100);
+  });
+});
+
+describe('support-aware construction sequencing (R3-P0-5b)', () => {
+  const c20 = SEED_CONTAINERS.find((c) => c.code === '20GP')!;
+
+  const placement = (overrides: Partial<Placement3D> & Pick<Placement3D, 'unitId'>): Placement3D => ({
+    unitCode: overrides.unitId.toUpperCase(),
+    unitName: `Pallet ${overrides.unitId}`,
+    partSummary: 'Part',
+    orderId: 'ord-seq',
+    orderNo: 'ORD-SEQ',
+    loadStepNo: 0,
+    posXMm: 0,
+    posYMm: 0,
+    posZMm: 0,
+    sizeXMm: 1000,
+    sizeYMm: 1000,
+    sizeZMm: 1000,
+    rotated90: false,
+    layerNo: 1,
+    grossWeightKg: 500,
+    bearingLevel: 'A',
+    isHazmat: false,
+    ...overrides,
+  });
+
+  const attachSteps = (ordered: Placement3D[]): Placement3D[] =>
+    ordered.map((p, idx) => ({ ...p, loadStepNo: idx + 1 }));
+
+  it('orders the supporter before an overhanging upper pallet while independent pallets keep cargo order', () => {
+    // Lower pallet sits deeper in the bay (X=2000); upper overhangs 20% toward the door (X=1800)
+    const lower = placement({ unitId: 'lower', posXMm: 2000, bearingLevel: 'A', maxLoadOnTopKg: 1000 });
+    const upper = placement({
+      unitId: 'upper',
+      posXMm: 1800,
+      posZMm: 1000,
+      bearingLevel: 'B',
+      grossWeightKg: 600,
+    });
+    const independent = placement({ unitId: 'independent', posXMm: 100, bearingLevel: 'A' });
+
+    // Input order is scrambled and X-sorting alone would place `upper` first.
+    const ordered = sequencePlacementsBySupport([upper, independent, lower]);
+    expect(ordered.map((p) => p.unitId)).toEqual(['independent', 'lower', 'upper']);
+
+    // Ready pallets keep cargo order; the upper pallet waits for its supporter even with smaller X.
+    expect(sequencePlacementsBySupport([upper, lower]).map((p) => p.unitId)).toEqual(['lower', 'upper']);
+
+    // Multi-layer chain and multi-supporter case: every supporter precedes its dependent.
+    const base = placement({ unitId: 'base', posXMm: 3000, bearingLevel: 'A', maxLoadOnTopKg: 2000 });
+    const mid = placement({
+      unitId: 'mid',
+      posXMm: 2300,
+      posZMm: 1000,
+      bearingLevel: 'B',
+      maxLoadOnTopKg: 1000,
+    });
+    const top = placement({ unitId: 'top', posXMm: 1600, posZMm: 2000, bearingLevel: 'C', grossWeightKg: 100 });
+    const chained = sequencePlacementsBySupport([top, mid, base]);
+    expect(chained.map((p) => p.unitId)).toEqual(['base', 'mid', 'top']);
+  });
+
+  it('sequences initial solve/repack output with supporters before dependents and sequential step numbers', () => {
+    const c20Spec = SEED_CONTAINERS.find((c) => c.code === '20GP')!;
+    const makeUnit = (id: string, bearingLevel: 'A' | 'B' | 'C'): LoadingUnit => ({
+      id,
+      orderId: 'ord-seq',
+      orderNo: 'ORD-SEQ',
+      unitCode: `PLT-${id}`,
+      unitName: id,
+      partSummary: id,
+      lengthMm: 1000,
+      widthMm: 1000,
+      heightMm: 900,
+      grossWeightKg: 400,
+      bearingLevel,
+      bearingSource: 'MANUAL',
+      allowYaw90: false,
+      allowSideLying: false,
+      loadPriority: 1,
+      isHazmat: false,
+      isIrregular: false,
+      planStatus: 'UNPLANNED',
+    });
+    const units = [makeUnit('u-a', 'A'), makeUnit('u-b', 'B'), makeUnit('u-c', 'C')];
+    const packed = packUnitsIntoSingleContainer(units, c20Spec, SEED_LOADING_RULE, SEED_REPACK_CONFIG, {
+      samePartPriority: false,
+      crossPalletSupport: true,
+    });
+    expect(packed.placements.length).toBe(units.length);
+    expect(packed.placements.map((p) => p.loadStepNo)).toEqual(packed.placements.map((_, i) => i + 1));
+
+    const stepOf = new Map(packed.placements.map((p, i) => [p.unitId, i]));
+    for (const [idx, p] of packed.placements.entries()) {
+      if (p.posZMm <= 15) continue;
+      for (const [supIdx, sup] of packed.placements.entries()) {
+        if (sup.unitId === p.unitId) continue;
+        if (Math.abs(sup.posZMm + sup.sizeZMm - p.posZMm) > 20) continue;
+        const ox = Math.min(p.posXMm + p.sizeXMm, sup.posXMm + sup.sizeXMm) - Math.max(p.posXMm, sup.posXMm);
+        const oy = Math.min(p.posYMm + p.sizeYMm, sup.posYMm + sup.sizeYMm) - Math.max(p.posYMm, sup.posYMm);
+        if (ox > 0 && oy > 0 && ox * oy > 100) {
+          expect(supIdx).toBeLessThan(idx);
+        }
+      }
+    }
+    expect(stepOf.size).toBe(units.length);
+
+    const repacked = repackSingleContainer(units, c20Spec, SEED_LOADING_RULE, SEED_REPACK_CONFIG, true);
+    expect(repacked.placements.map((p) => p.loadStepNo)).toEqual(repacked.placements.map((_, i) => i + 1));
+  });
+
+  it('keeps step CSV rows in the same support-aware order as the sequenced placements', () => {
+    const lower = placement({ unitId: 'lower', unitCode: 'PLT-LOWER', posXMm: 2000, bearingLevel: 'A' });
+    const upper = placement({
+      unitId: 'upper',
+      unitCode: 'PLT-UPPER',
+      posXMm: 1800,
+      posZMm: 1000,
+      bearingLevel: 'B',
+      grossWeightKg: 600,
+    });
+    const sequenced = attachSteps(sequencePlacementsBySupport([upper, lower]));
+    const evalRes = evaluateContainer(sequenced, c20, SEED_LOADING_RULE, SEED_REPACK_CONFIG);
+    const container: SolvedContainer = {
+      id: 'ctn-seq-1',
+      planId: 'plan-seq-1',
+      orderId: 'ord-seq',
+      orderNo: 'ORD-SEQ',
+      virtualCtnNo: 'VCTN-SEQ-01',
+      containerSeq: 1,
+      containerCode: '20GP',
+      status: 'WAIT_OP',
+      unitCount: sequenced.length,
+      placements: sequenced,
+      ...evalRes,
+    };
+
+    const csv = buildContainerStepsCsv(container, ['ORD-SEQ']);
+    const parsed = Papa.parse<string[]>(csv.content.replace(/^﻿/, ''), { skipEmptyLines: false });
+    expect(parsed.errors).toEqual([]);
+    // Row 0-1 header info, row 2 blank, row 3 column headers, rows 4+ placements
+    expect(parsed.data.slice(4, 6).map((row) => row[2])).toEqual(['PLT-LOWER', 'PLT-UPPER']);
+    expect(parsed.data.slice(4, 6).map((row) => row[0])).toEqual(['1', '2']);
+
+    // CSV also orders rows by loadStepNo even if the persisted placements array is out of order.
+    const scrambled: SolvedContainer = { ...container, placements: [sequenced[1], sequenced[0]] };
+    const scrambledCsv = buildContainerStepsCsv(scrambled, ['ORD-SEQ']);
+    const scrambledParsed = Papa.parse<string[]>(scrambledCsv.content.replace(/^﻿/, ''), {
+      skipEmptyLines: false,
+    });
+    expect(scrambledParsed.data.slice(4, 6).map((row) => row[2])).toEqual(['PLT-LOWER', 'PLT-UPPER']);
   });
 });

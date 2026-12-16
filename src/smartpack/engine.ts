@@ -393,6 +393,71 @@ function computePlacementSupportLoads(placements: Placement3D[]): Map<string, nu
   return loads;
 }
 
+/** Existing cargo order used when placements are independent (inside -> out, bottom -> up, heavier first). */
+function compareCargoOrder(a: Placement3D, b: Placement3D): number {
+  return (
+    a.posXMm - b.posXMm ||
+    a.posZMm - b.posZMm ||
+    a.posYMm - b.posYMm ||
+    b.grossWeightKg - a.grossWeightKg
+  );
+}
+
+/**
+ * Order placements for physical loading (construction sequence).
+ * Every supporting placement precedes each placement it supports (same support semantics as
+ * `validateUnitMove` / `computePlacementSupportLoads`). Among placements ready to load, keep the
+ * existing cargo order so independent pallets retain their original sequence.
+ */
+export function sequencePlacementsBySupport(placements: Placement3D[]): Placement3D[] {
+  const n = placements.length;
+  if (n <= 1) return [...placements];
+  const dependents: number[][] = Array.from({ length: n }, () => []);
+  const indegree = new Array<number>(n).fill(0);
+  for (let upper = 0; upper < n; upper++) {
+    const p = placements[upper];
+    if (p.posZMm <= 15) continue;
+    for (let lower = 0; lower < n; lower++) {
+      if (lower === upper) continue;
+      const o = placements[lower];
+      if (o.unitId === p.unitId) continue;
+      if (Math.abs(o.posZMm + o.sizeZMm - p.posZMm) > 20) continue;
+      const area = overlapAreaMm2(
+        { minX: p.posXMm, maxX: p.posXMm + p.sizeXMm, minY: p.posYMm, maxY: p.posYMm + p.sizeYMm },
+        { minX: o.posXMm, maxX: o.posXMm + o.sizeXMm, minY: o.posYMm, maxY: o.posYMm + o.sizeYMm },
+      );
+      if (area <= 100) continue;
+      dependents[lower].push(upper);
+      indegree[upper]++;
+    }
+  }
+  const ready: number[] = [];
+  for (let i = 0; i < n; i++) if (indegree[i] === 0) ready.push(i);
+  const ordered: Placement3D[] = [];
+  const emitted = new Array<boolean>(n).fill(false);
+  while (ready.length > 0) {
+    let best = 0;
+    for (let k = 1; k < ready.length; k++) {
+      const cmp = compareCargoOrder(placements[ready[k]], placements[ready[best]]);
+      if (cmp < 0 || (cmp === 0 && ready[k] < ready[best])) best = k;
+    }
+    const idx = ready.splice(best, 1)[0];
+    emitted[idx] = true;
+    ordered.push(placements[idx]);
+    for (const dep of dependents[idx]) {
+      indegree[dep]--;
+      if (indegree[dep] === 0) ready.push(dep);
+    }
+  }
+  if (ordered.length < n) {
+    const rest: number[] = [];
+    for (let i = 0; i < n; i++) if (!emitted[i]) rest.push(i);
+    rest.sort((a, b) => compareCargoOrder(placements[a], placements[b]) || a - b);
+    for (const i of rest) ordered.push(placements[i]);
+  }
+  return ordered;
+}
+
 /** Real-time hard constraint validation for 3D drag / manual editing */
 export function validateUnitMove(
   candidate: Placement3D,
@@ -1060,10 +1125,8 @@ export function packUnitsIntoSingleContainer(
     }
   }
 
-  // Step 9: Assign physical loading sequence (inside -> out, bottom -> up, heavy -> light)
-  const sequenced = [...balancedPlaced].sort(
-    (a, b) => a.posXMm - b.posXMm || a.posZMm - b.posZMm || a.posYMm - b.posYMm || b.grossWeightKg - a.grossWeightKg,
-  );
+  // Step 9: Assign physical loading sequence (supporters before supported, then inside -> out, bottom -> up, heavy -> light)
+  const sequenced = sequencePlacementsBySupport(balancedPlaced);
   sequenced.forEach((p, idx) => {
     p.loadStepNo = idx + 1;
     p.layerNo = p.posZMm < 20 ? 1 : p.posZMm < 1150 ? 2 : 3;
@@ -1512,7 +1575,11 @@ export function buildContainerStepsCsv(
           ],
     ),
   );
-  for (const p of container.placements) {
+  const orderedPlacements = container.placements
+    .map((p, idx) => ({ p, idx }))
+    .sort((a, b) => a.p.loadStepNo - b.p.loadStepNo || a.idx - b.idx)
+    .map(({ p }) => p);
+  for (const p of orderedPlacements) {
     const dims = `${p.sizeXMm}×${p.sizeYMm}×${p.sizeZMm}`;
     const orient = isEn
       ? p.rotated90

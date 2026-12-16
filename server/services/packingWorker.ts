@@ -6,6 +6,7 @@ import {
   evaluateContainer,
   getHardConstraintFailures,
   resolveOceanDestRuleForContainer,
+  sequencePlacementsBySupport,
   validateUnitMove,
 } from '../../src/smartpack/engine';
 import type {
@@ -308,19 +309,11 @@ export function revalidateDraftContainers(params: {
       }
     }
 
-    const sequencedPlacements = [...normalizedPlacements]
-      .sort(
-        (a, b) =>
-          a.posXMm - b.posXMm ||
-          a.posZMm - b.posZMm ||
-          a.posYMm - b.posYMm ||
-          b.grossWeightKg - a.grossWeightKg,
-      )
-      .map((p, idx) => ({
-        ...p,
-        loadStepNo: idx + 1,
-        layerNo: p.posZMm < 20 ? 1 : p.posZMm < 1150 ? 2 : 3,
-      }));
+    const sequencedPlacements = sequencePlacementsBySupport(normalizedPlacements).map((p, idx) => ({
+      ...p,
+      loadStepNo: idx + 1,
+      layerNo: p.posZMm < 20 ? 1 : p.posZMm < 1150 ? 2 : 3,
+    }));
 
     const ctnOrderIds = Array.from(new Set(sequencedPlacements.map((p) => p.orderId)));
     const ctnOrderNos = Array.from(new Set(sequencedPlacements.map((p) => p.orderNo)));
