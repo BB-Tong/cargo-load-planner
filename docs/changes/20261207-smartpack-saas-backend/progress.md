@@ -188,3 +188,10 @@
 - **真实门禁验证**：`npm run typecheck && npm test && npm run build && npm run build:server` 失败 · Commit：`93d57cf`
 - **踩坑 / 新约束**：ongbucke/OnlyAntigravity/GA-package-planner/cargo-load-planner/docs/changes/20261207-smartpack-saas-backend/progress.md | [TOOL] Read /Users/tongbucke/OnlyAntigravity/GA-package-planner/cargo-load-planner/docs/changes/20261207-smartpack-saas-backend/design.md | [TOOL OK] (8699 chars) | [TOOL OK] (20009 chars) | [TOOL OK] (14219 chars) | [DEGENERATION] Detected runaway model token degeneration loop (hits=10)
 - **下一棒入口**：下一棒冷启动重做 `R3-P0-4`
+
+### [2026-12-16 22:58] 棒次 #25｜阶段：fix｜切片：R3-P0-4
+- **结果**：`blocked`
+- **本棒完成与改动文件**：`R3-P0-4` 第 2/2 次尝试未通过门禁，已回退脏改动（日志：`/tmp/long-run-logs/cargo-load-planner/20261207-smartpack-saas-backend/20261216-225826-iter-02-R3-P0-4.log`）
+- **真实门禁验证**：`npm run typecheck && npm test && npm run build && npm run build:server` 失败 · Commit：`74ad459`
+- **踩坑 / 新约束**：1207-smartpack-saas-backend/tasks.md | [TOOL] Bash grep -n "R3-P0-4" docs/changes/20261207-smartpack-saas-backend/review-03.md | [TOOL] Bash tail -60 docs/changes/20261207-smartpack-saas-backend/progress.md 2>/dev/null; echo ---; cat docs/changes/20261207-smartpack-saas-backend/state.json | [TOOL OK] (170 chars) | [TOOL OK] (31 chars) | [DEGENERATION] Detected runaway model token degeneration loop (hits=10)
+- **下一棒入口**：已达重试上限，写入 `BLOCKED.md` 等待人工介入
