@@ -1341,6 +1341,158 @@ describe('plans solver worker, 3D revalidation, versioning, rollback & RBAC', ()
     }
   }, 20_000);
 
+  it('enforces raw highway axle threshold on draft save and select with HARD/WARN modes (R3-P0-4)', async () => {
+    const env = loadEnv({ NODE_ENV: 'test' });
+    const { pool, loadingRule, units, plans, readyOrder } = createPlansTestPool(users);
+    const runner: PackingRunner = createWorkerPackingRunner();
+    const app = await buildApp({ env, pool, logger: false, packingRunner: runner });
+
+    try {
+      const plannerToken = await signAccessToken(
+        { sub: plannerId, orgId, role: 'LOAD_PLANNER', username: 'planner_aion' },
+        env.JWT_SECRET,
+      );
+
+      const solveRes = await app.inject({
+        method: 'POST',
+        url: '/api/v1/plans/solve',
+        headers: { authorization: `Bearer ${plannerToken}` },
+        payload: { orderIds: [readyOrder.id], strategy: DEFAULT_STRATEGY },
+      });
+      expect(solveRes.statusCode).toBe(201);
+      const plan = (solveRes.json().plans as LoadingPlanCandidate[])[0];
+      expect(plan).toBeDefined();
+      const storedPlan = plans.find((p) => p.id === plan.id)!;
+
+      const axleUnits = units.filter((u) => u.order_id === readyOrder.id).slice(0, 6);
+      expect(axleUnits).toHaveLength(6);
+
+      const buildAxleContainer = (weightKg: number): SolvedContainer => {
+        for (const u of axleUnits) {
+          u.length_mm = 2000;
+          u.width_mm = 1100;
+          u.gross_weight_kg = weightKg;
+          u.allow_yaw_90 = false;
+        }
+        const placements = axleUnits.map((u, idx) => ({
+          unitId: u.id,
+          unitCode: u.unit_code,
+          unitName: u.unit_name,
+          partSummary: u.part_summary,
+          orderId: u.order_id,
+          orderNo: u.order_no,
+          posXMm: 3416 + Math.floor(idx / 2) * 2100,
+          posYMm: 66 + (idx % 2) * 1120,
+          posZMm: 0,
+          sizeXMm: 2000,
+          sizeYMm: 1100,
+          sizeZMm: u.height_mm,
+          rotated90: false,
+          grossWeightKg: weightKg,
+          bearingLevel: u.bearing_level,
+          isHazmat: u.is_hazmat,
+          layerNo: 1,
+          loadStepNo: idx + 1,
+        }));
+        return {
+          ...plan.containers[0],
+          containerSeq: 1,
+          containerCode: '40GP',
+          orderId: readyOrder.id,
+          orderNo: readyOrder.orderNo,
+          status: 'WAIT_OP',
+          placements,
+        };
+      };
+      const getAxleItem = (p: LoadingPlanCandidate) =>
+        p.containers[0].checks.items.find((i) => i.code === 'AXLE')!;
+
+      // Raw 100% boundary under HARD succeeds and stays TOLERATE with display rounded to 100%
+      loadingRule.highwayAxleMode = 'HARD';
+      const saveBoundaryRes = await app.inject({
+        method: 'PUT',
+        url: `/api/v1/plans/${plan.id}/draft`,
+        headers: { authorization: `Bearer ${plannerToken}` },
+        payload: { containers: [buildAxleContainer(4266.035246093702)], expectedVersion: plan.version! },
+      });
+      expect(saveBoundaryRes.statusCode).toBe(200);
+      const boundaryPlan = saveBoundaryRes.json().plan as LoadingPlanCandidate;
+      expect(boundaryPlan.version).toBe(plan.version! + 1);
+      expect(getAxleItem(boundaryPlan).status).toBe('TOLERATE');
+      expect(getAxleItem(boundaryPlan).actualText).toBe('100%');
+
+      // Raw 100.02% under WARN saves successfully as TOLERATE (control)
+      loadingRule.highwayAxleMode = 'WARN';
+      const saveWarnRes = await app.inject({
+        method: 'PUT',
+        url: `/api/v1/plans/${plan.id}/draft`,
+        headers: { authorization: `Bearer ${plannerToken}` },
+        payload: { containers: [buildAxleContainer(4267.148124853552)], expectedVersion: boundaryPlan.version! },
+      });
+      expect(saveWarnRes.statusCode).toBe(200);
+      const warnPlan = saveWarnRes.json().plan as LoadingPlanCandidate;
+      expect(warnPlan.version).toBe(boundaryPlan.version! + 1);
+      expect(getAxleItem(warnPlan).status).toBe('TOLERATE');
+      expect(getAxleItem(warnPlan).actualText).toBe('100%');
+
+      const beforeReject = {
+        version: storedPlan.version,
+        currentVersionNo: storedPlan.current_version_no,
+        containers: JSON.stringify(storedPlan.containers_json),
+      };
+
+      // Same raw 100.02% under HARD is rejected on draft save without changing plan or version
+      loadingRule.highwayAxleMode = 'HARD';
+      const rejectSaveRes = await app.inject({
+        method: 'PUT',
+        url: `/api/v1/plans/${plan.id}/draft`,
+        headers: { authorization: `Bearer ${plannerToken}` },
+        payload: { containers: [buildAxleContainer(4267.148124853552)], expectedVersion: warnPlan.version! },
+      });
+      expect(rejectSaveRes.statusCode).toBe(422);
+      expect(rejectSaveRes.json().error.code).toBe('HARD_CONSTRAINT_FAILED');
+      expect(
+        (rejectSaveRes.json().error.details.failures as Array<{ code: string }>).map((f) => f.code),
+      ).toEqual(['AXLE']);
+      expect(storedPlan.version).toBe(beforeReject.version);
+      expect(storedPlan.current_version_no).toBe(beforeReject.currentVersionNo);
+      expect(JSON.stringify(storedPlan.containers_json)).toBe(beforeReject.containers);
+
+      // Same raw 100.02% under HARD is rejected on select without changing status, plan or version
+      const rejectSelectRes = await app.inject({
+        method: 'POST',
+        url: `/api/v1/plans/${plan.id}/select`,
+        headers: { authorization: `Bearer ${plannerToken}` },
+        payload: { expectedVersion: warnPlan.version! },
+      });
+      expect(rejectSelectRes.statusCode).toBe(422);
+      expect(rejectSelectRes.json().error.code).toBe('HARD_CONSTRAINT_FAILED');
+      expect(
+        (rejectSelectRes.json().error.details.failures as Array<{ code: string }>).map((f) => f.code),
+      ).toEqual(['AXLE']);
+      expect(storedPlan.plan_status).toBe('CANDIDATE');
+      expect(storedPlan.version).toBe(beforeReject.version);
+      expect(storedPlan.current_version_no).toBe(beforeReject.currentVersionNo);
+      expect(JSON.stringify(storedPlan.containers_json)).toBe(beforeReject.containers);
+
+      // WARN control: the same candidate selects successfully
+      loadingRule.highwayAxleMode = 'WARN';
+      const selectWarnRes = await app.inject({
+        method: 'POST',
+        url: `/api/v1/plans/${plan.id}/select`,
+        headers: { authorization: `Bearer ${plannerToken}` },
+        payload: { expectedVersion: warnPlan.version! },
+      });
+      expect(selectWarnRes.statusCode).toBe(200);
+      const selectedPlan = selectWarnRes.json().plan as LoadingPlanCandidate;
+      expect(selectedPlan.version).toBe(warnPlan.version! + 1);
+      expect(getAxleItem(selectedPlan).status).toBe('TOLERATE');
+      expect(storedPlan.plan_status).toBe('SELECTED');
+    } finally {
+      await app.close();
+    }
+  }, 20_000);
+
   it('prevents duplicate pallets across containers during repack-container and rejects invalid unitIds (P0 #5)', async () => {
     const env = loadEnv({ NODE_ENV: 'test' });
     const { pool, units, readyOrder, trumpchiOrder } = createPlansTestPool(users);

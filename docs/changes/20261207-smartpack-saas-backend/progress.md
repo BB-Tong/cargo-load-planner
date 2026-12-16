@@ -195,3 +195,10 @@
 - **真实门禁验证**：`npm run typecheck && npm test && npm run build && npm run build:server` 失败 · Commit：`74ad459`
 - **踩坑 / 新约束**：1207-smartpack-saas-backend/tasks.md | [TOOL] Bash grep -n "R3-P0-4" docs/changes/20261207-smartpack-saas-backend/review-03.md | [TOOL] Bash tail -60 docs/changes/20261207-smartpack-saas-backend/progress.md 2>/dev/null; echo ---; cat docs/changes/20261207-smartpack-saas-backend/state.json | [TOOL OK] (170 chars) | [TOOL OK] (31 chars) | [DEGENERATION] Detected runaway model token degeneration loop (hits=10)
 - **下一棒入口**：已达重试上限，写入 `BLOCKED.md` 等待人工介入
+
+### [2026-12-17 00:31] 棒次 #26｜阶段：fix｜切片：R3-P0-4
+- **结果**：`completed`
+- **本棒完成与改动文件**：基于当前工作区补丁完成 `R3-P0-4` 实库/全量门禁验收（日志：`/tmp/long-run-logs/cargo-load-planner/20261207-smartpack-saas-backend/20261217-003120-verify-R3-P0-4.log`）
+- **真实门禁验证**：`npm run typecheck && npm test && npm run build && npm run build:server` 通过 · Commit：`pending-commit`
+- **踩坑 / 新约束**：无
+- **下一棒入口**：进入 `R3-P0-5a`

@@ -511,7 +511,8 @@ export function evaluateContainer(
   // Highway ISO chassis axle simulation (empirical kingpin/tandem balance)
   const cogNorm = cogXMm / container.innerLengthMm; // 0 front, 1 rear
   const rearShare = Math.max(0.35, Math.min(0.68, 0.42 + cogNorm * 0.22));
-  const highwayAxleRatioPct = Number((((cargoWeightKg * rearShare + 4200) / 18000) * 100).toFixed(1));
+  const rawHighwayAxleRatioPct = ((cargoWeightKg * rearShare + 4200) / 18000) * 100;
+  const highwayAxleRatioPct = Number(rawHighwayAxleRatioPct.toFixed(1));
 
   // Void gap check for maritime sway bracing
   const maxOccupiedX = placements.reduce((m, p) => Math.max(m, p.posXMm + p.sizeXMm), 0);
@@ -669,7 +670,11 @@ export function evaluateContainer(
     '标准骨架车公路轴重',
     `${highwayAxleRatioPct}%`,
     rule.highwayAxleMode === 'HARD' ? '≤ 100% (硬约束)' : '≤ 100% (预警)',
-    highwayAxleRatioPct <= 90 ? 'PASS' : highwayAxleRatioPct <= 100 || rule.highwayAxleMode === 'WARN' ? 'TOLERATE' : 'FAIL',
+    rawHighwayAxleRatioPct <= 90 + WEIGHT_CMP_EPSILON
+      ? 'PASS'
+      : rawHighwayAxleRatioPct <= 100 + WEIGHT_CMP_EPSILON || rule.highwayAxleMode === 'WARN'
+        ? 'TOLERATE'
+        : 'FAIL',
   );
 
   const triState: TriStateStatus = items.some((i) => i.status === 'FAIL')

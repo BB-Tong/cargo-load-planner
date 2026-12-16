@@ -332,6 +332,77 @@ describe('smartpack pure engine (Node environment)', () => {
     expect(getHardConstraintFailures(pairExact.checks)).toHaveLength(0);
   });
 
+  it('compares highway axle ratio at raw precision and keeps display rounding separate (R3-P0-4)', () => {
+    const c40 = SEED_CONTAINERS.find((c) => c.code === '40GP')!;
+    const rowXs = [3416, 5516, 7616];
+    const makeAxleLayout = (weightKg: number): Placement3D[] => {
+      const placements: Placement3D[] = [];
+      let idx = 1;
+      for (const rowX of rowXs) {
+        for (const rowY of [66, 1186]) {
+          placements.push({
+            unitId: `u-axle-${idx}`,
+            unitCode: `PLT-AXLE-${idx}`,
+            unitName: 'Axle Test Pallet',
+            partSummary: 'Part',
+            orderId: 'ord-axle',
+            orderNo: 'ORD-AXLE',
+            loadStepNo: idx,
+            posXMm: rowX,
+            posYMm: rowY,
+            posZMm: 0,
+            sizeXMm: 2000,
+            sizeYMm: 1100,
+            sizeZMm: 1050,
+            rotated90: false,
+            layerNo: 1,
+            grossWeightKg: weightKg,
+            bearingLevel: 'A',
+            isHazmat: false,
+          });
+          idx++;
+        }
+      }
+      return placements;
+    };
+
+    // Six 2000x1100mm pallets in three rows -> COG X = 6516mm, rear share = 0.5391422872340426
+    // Exact raw 100% boundary: tolerated (not a hard failure) under HARD while display rounds to 100%
+    const boundary100 = evaluateContainer(
+      makeAxleLayout(4266.035246093702),
+      c40,
+      { ...SEED_LOADING_RULE, highwayAxleMode: 'HARD' },
+      SEED_REPACK_CONFIG,
+    );
+    const boundaryItem = boundary100.checks.items.find((i) => i.code === 'AXLE')!;
+    expect(boundaryItem.status).toBe('TOLERATE');
+    expect(boundaryItem.actualText).toBe('100%');
+    expect(getHardConstraintFailures(boundary100.checks)).toHaveLength(0);
+
+    // Raw 100.02% still displays as rounded 100% but must fail HARD before display rounding
+    const overHard = evaluateContainer(
+      makeAxleLayout(4267.148124853552),
+      c40,
+      { ...SEED_LOADING_RULE, highwayAxleMode: 'HARD' },
+      SEED_REPACK_CONFIG,
+    );
+    const overHardItem = overHard.checks.items.find((i) => i.code === 'AXLE')!;
+    expect(overHardItem.status).toBe('FAIL');
+    expect(overHardItem.actualText).toBe('100%');
+    expect(getHardConstraintFailures(overHard.checks).map((i) => i.code)).toEqual(['AXLE']);
+
+    // WARN control: the same raw 100.02% layout stays TOLERATE and is not a hard failure
+    const overWarn = evaluateContainer(
+      makeAxleLayout(4267.148124853552),
+      c40,
+      SEED_LOADING_RULE,
+      SEED_REPACK_CONFIG,
+    );
+    const overWarnItem = overWarn.checks.items.find((i) => i.code === 'AXLE')!;
+    expect(overWarnItem.status).toBe('TOLERATE');
+    expect(getHardConstraintFailures(overWarn.checks)).toHaveLength(0);
+  });
+
   it('enforces container maxPayloadKg independently of VGM as a hard constraint (R2-P0-2)', () => {
     const c20LowPayload = {
       ...SEED_CONTAINERS.find((c) => c.code === '20GP')!,
