@@ -50,6 +50,33 @@ DEGENERATION_SENTENCE_TOKEN = "begin\u2581of\u2581sentence"
 DEGENERATION_DSML_MARKERS = ("<\uff5cDSML\uff5c", "\u2039\uff5cDSML\uff5c")
 
 
+def sanitize_control_tokens(text: str) -> str:
+    cleaned = text.replace(DEGENERATION_SENTENCE_TOKEN, "[BOS_TOKEN]")
+    for marker in DEGENERATION_DSML_MARKERS:
+        cleaned = cleaned.replace(marker, "[DSML_TAG]")
+    return cleaned
+
+
+def count_degeneration_hits(raw_line: str, stream_json: bool) -> int:
+    if stream_json:
+        stripped = raw_line.strip()
+        if not stripped:
+            return 0
+        try:
+            ev = json.loads(stripped)
+        except json.JSONDecodeError:
+            return 0
+        if not isinstance(ev, dict):
+            return 0
+        # Only inspect model-generated output; NEVER scan tool_result ("user") or "system" frames.
+        if ev.get("type") not in ("assistant", "stream_event", "result"):
+            return 0
+    hits = raw_line.count(DEGENERATION_SENTENCE_TOKEN)
+    if any(marker in raw_line for marker in DEGENERATION_DSML_MARKERS):
+        hits += 5
+    return hits
+
+
 def has_non_meta_changes(repo_root: Path, change_rel_dir: str) -> bool:
     res = run_cmd(["git", "status", "--porcelain", "-uall"], repo_root)
     if res.returncode != 0:
@@ -239,9 +266,7 @@ def stream_cmd_to_log(
             if proc.stdout is not None:
                 for raw_line in proc.stdout:
                     last_activity[0] = time.monotonic()
-                    degen_hits += raw_line.count(DEGENERATION_SENTENCE_TOKEN)
-                    if any(marker in raw_line for marker in DEGENERATION_DSML_MARKERS):
-                        degen_hits += 5
+                    degen_hits += count_degeneration_hits(raw_line, stream_json)
                     if degen_hits >= 5:
                         degen_reason = f"Detected runaway model token degeneration loop (hits={degen_hits})"
                         msg = f"[{now_hm()}] [DEGENERATION] {degen_reason}\n"
@@ -669,7 +694,7 @@ def build_reviewer_prompt(epic: str, review_base: str, review_round: int) -> str
 
 def tail_text(text: str, max_lines: int = 30, max_chars: int = 1600) -> str:
     lines = text.strip().splitlines()[-max_lines:]
-    joined = "\n".join(lines)
+    joined = sanitize_control_tokens("\n".join(lines))
     if len(joined) > max_chars:
         return joined[-max_chars:]
     return joined
