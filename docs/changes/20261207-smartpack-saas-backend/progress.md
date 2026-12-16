@@ -181,3 +181,10 @@
 - **真实门禁验证**：历史审计确认 `R3-P1-4`（`6d4f876`）、`R3-P0-2`（`85d5db3`）、`R3-P0-3`（`ed0446b`）为真实代码与测试提交，其余待重跑。 · Commit：`pending-commit`
 - **踩坑 / 新约束**：`DeepSeek-V4.1-Flash-1214` 通过 `127.0.0.1:15721` 在本项目上 0/7 成功且多次退化输出，严禁在无保护下继续用于编码切片。
 - **下一棒入口**：已回到 `R3-P0-4`，由用户确认切换到健康编码器（Antigravity / Codex / 真实 Claude 模型）后继续。
+
+### [2026-12-16 22:58] 棒次 #24｜阶段：fix｜切片：R3-P0-4
+- **结果**：`failed_retry`
+- **本棒完成与改动文件**：`R3-P0-4` 第 1/2 次尝试未通过门禁，已回退脏改动（日志：`/tmp/long-run-logs/cargo-load-planner/20261207-smartpack-saas-backend/20261216-225815-iter-01-R3-P0-4.log`）
+- **真实门禁验证**：`npm run typecheck && npm test && npm run build && npm run build:server` 失败 · Commit：`93d57cf`
+- **踩坑 / 新约束**：ongbucke/OnlyAntigravity/GA-package-planner/cargo-load-planner/docs/changes/20261207-smartpack-saas-backend/progress.md | [TOOL] Read /Users/tongbucke/OnlyAntigravity/GA-package-planner/cargo-load-planner/docs/changes/20261207-smartpack-saas-backend/design.md | [TOOL OK] (8699 chars) | [TOOL OK] (20009 chars) | [TOOL OK] (14219 chars) | [DEGENERATION] Detected runaway model token degeneration loop (hits=10)
+- **下一棒入口**：下一棒冷启动重做 `R3-P0-4`
