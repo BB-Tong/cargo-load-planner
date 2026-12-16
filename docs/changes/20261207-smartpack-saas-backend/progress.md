@@ -160,3 +160,10 @@
 - **真实门禁验证**：`npm run typecheck && npm test && npm run build && npm run build:server` 通过 · Commit：`pending-commit`
 - **踩坑 / 新约束**：无
 - **下一棒入口**：进入 `R3-P0-5b`
+
+### [2026-12-16 15:35] 棒次 #21｜阶段：fix｜切片：R3-P0-5b
+- **结果**：`failed_retry`
+- **本棒完成与改动文件**：`R3-P0-5b` 第 1/2 次尝试未通过门禁，已回退脏改动（日志：`/tmp/long-run-logs/cargo-load-planner/20261207-smartpack-saas-backend/20261216-150529-iter-04-R3-P0-5b.log`）
+- **真实门禁验证**：`npm run typecheck && npm test && npm run build && npm run build:server` 失败 · Commit：`195454b`
+- **踩坑 / 新约束**：20p' src/smartpack/engine.ts","description":"Read rest of validate‹｜begin▁of▁sentence｜›‹｜begin▁of▁sentence｜›‹｜begin▁of▁se | Common causes: unescaped backslashes in file paths (use / or \ | [TOOL] Bash git log --oneline -5 -- src/smartpack/engine.ts; echo ===; sed -n '560,720p' src/smartpack/engine.test.ts; echo ===; sed -n '40,85p' src/smartpack/types.ts; echo ===; sed -n '430,4 | [TOOL OK] (6005 chars)
+- **下一棒入口**：下一棒冷启动重做 `R3-P0-5b`
