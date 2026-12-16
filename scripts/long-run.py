@@ -46,6 +46,26 @@ FATAL_CLI_PATTERNS = (
     "error_max_budget_usd",
 )
 
+DEGENERATION_SENTENCE_TOKEN = "begin\u2581of\u2581sentence"
+DEGENERATION_DSML_MARKERS = ("<\uff5cDSML\uff5c", "\u2039\uff5cDSML\uff5c")
+
+
+def has_non_meta_changes(repo_root: Path, change_rel_dir: str) -> bool:
+    res = run_cmd(["git", "status", "--porcelain", "-uall"], repo_root)
+    if res.returncode != 0:
+        return False
+    meta_prefix = f"{change_rel_dir.rstrip('/')}/"
+    for raw_line in res.stdout.splitlines():
+        if not raw_line.strip():
+            continue
+        path_part = raw_line[3:].strip()
+        if " -> " in path_part:
+            path_part = path_part.split(" -> ", 1)[1].strip()
+        path_part = path_part.strip('"')
+        if path_part and not path_part.startswith(meta_prefix):
+            return True
+    return False
+
 
 def detect_fatal_cli_error(output: str) -> str | None:
     for pattern in FATAL_CLI_PATTERNS:
@@ -80,7 +100,7 @@ def format_stream_json_line(raw_line: str) -> str:
         return stripped
 
     ev_type = ev.get("type", "unknown")
-    if ev_type == "tool_progress":
+    if ev_type in ("tool_progress", "stream_event"):
         return ""
     if ev_type == "system":
         subtype = ev.get("subtype", "")
@@ -100,7 +120,7 @@ def format_stream_json_line(raw_line: str) -> str:
             if btype == "text":
                 text = (block.get("text") or "").strip()
                 if text:
-                    parts.append(f"[TEXT] {text}")
+                    parts.append(f"[TEXT] {text[:4000]}")
             elif btype == "tool_use":
                 name = block.get("name", "tool")
                 inp = block.get("input") or {}
@@ -155,6 +175,7 @@ def stream_cmd_to_log(
     input_text: str,
     timeout: int,
     stream_json: bool = False,
+    idle_timeout: int = 0,
 ) -> tuple[int, str, bool]:
     update_latest_symlink(log_dir, log_file)
     proc = subprocess.Popen(
@@ -177,6 +198,11 @@ def stream_cmd_to_log(
             pass
 
     timed_out = False
+    idle_timed_out = False
+    degen_hits = 0
+    degen_reason: str | None = None
+    last_activity = [time.monotonic()]
+    finished = threading.Event()
 
     def kill_on_timeout() -> None:
         nonlocal timed_out
@@ -186,10 +212,24 @@ def stream_cmd_to_log(
         except Exception:
             pass
 
+    def idle_watchdog() -> None:
+        nonlocal idle_timed_out
+        while not finished.wait(2.0):
+            if time.monotonic() - last_activity[0] > idle_timeout:
+                idle_timed_out = True
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+                break
+
     stdin_thread = threading.Thread(target=feed_stdin, daemon=True)
     stdin_thread.start()
     timer = threading.Timer(timeout, kill_on_timeout)
     timer.start()
+    if idle_timeout > 0:
+        idle_thread = threading.Thread(target=idle_watchdog, daemon=True)
+        idle_thread.start()
 
     collected: list[str] = []
     try:
@@ -198,6 +238,21 @@ def stream_cmd_to_log(
             log_fh.flush()
             if proc.stdout is not None:
                 for raw_line in proc.stdout:
+                    last_activity[0] = time.monotonic()
+                    degen_hits += raw_line.count(DEGENERATION_SENTENCE_TOKEN)
+                    if any(marker in raw_line for marker in DEGENERATION_DSML_MARKERS):
+                        degen_hits += 5
+                    if degen_hits >= 5:
+                        degen_reason = f"Detected runaway model token degeneration loop (hits={degen_hits})"
+                        msg = f"[{now_hm()}] [DEGENERATION] {degen_reason}\n"
+                        log_fh.write(msg)
+                        log_fh.flush()
+                        collected.append(f"[DEGENERATION] {degen_reason}\n")
+                        try:
+                            proc.kill()
+                        except Exception:
+                            pass
+                        break
                     formatted = format_stream_json_line(raw_line) if stream_json else raw_line.rstrip("\r\n")
                     if formatted:
                         line_out = f"[{now_hm()}] {formatted}\n"
@@ -205,11 +260,21 @@ def stream_cmd_to_log(
                         log_fh.flush()
                         collected.append(formatted + "\n")
             rc = proc.wait()
-            if timed_out:
+            if degen_reason:
+                rc = 125
+            elif idle_timed_out:
+                msg = f"[{now_hm()}] [IDLE-TIMEOUT] No stream output for {idle_timeout}s\n"
+                log_fh.write(msg)
+                log_fh.flush()
+                collected.append(f"[IDLE-TIMEOUT] No stream output for {idle_timeout}s\n")
+                rc = 124
+                timed_out = True
+            elif timed_out:
                 log_fh.write(f"[{now_hm()}] [TIMEOUT] Exceeded {timeout}s\n")
                 log_fh.flush()
                 rc = 124
     finally:
+        finished.set()
         timer.cancel()
 
     return rc, "".join(collected), timed_out
@@ -471,6 +536,7 @@ def build_coder_command(args: argparse.Namespace, repo_root: Path) -> list[str]:
             "--output-format",
             "stream-json",
             "--verbose",
+            "--include-partial-messages",
             "--permission-mode",
             args.claude_permission_mode,
         ]
@@ -656,6 +722,12 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--max-runs", type=int, default=8)
     parser.add_argument("--step-timeout", type=int, default=1800)
+    parser.add_argument(
+        "--idle-timeout",
+        type=int,
+        default=300,
+        help="Kill coder if no stream output arrives for this many seconds (0 disables).",
+    )
     parser.add_argument("--max-budget-usd", type=float, default=None)
     parser.add_argument("--no-auto-commit", action="store_true")
     parser.add_argument("--review-base", default=None)
@@ -903,6 +975,7 @@ def main() -> int:
                     input_text=prompt,
                     timeout=args.step_timeout,
                     stream_json=(args.coder == "claude"),
+                    idle_timeout=args.idle_timeout,
                 )
                 elapsed = int(time.time() - start_ts)
 
@@ -955,12 +1028,22 @@ def main() -> int:
                 gate_passed = False
                 gate_output = ""
                 if not timed_out and agent_rc == 0:
-                    print(f"[GATE] Running deterministic gate: {gate_command}")
-                    gate_res = run_cmd(gate_command, repo_root, shell=True, timeout=args.step_timeout)
-                    gate_output = (gate_res.stdout or "") + "\n" + (gate_res.stderr or "")
-                    with log_file.open("a", encoding="utf-8") as fh:
-                        fh.write(f"\n=== GATE ({gate_command}) exit={gate_res.returncode} ===\n{gate_output}\n")
-                    gate_passed = gate_res.returncode == 0
+                    if not has_non_meta_changes(repo_root, change_rel_dir):
+                        gate_passed = False
+                        gate_output = (
+                            f"Coder exited 0 without modifying any files outside {change_rel_dir}/ "
+                            "(possible silent no-op or degenerated turn)."
+                        )
+                        with log_file.open("a", encoding="utf-8") as fh:
+                            fh.write(f"\n=== ZERO-DIFF GUARD FAILED ===\n{gate_output}\n")
+                        print(f"[ZERO-DIFF] {gate_output}", file=sys.stderr)
+                    else:
+                        print(f"[GATE] Running deterministic gate: {gate_command}")
+                        gate_res = run_cmd(gate_command, repo_root, shell=True, timeout=args.step_timeout)
+                        gate_output = (gate_res.stdout or "") + "\n" + (gate_res.stderr or "")
+                        with log_file.open("a", encoding="utf-8") as fh:
+                            fh.write(f"\n=== GATE ({gate_command}) exit={gate_res.returncode} ===\n{gate_output}\n")
+                        gate_passed = gate_res.returncode == 0
                 else:
                     gate_output = f"Coder exited with {agent_rc} (timed_out={timed_out}) after {elapsed}s.\n{agent_out}"
 
