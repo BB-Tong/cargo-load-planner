@@ -125,3 +125,10 @@
 - **真实门禁验证**：`npm run typecheck && npm test && npm run build && npm run build:server` 通过 · Commit：`pending-commit`
 - **踩坑 / 新约束**：无
 - **下一棒入口**：进入 `R3-P0-4`
+
+### [2026-12-16 12:10] 棒次 #16｜阶段：fix｜切片：R3-P0-4
+- **结果**：`failed_retry`
+- **本棒完成与改动文件**：`R3-P0-4` 第 1/2 次尝试未通过门禁，已回退脏改动（日志：`/tmp/long-run-logs/cargo-load-planner/20261207-smartpack-saas-backend/20261216-113025-iter-01-R3-P0-4.log`）
+- **真实门禁验证**：`npm run typecheck && npm test && npm run build && npm run build:server` 失败 · Commit：`4f3b07d`
+- **踩坑 / 新约束**：[TOOL] Read /Users/tongbucke/OnlyAntigravity/GA-package-planner/cargo-load-planner/docs/changes/20261207-smartpack-saas-backend/progress.md | [TOOL] Read /Users/tongbucke/OnlyAntigravity/GA-package-planner/cargo-load-planner/docs/changes/20261207-smartpack-saas-backend/design.md | [TOOL OK] (9810 chars) | [TOOL OK] (8699 chars) | [TOOL OK] (14219 chars) | [TOOL OK] (20009 chars)
+- **下一棒入口**：下一棒冷启动重做 `R3-P0-4`
