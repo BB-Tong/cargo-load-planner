@@ -281,6 +281,7 @@ export function revalidateDraftContainers(params: {
         layerNo: posZMm < 20 ? 1 : posZMm < 1150 ? 2 : 3,
         grossWeightKg: authUnit.grossWeightKg,
         bearingLevel: authUnit.bearingLevel,
+        ...(authUnit.maxLoadOnTopKg !== undefined ? { maxLoadOnTopKg: authUnit.maxLoadOnTopKg } : {}),
         isHazmat: authUnit.isHazmat,
         ...(authUnit.hazmatClass ? { hazmatClass: authUnit.hazmatClass } : {}),
         ...(p.pinned !== undefined ? { pinned: p.pinned } : {}),

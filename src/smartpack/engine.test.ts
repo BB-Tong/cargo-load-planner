@@ -714,3 +714,205 @@ describe('smartpack pure engine (Node environment)', () => {
     expect(res.placements.map((p) => p.unitId)).toEqual(['u-door', 'u-bat']);
   });
 });
+
+describe('pallet load-on-top support validation (R3-P0-5a)', () => {
+  const c20 = SEED_CONTAINERS.find((c) => c.code === '20GP')!;
+
+  const placement = (overrides: Partial<Placement3D> & Pick<Placement3D, 'unitId'>): Placement3D => ({
+    unitCode: overrides.unitId.toUpperCase(),
+    unitName: `Pallet ${overrides.unitId}`,
+    partSummary: 'Part',
+    orderId: 'ord-load',
+    orderNo: 'ORD-LOAD',
+    loadStepNo: 0,
+    posXMm: 0,
+    posYMm: 0,
+    posZMm: 0,
+    sizeXMm: 1000,
+    sizeYMm: 1000,
+    sizeZMm: 1000,
+    rotated90: false,
+    layerNo: 1,
+    grossWeightKg: 500,
+    bearingLevel: 'A',
+    isHazmat: false,
+    ...overrides,
+  });
+
+  it('rejects any load on a 0 kg pallet and enforces the exact critical boundary', () => {
+    const lowerZero = placement({ unitId: 'low0', maxLoadOnTopKg: 0, grossWeightKg: 400 });
+    const upper = placement({
+      unitId: 'up',
+      posZMm: 1000,
+      bearingLevel: 'B',
+      grossWeightKg: 600,
+    });
+    const zeroRes = validateUnitMove(upper, [lowerZero, upper], c20, SEED_LOADING_RULE, SEED_REPACK_CONFIG, false);
+    expect(zeroRes.ok).toBe(false);
+    expect(zeroRes.reasons.some((r) => r.includes('LOW0') && r.includes('0kg'))).toBe(true);
+
+    const lowerCritical = placement({ unitId: 'lowc', maxLoadOnTopKg: 600, grossWeightKg: 400 });
+    const atLimit = validateUnitMove(
+      { ...upper, grossWeightKg: 600 },
+      [lowerCritical, { ...upper, grossWeightKg: 600 }],
+      c20,
+      SEED_LOADING_RULE,
+      SEED_REPACK_CONFIG,
+      false,
+    );
+    expect(atLimit.ok).toBe(true);
+
+    const overLimit = validateUnitMove(
+      { ...upper, grossWeightKg: 601 },
+      [lowerCritical, { ...upper, grossWeightKg: 601 }],
+      c20,
+      SEED_LOADING_RULE,
+      SEED_REPACK_CONFIG,
+      false,
+    );
+    expect(overLimit.ok).toBe(false);
+    expect(overLimit.reasons.some((r) => r.includes('LOWC') && r.includes('601.0kg') && r.includes('600kg'))).toBe(true);
+  });
+
+  it('splits load across multiple supporters by footprint overlap', () => {
+    const left = placement({
+      unitId: 'sup-left',
+      posYMm: 0,
+      sizeYMm: 500,
+      bearingLevel: 'A',
+      maxLoadOnTopKg: 250,
+    });
+    const right = placement({
+      unitId: 'sup-right',
+      posYMm: 500,
+      sizeYMm: 500,
+      bearingLevel: 'A',
+      maxLoadOnTopKg: 250,
+    });
+    const upper = placement({
+      unitId: 'up-multi',
+      posZMm: 1000,
+      sizeYMm: 1000,
+      bearingLevel: 'B',
+      grossWeightKg: 600,
+    });
+    const rejected = validateUnitMove(
+      upper,
+      [left, right, upper],
+      c20,
+      SEED_LOADING_RULE,
+      SEED_REPACK_CONFIG,
+      true,
+    );
+    expect(rejected.ok).toBe(false);
+    expect(rejected.reasons.filter((r) => r.includes('上压载荷'))).toHaveLength(2);
+
+    const accepted = validateUnitMove(
+      upper,
+      [{ ...left, maxLoadOnTopKg: 300 }, { ...right, maxLoadOnTopKg: 300 }, upper],
+      c20,
+      SEED_LOADING_RULE,
+      SEED_REPACK_CONFIG,
+      true,
+    );
+    expect(accepted.ok).toBe(true);
+  });
+
+  it('accumulates transitive load through stacked layers', () => {
+    const bottom = placement({
+      unitId: 'bottom',
+      sizeZMm: 700,
+      bearingLevel: 'A',
+      maxLoadOnTopKg: 500,
+      grossWeightKg: 400,
+    });
+    const middle = placement({
+      unitId: 'middle',
+      posZMm: 700,
+      sizeZMm: 700,
+      bearingLevel: 'B',
+      maxLoadOnTopKg: 2000,
+      grossWeightKg: 400,
+    });
+    const top = placement({
+      unitId: 'top',
+      posZMm: 1400,
+      sizeZMm: 700,
+      bearingLevel: 'C',
+      maxLoadOnTopKg: 100,
+      grossWeightKg: 200,
+    });
+    const res = validateUnitMove(top, [bottom, middle, top], c20, SEED_LOADING_RULE, SEED_REPACK_CONFIG, false);
+    expect(res.ok).toBe(false);
+    expect(res.reasons.some((r) => r.includes('BOTTOM') && r.includes('600.0kg') && r.includes('500kg'))).toBe(true);
+
+    const pass = validateUnitMove(
+      top,
+      [{ ...bottom, maxLoadOnTopKg: 600 }, middle, top],
+      c20,
+      SEED_LOADING_RULE,
+      SEED_REPACK_CONFIG,
+      false,
+    );
+    expect(pass.ok).toBe(true);
+  });
+
+  it('preserves maxLoadOnTopKg through initial solve, repack and single-container packing', () => {
+    const seed = createInitialSeedState();
+    const order = seed.orders.find((o) => o.id === 'ord-aion-001')!;
+    const orderUnits = seed.units.filter((u) => u.orderId === order.id);
+    const plans = solveBatch3Candidates({
+      taskNo: 'TSK-LOAD-TOP',
+      orders: [order],
+      units: orderUnits,
+      containers: SEED_CONTAINERS,
+      strategy: DEFAULT_STRATEGY,
+      rule: SEED_LOADING_RULE,
+      repack: SEED_REPACK_CONFIG,
+      destRules: SEED_OCEAN_RULES,
+    });
+    const unitById = new Map(orderUnits.map((u) => [u.id, u]));
+    const solvedPlacements = plans.flatMap((p) => p.containers.flatMap((c) => c.placements));
+    expect(solvedPlacements.length).toBeGreaterThan(0);
+    for (const p of solvedPlacements) {
+      expect(p.maxLoadOnTopKg).toBe(unitById.get(p.unitId)?.maxLoadOnTopKg);
+    }
+
+    const makeUnit = (id: string, bearingLevel: 'B' | 'C', maxLoadOnTopKg: number): LoadingUnit => ({
+      id,
+      orderId: order.id,
+      orderNo: order.orderNo,
+      unitCode: `PLT-${id}`,
+      unitName: id,
+      partSummary: id,
+      lengthMm: 1000,
+      widthMm: 1000,
+      heightMm: 1000,
+      grossWeightKg: 300,
+      bearingLevel,
+      bearingSource: 'MANUAL',
+      maxLoadOnTopKg,
+      allowYaw90: false,
+      allowSideLying: false,
+      loadPriority: 1,
+      isHazmat: false,
+      isIrregular: false,
+      planStatus: 'UNPLANNED',
+    });
+    const base = makeUnit('base', 'B', 0);
+    const upper = makeUnit('upper', 'C', 100);
+    const packed = packUnitsIntoSingleContainer([base, upper], c20, SEED_LOADING_RULE, SEED_REPACK_CONFIG, {
+      samePartPriority: false,
+      crossPalletSupport: false,
+    });
+    expect(packed.unplaced).toHaveLength(0);
+    expect(packed.placements.map((p) => p.posZMm)).toEqual([0, 0]);
+    expect(packed.placements.find((p) => p.unitId === 'base')?.maxLoadOnTopKg).toBe(0);
+    expect(packed.placements.find((p) => p.unitId === 'upper')?.maxLoadOnTopKg).toBe(100);
+
+    const repacked = repackSingleContainer([base, upper], c20, SEED_LOADING_RULE, SEED_REPACK_CONFIG, false);
+    expect(repacked.placements.map((p) => p.posZMm)).toEqual([0, 0]);
+    expect(repacked.placements.find((p) => p.unitId === 'base')?.maxLoadOnTopKg).toBe(0);
+    expect(repacked.placements.find((p) => p.unitId === 'upper')?.maxLoadOnTopKg).toBe(100);
+  });
+});

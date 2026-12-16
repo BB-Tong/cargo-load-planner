@@ -1493,6 +1493,120 @@ describe('plans solver worker, 3D revalidation, versioning, rollback & RBAC', ()
     }
   }, 20_000);
 
+  it('enforces pallet load-on-top support limits on draft save and select (R3-P0-5a)', async () => {
+    const env = loadEnv({ NODE_ENV: 'test' });
+    const { pool, units, plans, readyOrder } = createPlansTestPool(users);
+    const runner: PackingRunner = createWorkerPackingRunner();
+    const app = await buildApp({ env, pool, logger: false, packingRunner: runner });
+
+    try {
+      const plannerToken = await signAccessToken(
+        { sub: plannerId, orgId, role: 'LOAD_PLANNER', username: 'planner_aion' },
+        env.JWT_SECRET,
+      );
+
+      const solveRes = await app.inject({
+        method: 'POST',
+        url: '/api/v1/plans/solve',
+        headers: { authorization: `Bearer ${plannerToken}` },
+        payload: { orderIds: [readyOrder.id], strategy: DEFAULT_STRATEGY },
+      });
+      expect(solveRes.statusCode).toBe(201);
+      const plan = (solveRes.json().plans as LoadingPlanCandidate[])[0];
+      const storedPlan = plans.find((p) => p.id === plan.id)!;
+
+      const stackUnits = units.filter((u) => u.order_id === readyOrder.id).slice(0, 2);
+      expect(stackUnits).toHaveLength(2);
+      for (const u of stackUnits) {
+        u.length_mm = 1000;
+        u.width_mm = 1000;
+        u.height_mm = 1000;
+        u.allow_yaw_90 = false;
+      }
+      stackUnits[0].bearing_level = 'A';
+      stackUnits[1].bearing_level = 'B';
+      stackUnits[1].max_load_on_top_kg = 100;
+
+      const buildStackContainer = (upperWeightKg: number, lowerLimitKg: number): SolvedContainer => {
+        stackUnits[0].max_load_on_top_kg = lowerLimitKg;
+        stackUnits[1].gross_weight_kg = upperWeightKg;
+        const placements = stackUnits.map((u, idx) => ({
+          unitId: u.id,
+          unitCode: u.unit_code,
+          unitName: u.unit_name,
+          partSummary: u.part_summary,
+          orderId: u.order_id,
+          orderNo: u.order_no,
+          posXMm: 2449,
+          posYMm: 676,
+          posZMm: idx * 1000,
+          sizeXMm: 1000,
+          sizeYMm: 1000,
+          sizeZMm: 1000,
+          rotated90: false,
+          grossWeightKg: idx === 0 ? 300 : upperWeightKg,
+          bearingLevel: u.bearing_level as 'A' | 'B',
+          isHazmat: false,
+          layerNo: idx + 1,
+          loadStepNo: idx + 1,
+        }));
+        return {
+          ...plan.containers[0],
+          containerSeq: 1,
+          containerCode: '20GP',
+          orderId: readyOrder.id,
+          orderNo: readyOrder.orderNo,
+          status: 'WAIT_OP',
+          placements,
+        };
+      };
+
+      const beforeReject = {
+        version: storedPlan.version,
+        currentVersionNo: storedPlan.current_version_no,
+        containers: JSON.stringify(storedPlan.containers_json),
+      };
+
+      // Lower pallet rated 0 kg rejects any upper pallet on save with 422 and leaves plan/version intact
+      const rejectSaveRes = await app.inject({
+        method: 'PUT',
+        url: `/api/v1/plans/${plan.id}/draft`,
+        headers: { authorization: `Bearer ${plannerToken}` },
+        payload: { containers: [buildStackContainer(600, 0)], expectedVersion: plan.version! },
+      });
+      expect(rejectSaveRes.statusCode).toBe(422);
+      expect(rejectSaveRes.json().error.code).toBe('PHYSICAL_VALIDATION_FAILED');
+      expect(JSON.stringify(rejectSaveRes.json().error.details.reasons)).toContain('上压载荷');
+      expect(storedPlan.plan_status).toBe('CANDIDATE');
+      expect(storedPlan.version).toBe(beforeReject.version);
+      expect(storedPlan.current_version_no).toBe(beforeReject.currentVersionNo);
+      expect(JSON.stringify(storedPlan.containers_json)).toBe(beforeReject.containers);
+
+      // Exact critical limit (600 kg) is accepted on save and select
+      const saveRes = await app.inject({
+        method: 'PUT',
+        url: `/api/v1/plans/${plan.id}/draft`,
+        headers: { authorization: `Bearer ${plannerToken}` },
+        payload: { containers: [buildStackContainer(600, 600)], expectedVersion: plan.version! },
+      });
+      expect(saveRes.statusCode).toBe(200);
+      const savedPlan = saveRes.json().plan as LoadingPlanCandidate;
+      expect(savedPlan.version).toBe(plan.version! + 1);
+
+      const selectRes = await app.inject({
+        method: 'POST',
+        url: `/api/v1/plans/${plan.id}/select`,
+        headers: { authorization: `Bearer ${plannerToken}` },
+        payload: { expectedVersion: savedPlan.version! },
+      });
+      expect(selectRes.statusCode).toBe(200);
+      expect((selectRes.json().plan as LoadingPlanCandidate).version).toBe(savedPlan.version! + 1);
+      expect(storedPlan.plan_status).toBe('SELECTED');
+    } finally {
+      await app.close();
+    }
+  }, 20_000);
+
   it('prevents duplicate pallets across containers during repack-container and rejects invalid unitIds (P0 #5)', async () => {
     const env = loadEnv({ NODE_ENV: 'test' });
     const { pool, units, readyOrder, trumpchiOrder } = createPlansTestPool(users);

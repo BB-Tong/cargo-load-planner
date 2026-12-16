@@ -336,6 +336,63 @@ function overlapAreaMm2(
   return ox * oy;
 }
 
+/** Load above a pallet's rating tolerated before it counts as overloaded, kg. */
+const LOAD_ON_TOP_EPS_KG = 0.5;
+
+/** Fallback load-on-top rating when a unit omits maxLoadOnTopKg (mirrors plannerBridge). */
+export function defaultMaxLoadOnTopKg(bearingLevel: BearingLevel): number {
+  return bearingLevel === 'A' ? 2200 : bearingLevel === 'B' ? 1500 : bearingLevel === 'C' ? 900 : 0;
+}
+
+export function effectiveMaxLoadOnTopKg(p: Pick<Placement3D, 'bearingLevel' | 'maxLoadOnTopKg'>): number {
+  return p.maxLoadOnTopKg ?? defaultMaxLoadOnTopKg(p.bearingLevel);
+}
+
+/**
+ * Transitive weight resting on each placement, split across direct supporters by footprint overlap
+ * share (same support semantics as `validateUnitMove` and the rules Arrangement domain).
+ */
+function computePlacementSupportLoads(placements: Placement3D[]): Map<string, number> {
+  const byId = new Map<string, Placement3D>();
+  for (const p of placements) byId.set(p.unitId, p);
+  const unique = Array.from(byId.values());
+  const supportersCache = new Map<string, Array<{ sup: Placement3D; area: number }>>();
+  const supportersOf = (p: Placement3D) => {
+    const cached = supportersCache.get(p.unitId);
+    if (cached) return cached;
+    const out: Array<{ sup: Placement3D; area: number }> = [];
+    if (p.posZMm > 15) {
+      for (const o of unique) {
+        if (o.unitId === p.unitId) continue;
+        if (Math.abs(o.posZMm + o.sizeZMm - p.posZMm) > 20) continue;
+        const area = overlapAreaMm2(
+          { minX: p.posXMm, maxX: p.posXMm + p.sizeXMm, minY: p.posYMm, maxY: p.posYMm + p.sizeYMm },
+          { minX: o.posXMm, maxX: o.posXMm + o.sizeXMm, minY: o.posYMm, maxY: o.posYMm + o.sizeYMm },
+        );
+        if (area > 100) out.push({ sup: o, area });
+      }
+    }
+    supportersCache.set(p.unitId, out);
+    return out;
+  };
+  const loads = new Map<string, number>();
+  const visit = (p: Placement3D, kg: number, path: Set<string>): void => {
+    if (path.has(p.unitId)) return;
+    const sups = supportersOf(p);
+    const totalArea = sups.reduce((sum, s) => sum + s.area, 0);
+    if (totalArea <= 0) return;
+    const nextPath = new Set(path);
+    nextPath.add(p.unitId);
+    for (const { sup, area } of sups) {
+      const share = (kg * area) / totalArea;
+      loads.set(sup.unitId, (loads.get(sup.unitId) ?? 0) + share);
+      visit(sup, share, nextPath);
+    }
+  };
+  for (const p of unique) visit(p, p.grossWeightKg, new Set());
+  return loads;
+}
+
 /** Real-time hard constraint validation for 3D drag / manual editing */
 export function validateUnitMove(
   candidate: Placement3D,
@@ -429,6 +486,19 @@ export function validateUnitMove(
           reasons.push(`支承对中度偏移 ${offsetPct.toFixed(1)}% 超过 ${repack.maxCenterOffsetPct}%`);
         }
       }
+    }
+  }
+
+  const arrangement: Placement3D[] = others
+    .filter((o) => o.unitId !== candidate.unitId)
+    .concat(candidate);
+  const supportLoads = computePlacementSupportLoads(arrangement);
+  for (const p of arrangement) {
+    const loadKg = supportLoads.get(p.unitId) ?? 0;
+    if (loadKg <= 0) continue;
+    const limitKg = effectiveMaxLoadOnTopKg(p);
+    if (loadKg > limitKg + LOAD_ON_TOP_EPS_KG) {
+      reasons.push(`托盘 ${p.unitCode} 上压载荷 ${loadKg.toFixed(1)}kg 超过限值 ${limitKg}kg`);
     }
   }
 
@@ -803,6 +873,7 @@ export function packUnitsIntoSingleContainer(
               layerNo: z < 20 ? 1 : 2,
               grossWeightKg: u.grossWeightKg,
               bearingLevel: u.bearingLevel,
+              ...(u.maxLoadOnTopKg !== undefined ? { maxLoadOnTopKg: u.maxLoadOnTopKg } : {}),
               isHazmat: u.isHazmat,
               hazmatClass: u.hazmatClass,
             };

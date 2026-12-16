@@ -199,6 +199,8 @@ export interface Placement3D {
   layerNo: number;
   grossWeightKg: number;
   bearingLevel: BearingLevel;
+  /** Pallet load-on-top rating preserved from the loading unit for support validation. */
+  maxLoadOnTopKg?: number;
   isHazmat: boolean;
   hazmatClass?: string;
   pinned?: boolean;

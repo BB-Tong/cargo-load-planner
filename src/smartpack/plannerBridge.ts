@@ -252,6 +252,7 @@ export function extractDraftFromPlannerPlan(params: {
         layerNo: pl.pos.z < 0.02 ? 1 : pl.pos.z < 1.15 ? 2 : 3,
         grossWeightKg: u.grossWeightKg,
         bearingLevel: u.bearingLevel,
+        ...(u.maxLoadOnTopKg !== undefined ? { maxLoadOnTopKg: u.maxLoadOnTopKg } : {}),
         isHazmat: u.isHazmat,
         hazmatClass: u.hazmatClass,
         pinned: pl.pinned,
