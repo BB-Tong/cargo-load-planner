@@ -371,5 +371,121 @@ describe.skipIf(!hasLivePg)(
         await app.close();
       }
     }, 30_000);
+
+    it('rechecks order ownership after the worker and before selection (R3-P0-3)', async () => {
+      await resetOrderState(orderIds);
+      const batch = [orderIds[1], orderIds[0]];
+      const headers = { authorization: `Bearer ${plannerToken}` };
+      const realRunner = createWorkerPackingRunner();
+      const paused = createDeferred();
+      const resume = createDeferred();
+      const app = await buildApp({
+        env, pool: appPool, logger: false,
+        packingRunner: {
+          repackSingle: realRunner.repackSingle,
+          async solveBatch3(params, timeoutMs) {
+            const result = await realRunner.solveBatch3(params, timeoutMs);
+            if (params.orders.length === batch.length && params.orders.every((o) => batch.includes(o.id))) {
+              paused.resolve();
+              await resume.promise;
+            }
+            return result;
+          },
+        },
+      });
+      const solve = (ids: string[]) => app.inject({
+        method: 'POST', url: '/api/v1/plans/solve', headers,
+        payload: { orderIds: ids, strategy: DEFAULT_STRATEGY },
+      });
+      const changeBrand = (id: string) => app.inject({
+        method: 'PUT', url: `/api/v1/orders/${encodeURIComponent(id)}`, headers,
+        payload: { brandCode: 'GAC_TRUMPCHI', expectedVersion: 1 },
+      });
+      const snapshot = () => withTenantTx(appPool, orgId, async (client) => ({
+        tasks: (await client.query('SELECT status, brand_code, order_ids FROM solve_tasks ORDER BY started_at')).rows,
+        plans: (await client.query('SELECT brand_code, order_ids, plan_status, version FROM loading_plans')).rows,
+        versions: (await client.query('SELECT brand_code, version_no FROM loading_plan_versions')).rows,
+        orders: (await client.query(
+          'SELECT brand_code, plan_status, version FROM kd_orders WHERE id = ANY($1::text[]) ORDER BY id', [batch],
+        )).rows,
+      }));
+      try {
+        await withTenantTx(adminPool, orgId, async (client) => {
+          await client.query("UPDATE users SET allowed_brands = ARRAY['GAC_AION','GAC_TRUMPCHI'] WHERE id = $1", [plannerId]);
+        });
+        const empty = await app.inject({
+          method: 'POST', url: '/api/v1/orders', headers,
+          payload: {
+            orderNo: 'PG-EMPTY', brandCode: 'GAC_AION', kdMode: 'SKD', destCountry: 'KH',
+            vehicleModel: 'AION Y', setQty: 1, etdDate: '2026-12-30',
+          },
+        });
+        expect(empty.statusCode).toBe(201);
+        const emptyId = empty.json().order.id as string;
+        const emptyBatch = await solve([orderIds[0], emptyId]);
+        expect(emptyBatch.statusCode).toBe(400);
+        expect(emptyBatch.json().error.code).toBe('NO_UNITS_TO_SOLVE');
+        expect((await snapshot()).tasks).toHaveLength(0);
+        expect((await changeBrand(emptyId)).statusCode).toBe(200);
+
+        const pending = solve(batch);
+        await Promise.race([
+          paused.promise,
+          pending.then((res) => { throw new Error(`Solve ended before worker gate: ${res.statusCode}`); }),
+        ]);
+        const blocked = await changeBrand(batch[0]);
+        expect(blocked.statusCode).toBe(409);
+        expect(blocked.json().error.code).toBe('ORDER_BRAND_CHANGE_FORBIDDEN');
+        expect((await snapshot()).tasks).toEqual([{ status: 'RUNNING', brand_code: 'GAC_AION', order_ids: batch }]);
+
+        // Simulate a competing legacy writer which did not take the application lock.
+        await withTenantTx(adminPool, orgId, async (client) => {
+          await client.query("UPDATE kd_orders SET brand_code = 'GAC_TRUMPCHI', version = version + 1 WHERE id = $1", [batch[0]]);
+        });
+        resume.resolve();
+        const conflict = await pending;
+        expect(conflict.statusCode).toBe(409);
+        expect(conflict.json().error.code).toBe('OPTIMISTIC_LOCK_CONFLICT');
+        expect(await snapshot()).toEqual({
+          tasks: [{ status: 'FAILED', brand_code: 'GAC_AION', order_ids: batch }],
+          plans: [], versions: [],
+          orders: [
+            { brand_code: 'GAC_AION', plan_status: 'UNPLANNED', version: 1 },
+            { brand_code: 'GAC_TRUMPCHI', plan_status: 'UNPLANNED', version: 2 },
+          ],
+        });
+
+        await withTenantTx(adminPool, orgId, async (client) => {
+          await client.query("UPDATE kd_orders SET brand_code = 'GAC_AION', version = version + 1 WHERE id = $1", [batch[0]]);
+        });
+        const retry = await solve(batch);
+        expect(retry.statusCode).toBe(201);
+        const saved = await snapshot();
+        expect(saved.tasks.map((t) => t.status)).toEqual(['FAILED', 'COMPLETED']);
+        expect(saved.plans).toEqual(Array(3).fill({
+          brand_code: 'GAC_AION', order_ids: [...batch].sort(), plan_status: 'CANDIDATE', version: 1,
+        }));
+        expect(saved.versions).toEqual(Array(3).fill({ brand_code: 'GAC_AION', version_no: 1 }));
+
+        await withTenantTx(adminPool, orgId, async (client) => {
+          await client.query("UPDATE kd_orders SET brand_code = 'GAC_TRUMPCHI', version = version + 1 WHERE id = $1", [batch[0]]);
+        });
+        const beforeSelect = await snapshot();
+        const select = await app.inject({
+          method: 'POST', url: `/api/v1/plans/${retry.json().plans[0].id}/select`, headers,
+          payload: { expectedVersion: 1 },
+        });
+        expect(select.statusCode).toBe(422);
+        expect(select.json().error.code).toBe('MIXED_BRAND_BATCH_FORBIDDEN');
+        expect(await snapshot()).toEqual(beforeSelect);
+      } finally {
+        resume.resolve();
+        await app.close();
+        await withTenantTx(adminPool, orgId, async (client) => {
+          await client.query("UPDATE users SET allowed_brands = ARRAY['GAC_AION'] WHERE id = $1", [plannerId]);
+          await client.query("UPDATE kd_orders SET brand_code = 'GAC_AION' WHERE id = $1", [batch[0]]);
+        });
+      }
+    }, 30_000);
   },
 );

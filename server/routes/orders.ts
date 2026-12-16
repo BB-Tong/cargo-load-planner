@@ -11,7 +11,7 @@ import type {
 } from '../../src/smartpack/types';
 import type { ConcreteBrandCode } from '../auth/jwt';
 import type { AppEnv } from '../config/env';
-import { withTenantTx, type DbPool } from '../db/pool';
+import { withTenantTx, type DbClient, type DbPool } from '../db/pool';
 import {
   AppHttpError,
   assertBrandAllowed,
@@ -20,6 +20,20 @@ import {
 } from '../middleware/auth';
 import { recordAuditLog } from '../services/audit';
 import { buildOrdersCsvTemplate, parseOrdersCsv } from '../services/csvImport';
+
+// 改品牌、初算与选定均先按同一顺序拿事务锁，再锁父订单行。
+export async function acquireOrderedOrderLocks(
+  client: DbClient,
+  organizationId: string,
+  orderIds: string[],
+): Promise<void> {
+  const uniqueSorted = Array.from(new Set(orderIds)).sort();
+  for (const orderId of uniqueSorted) {
+    await client.query('SELECT pg_advisory_xact_lock(hashtext($1))', [
+      `${organizationId}:order:${orderId}`,
+    ]);
+  }
+}
 
 const brandSchema = z.enum(['GAC_AION', 'GAC_TRUMPCHI']);
 const kdModeSchema = z.enum(['DKD', 'SKD', 'CKD']);
@@ -447,6 +461,9 @@ export function registerOrderRoutes(
       const { expectedVersion, ...patch } = body;
 
       const updated = await withTenantTx(pool, auth.organizationId, async (client) => {
+        if (patch.brandCode) {
+          await acquireOrderedOrderLocks(client, auth.organizationId, [req.params.id]);
+        }
         const curRes = await client.query<OrderRow>(
           `SELECT id, order_no, order_batch_no, prod_batch_no, ship_batch_no,
                   brand_code, kd_mode, dest_country, dest_country_name, shipping_line,
@@ -479,11 +496,16 @@ export function registerOrderRoutes(
             'SELECT EXISTS (SELECT 1 FROM loading_plans WHERE organization_id = $1 AND $2 = ANY(order_ids)) AS exists',
             [auth.organizationId, req.params.id],
           );
-          if (hasItems.rows[0]?.exists || hasUnits.rows[0]?.exists || hasPlans.rows[0]?.exists) {
+          const runningTask = await client.query<{ exists: boolean }>(
+            `SELECT EXISTS (SELECT 1 FROM solve_tasks
+             WHERE organization_id = $1 AND $2 = ANY(order_ids) AND status = 'RUNNING') AS exists`,
+            [auth.organizationId, req.params.id],
+          );
+          if (hasItems.rows[0]?.exists || hasUnits.rows[0]?.exists || hasPlans.rows[0]?.exists || runningTask.rows[0]?.exists) {
             throw new AppHttpError(
               409,
               'ORDER_BRAND_CHANGE_FORBIDDEN',
-              '该订单已关联明细、托盘或装柜方案，禁止修改归属品牌',
+              '该订单已关联明细、托盘、装柜方案或运行中的算柜任务，禁止修改归属品牌',
             );
           }
         }

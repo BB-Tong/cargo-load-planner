@@ -53,11 +53,20 @@ function createOrderMasterPool(orgId: string, users: MockUser[]) {
   const units: Array<Record<string, unknown>> = [];
   const plans: Array<{ id: string; organization_id: string; order_ids: string[] }> = [];
 
+  const runningOrders = new Set<string>();
+  const orderLocks: string[] = [];
   const runQuery = async <T = Record<string, unknown>>(
     sql: string,
     values: unknown[] = [],
   ): Promise<QueryResultLike<T>> => {
     const q = sql.replace(/\s+/g, ' ').trim();
+    if (q.startsWith('SELECT pg_advisory_xact_lock')) {
+      orderLocks.push(String(values[0]));
+      return { rows: [], rowCount: 1 };
+    }
+    if (q.includes('FROM solve_tasks') && q.includes("status = 'RUNNING'")) {
+      return { rows: [{ exists: runningOrders.has(String(values[1])) }] as unknown as T[], rowCount: 1 };
+    }
     if (q === 'BEGIN' || q === 'COMMIT' || q === 'ROLLBACK' || q.startsWith("SELECT set_config('app.current_org_id'")) {
       return { rows: [], rowCount: 0 };
     }
@@ -293,7 +302,7 @@ function createOrderMasterPool(orgId: string, users: MockUser[]) {
     },
   };
 
-  return { pool, thresholds, orders, items, units, plans };
+  return { pool, thresholds, orders, items, units, plans, runningOrders, orderLocks };
 }
 
 function buildMultipartCsv(filename: string, csvText: string) {
@@ -610,7 +619,7 @@ describe('masterData & orders routes (RBAC, brand isolation, optimistic lock, CS
 
   it('forbids order brand change with child records/plans and enforces parent-order brand isolation on units/items (P0 #3)', async () => {
     const env = loadEnv({ NODE_ENV: 'test' });
-    const { pool, items, units, plans } = createOrderMasterPool(orgId, users);
+    const { pool, items, units, plans, runningOrders, orderLocks } = createOrderMasterPool(orgId, users);
     const app = await buildApp({ env, pool, logger: false });
 
     try {
@@ -711,6 +720,17 @@ describe('masterData & orders routes (RBAC, brand isolation, optimistic lock, CS
       expect(trulyEmptyRes.statusCode).toBe(201);
       const trulyEmptyId = trulyEmptyRes.json().order.id as string;
 
+      runningOrders.add(trulyEmptyId);
+      const runningChange = await app.inject({
+        method: 'PUT',
+        url: `/api/v1/orders/${encodeURIComponent(trulyEmptyId)}`,
+        headers: { authorization: `Bearer ${adminToken}` },
+        payload: { brandCode: 'GAC_TRUMPCHI', expectedVersion: 1 },
+      });
+      expect(runningChange.statusCode).toBe(409);
+      expect(runningChange.json().error.code).toBe('ORDER_BRAND_CHANGE_FORBIDDEN');
+      expect(orderLocks.at(-1)).toBe(`${orgId}:order:${trulyEmptyId}`);
+      runningOrders.delete(trulyEmptyId);
       const allowedBrandChange = await app.inject({
         method: 'PUT',
         url: `/api/v1/orders/${encodeURIComponent(trulyEmptyId)}`,
@@ -931,7 +951,11 @@ function createTransactionalOrdersPool(orgId: string, users: MockUser[]) {
 
           let result: QueryResultLike<T>;
 
-          if (q === 'BEGIN' || q.startsWith("SELECT set_config('app.current_org_id'")) {
+          if (q.startsWith('SELECT pg_advisory_xact_lock')) {
+            result = { rows: [], rowCount: 1 };
+          } else if (q.includes('FROM solve_tasks')) {
+            result = { rows: [{ exists: false }] as unknown as T[], rowCount: 1 };
+          } else if (q === 'BEGIN' || q.startsWith("SELECT set_config('app.current_org_id'")) {
             result = { rows: [], rowCount: 0 };
           } else if (q === 'COMMIT') {
             for (const [id, updatedRow] of stagedOrderUpdates.entries()) {

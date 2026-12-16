@@ -41,6 +41,7 @@ import {
   revalidateDraftContainers,
   type PackingRunner,
 } from '../services/packingWorker';
+import { acquireOrderedOrderLocks } from './orders';
 
 const solveSchema = z.object({
   orderIds: z.array(z.string().min(1)).min(1, '请至少选择一个订单'),
@@ -294,6 +295,7 @@ async function loadOrdersForPlan(
   client: DbClient,
   organizationId: string,
   orderIds: string[],
+  lockRows = false,
 ): Promise<KdOrder[]> {
   if (orderIds.length === 0) return [];
   const oRes = await client.query<{
@@ -311,11 +313,13 @@ async function loadOrdersForPlan(
     set_qty: number;
     etd_date: string;
     plan_status: OrderPlanStatus;
+    version: number;
   }>(
     `SELECT id, order_no, order_batch_no, prod_batch_no, ship_batch_no, brand_code,
             kd_mode, dest_country, dest_country_name, shipping_line, vehicle_model,
-            set_qty, etd_date, plan_status
-     FROM kd_orders WHERE organization_id = $1 AND id = ANY($2::text[])`,
+            set_qty, etd_date, plan_status, version
+     FROM kd_orders WHERE organization_id = $1 AND id = ANY($2::text[])
+     ${lockRows ? 'ORDER BY id FOR UPDATE' : ''}`,
     [organizationId, orderIds],
   );
   return oRes.rows.map((r) => ({
@@ -333,7 +337,19 @@ async function loadOrdersForPlan(
     setQty: r.set_qty,
     etdDate: r.etd_date,
     planStatus: r.plan_status,
+    version: r.version,
   }));
+}
+
+function sameIds(ids: string[], expected: Set<string>): boolean {
+  return ids.length === expected.size && new Set(ids).size === ids.length && ids.every((id) => expected.has(id));
+}
+
+function assertOrderParticipation(orderIds: string[], units: LoadingUnit[]): void {
+  const participants = new Set(units.map((unit) => unit.orderId));
+  if (!orderIds.length || orderIds.some((id) => !participants.has(id))) {
+    throw new AppHttpError(400, 'NO_UNITS_TO_SOLVE', '每个所选订单都必须有参与算柜的装柜单元（托盘）');
+  }
 }
 
 function resolvePlanUnitIds(plan: PlanRow, units: LoadingUnit[]): string[] {
@@ -344,19 +360,6 @@ function resolvePlanUnitIds(plan: PlanRow, units: LoadingUnit[]): string[] {
     ]),
   );
   return ids.length > 0 ? ids : units.map((u) => u.id);
-}
-
-async function acquireOrderedOrderLocks(
-  client: DbClient,
-  organizationId: string,
-  orderIds: string[],
-): Promise<void> {
-  const uniqueSorted = Array.from(new Set(orderIds)).sort();
-  for (const orderId of uniqueSorted) {
-    await client.query('SELECT pg_advisory_xact_lock(hashtext($1))', [
-      `${organizationId}:order:${orderId}`,
-    ]);
-  }
 }
 
 async function startExclusiveSolveTask(
@@ -692,53 +695,11 @@ export function registerPlanRoutes(
     const prep = await withTenantTx(pool, auth.organizationId, async (client) => {
       await acquireOrderedOrderLocks(client, auth.organizationId, uniqueOrderIds);
 
-      const oRes = await client.query<{
-        id: string;
-        order_no: string;
-        order_batch_no: string;
-        prod_batch_no: string;
-        ship_batch_no: string;
-        brand_code: ConcreteBrandCode;
-        kd_mode: KdMode;
-        dest_country: string;
-        dest_country_name: string;
-        shipping_line: string;
-        vehicle_model: string;
-        set_qty: number;
-        etd_date: string;
-        plan_status: OrderPlanStatus;
-      }>(
-        `SELECT id, order_no, order_batch_no, prod_batch_no, ship_batch_no, brand_code,
-                kd_mode, dest_country, dest_country_name, shipping_line, vehicle_model,
-                set_qty, etd_date, plan_status
-         FROM kd_orders
-         WHERE organization_id = $1 AND id = ANY($2::text[])`,
-        [auth.organizationId, uniqueOrderIds],
-      );
-
-      if (oRes.rows.length !== uniqueOrderIds.length) {
+      const orders = await loadOrdersForPlan(client, auth.organizationId, uniqueOrderIds, true);
+      if (orders.length !== uniqueOrderIds.length) {
         throw new AppHttpError(404, 'ORDER_NOT_FOUND', '部分所选 KD 订单不存在');
       }
-
-      const orders: KdOrder[] = oRes.rows.map((r) => {
-        assertBrandAllowed(auth, r.brand_code);
-        return {
-          id: r.id,
-          orderNo: r.order_no,
-          orderBatchNo: r.order_batch_no,
-          prodBatchNo: r.prod_batch_no,
-          shipBatchNo: r.ship_batch_no,
-          brandCode: r.brand_code,
-          kdMode: r.kd_mode,
-          destCountry: r.dest_country,
-          destCountryName: r.dest_country_name,
-          shippingLine: r.shipping_line,
-          vehicleModel: r.vehicle_model,
-          setQty: r.set_qty,
-          etdDate: r.etd_date,
-          planStatus: r.plan_status,
-        };
-      });
+      for (const order of orders) assertBrandAllowed(auth, order.brandCode);
 
       const distinctBrands = new Set(orders.map((o) => o.brandCode));
       if (distinctBrands.size > 1) {
@@ -759,9 +720,7 @@ export function registerPlanRoutes(
           ? allUnits.filter((u) => body.unitIds!.includes(u.id))
           : allUnits;
 
-      if (targetUnits.length === 0) {
-        throw new AppHttpError(400, 'NO_UNITS_TO_SOLVE', '所选订单下没有可算柜的装柜单元（托盘）');
-      }
+      assertOrderParticipation(uniqueOrderIds, targetUnits);
 
       if (targetUnits.length > master.thresholds.max_pallets_per_solve) {
         throw new AppHttpError(
@@ -864,12 +823,43 @@ export function registerPlanRoutes(
 
       savedPlans = await withTenantTx(pool, auth.organizationId, async (client) => {
         await acquireOrderedOrderLocks(client, auth.organizationId, uniqueOrderIds);
-        const latestOrders = await loadOrdersForPlan(client, auth.organizationId, uniqueOrderIds);
-        await assertOrdersNotSelected(client, auth.organizationId, latestOrders);
+        // 先确认任务仍有写入权。后续任何冲突都会回滚 COMPLETED，再由外层标记 FAILED。
         await claimRunningTaskCompletion(client, {
           organizationId: auth.organizationId,
           taskId: prep.taskId,
         });
+        const latestOrders = await loadOrdersForPlan(client, auth.organizationId, uniqueOrderIds, true);
+        const originalOrders = new Map(prep.orders.map((order) => [order.id, order]));
+        if (
+          latestOrders.length !== originalOrders.size ||
+          latestOrders.some((order) =>
+            order.brandCode !== prep.batchBrand || order.version !== originalOrders.get(order.id)?.version
+          )
+        ) {
+          throw new AppHttpError(409, 'OPTIMISTIC_LOCK_CONFLICT', '订单信息已被他人更新，请刷新后重试');
+        }
+        for (const order of latestOrders) assertBrandAllowed(auth, order.brandCode);
+        await assertOrdersNotSelected(client, auth.organizationId, latestOrders);
+        const latestUnits = await loadUnitsForOrders(client, auth.organizationId, uniqueOrderIds);
+        const unitOwners = new Map(latestUnits.map((unit) => [unit.id, unit.orderId]));
+        if (prep.targetUnits.some((unit) => unitOwners.get(unit.id) !== unit.orderId)) {
+          throw new AppHttpError(409, 'OPTIMISTIC_LOCK_CONFLICT', '托盘归属已变更，请重新算柜');
+        }
+        const batchIds = new Set(uniqueOrderIds);
+        const targetIds = new Set(prep.targetUnits.map((unit) => unit.id));
+        for (const candidate of candidates) {
+          const resultIds = [
+            ...candidate.containers.flatMap((c) => c.placements.map((p) => p.unitId)),
+            ...candidate.unplacedUnitIds,
+          ];
+          if (
+            candidate.brandCode !== prep.batchBrand ||
+            !sameIds(candidate.orderIds, batchIds) ||
+            !sameIds(resultIds, targetIds)
+          ) {
+            throw new AppHttpError(409, 'OPTIMISTIC_LOCK_CONFLICT', '算柜结果与订单批次不一致，请重新算柜');
+          }
+        }
 
         const created: LoadingPlanCandidate[] = [];
 
@@ -900,7 +890,7 @@ export function registerPlanRoutes(
               rawPlan.kdMode,
               rawPlan.destCountry,
               rawPlan.orderIds,
-              rawPlan.orderNos,
+              rawPlan.orderIds.map((id) => originalOrders.get(id)!.orderNo),
               rawPlan.candidateIdx,
               rawPlan.strategyCode,
               rawPlan.strategyLabel,
@@ -1703,26 +1693,44 @@ export function registerPlanRoutes(
           `SELECT ${PLAN_SELECT_COLS} FROM loading_plans WHERE id = $1 AND organization_id = $2`,
           [req.params.id, auth.organizationId],
         );
-        const plan = pRes.rows[0];
+        const initialPlan = pRes.rows[0];
+        if (!initialPlan) throw new AppHttpError(404, 'PLAN_NOT_FOUND', '未找到目标装柜方案');
+        assertBrandAllowed(auth, initialPlan.brand_code);
+        await acquireOrderedOrderLocks(client, auth.organizationId, initialPlan.order_ids);
+        const locked = await client.query<PlanRow>(
+          `SELECT ${PLAN_SELECT_COLS} FROM loading_plans WHERE id = $1 AND organization_id = $2 FOR UPDATE`,
+          [req.params.id, auth.organizationId],
+        );
+        const plan = locked.rows[0];
         if (!plan) throw new AppHttpError(404, 'PLAN_NOT_FOUND', '未找到目标装柜方案');
         assertBrandAllowed(auth, plan.brand_code);
         if (plan.plan_status !== 'CANDIDATE') {
-          throw new AppHttpError(409, 'INVALID_PLAN_STATUS', `仅候选方案（CANDIDATE）可执行选定`);
+          throw new AppHttpError(409, 'INVALID_PLAN_STATUS', '仅候选方案（CANDIDATE）可执行选定');
         }
-        if (plan.version !== body.expectedVersion) {
+        if (
+          plan.version !== body.expectedVersion ||
+          plan.brand_code !== initialPlan.brand_code ||
+          !sameIds(plan.order_ids, new Set(initialPlan.order_ids))
+        ) {
           throw new AppHttpError(409, 'OPTIMISTIC_LOCK_CONFLICT', '方案已被他人更新，请刷新后重试');
         }
 
-        await acquireOrderedOrderLocks(client, auth.organizationId, plan.order_ids);
-
-        const master = await loadMasterContext(client, auth.organizationId);
-        const orders = await loadOrdersForPlan(client, auth.organizationId, plan.order_ids);
+        const orders = await loadOrdersForPlan(client, auth.organizationId, plan.order_ids, true);
         if (orders.length !== plan.order_ids.length) {
           throw new AppHttpError(404, 'ORDER_NOT_FOUND', '部分关联 KD 订单不存在');
+        }
+        for (const order of orders) {
+          assertBrandAllowed(auth, order.brandCode);
+          if (order.brandCode !== plan.brand_code) {
+            throw new AppHttpError(422, 'MIXED_BRAND_BATCH_FORBIDDEN', '订单品牌与装柜方案不一致，禁止选定');
+          }
         }
         await assertOrdersNotSelected(client, auth.organizationId, orders, plan.id);
         const units = await loadUnitsForOrders(client, auth.organizationId, plan.order_ids);
         const planUnitIds = resolvePlanUnitIds(plan, units);
+        const participatingIds = new Set(planUnitIds);
+        assertOrderParticipation(plan.order_ids, units.filter((u) => participatingIds.has(u.id)));
+        const master = await loadMasterContext(client, auth.organizationId);
         const validated = revalidateDraftContainers({
           draftContainers: plan.containers_json,
           existingContainers: plan.containers_json,
@@ -1802,8 +1810,9 @@ export function registerPlanRoutes(
            WHERE organization_id = $2
              AND id <> $3
              AND plan_status = 'CANDIDATE'
-             AND (task_no = $4 OR order_ids && $5::text[])`,
-          [auth.userId, auth.organizationId, plan.id, plan.task_no, plan.order_ids],
+             AND (task_no = $4 OR order_ids && $5::text[])
+             AND brand_code = $6`,
+          [auth.userId, auth.organizationId, plan.id, plan.task_no, plan.order_ids, plan.brand_code],
         );
 
         await client.query(

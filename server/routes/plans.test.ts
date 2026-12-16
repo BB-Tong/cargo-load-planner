@@ -449,6 +449,7 @@ function createPlansTestPool(users: MockUser[]) {
         for (const p of plans) {
           if (
             p.id !== excludeId &&
+            p.brand_code === values[5] &&
             p.plan_status === 'CANDIDATE' &&
             (p.task_no === taskNo || (p.order_ids as string[]).some((id) => targetOrderIds.includes(id)))
           ) {
@@ -966,10 +967,67 @@ describe('plans solver worker, 3D revalidation, versioning, rollback & RBAC', ()
       });
       expect(mixedRepackRes.statusCode).toBe(422);
       expect(mixedRepackRes.json().error.code).toBe('MIXED_BRAND_BATCH_FORBIDDEN');
+
+      const mixedSelect = await app.inject({
+        method: 'POST',
+        url: `/api/v1/plans/${encodeURIComponent(legacyMixedPlanId)}/select`,
+        headers: { authorization: `Bearer ${adminToken}` },
+        payload: { expectedVersion: 1 },
+      });
+      expect(mixedSelect.statusCode).toBe(422);
+      expect(mixedSelect.json().error.code).toBe('MIXED_BRAND_BATCH_FORBIDDEN');
+      expect(plans[0]).toMatchObject({ plan_status: 'CANDIDATE', version: 1 });
     } finally {
       await app.close();
     }
   });
+
+  it('requires a participating pallet per order and rejects stale or misattributed worker results (R3-P0-3)', async () => {
+    const env = loadEnv({ NODE_ENV: 'test' });
+    const { pool, orders, units, plans, versions, solveTasks, readyOrder, aionItOrder } = createPlansTestPool(users);
+    const runner = createWorkerPackingRunner();
+    const order = orders.find((o) => o.id === readyOrder.id)!;
+    let change: 'version' | 'brand' | 'scope' | 'pallet' = 'version';
+    const app = await buildApp({
+      env, pool, logger: false,
+      packingRunner: {
+        repackSingle: runner.repackSingle,
+        async solveBatch3(params, timeoutMs) {
+          const results = await runner.solveBatch3(params, timeoutMs);
+          if (change === 'version') order.version++;
+          if (change === 'brand') order.brand_code = 'GAC_TRUMPCHI';
+          if (change === 'scope') results[0].orderIds = [aionItOrder.id];
+          if (change === 'pallet') units.find((u) => u.id === params.units[0].id)!.order_id = aionItOrder.id;
+          return results;
+        },
+      },
+    });
+    try {
+      const token = await signAccessToken({ sub: adminId, orgId, role: 'BIZ_ADMIN', username: 'admin' }, env.JWT_SECRET);
+      const solve = (orderIds: string[], unitIds?: string[]) => app.inject({
+        method: 'POST', url: '/api/v1/plans/solve',
+        headers: { authorization: `Bearer ${token}` },
+        payload: { orderIds, unitIds, strategy: DEFAULT_STRATEGY },
+      });
+      const partial = await solve([readyOrder.id, aionItOrder.id], units.filter((u) => u.order_id === readyOrder.id).map((u) => u.id));
+      expect(partial.statusCode).toBe(400);
+      expect(partial.json().error.code).toBe('NO_UNITS_TO_SOLVE');
+      expect(solveTasks).toHaveLength(0);
+
+      for (change of ['version', 'brand', 'scope', 'pallet'] as const) {
+        order.brand_code = 'GAC_AION';
+        const response = await solve([readyOrder.id]);
+        expect(response.statusCode, change).toBe(409);
+        expect(solveTasks.at(-1)?.status).toBe('FAILED');
+        expect(plans).toHaveLength(0);
+        expect(versions).toHaveLength(0);
+        expect(order.plan_status).toBe('UNPLANNED');
+      }
+      expect(solveTasks).toHaveLength(4);
+    } finally {
+      await app.close();
+    }
+  }, 20_000);
 
   it('unifies volume-weighted utilization across solver, draft save, rollback and select (P0 #6)', async () => {
     const metrics = computePlanMetrics(
