@@ -1,0 +1,80 @@
+**不允许进入合并与上线检查**
+
+# SmartPack KD 第 7 轮只读对抗性审查
+
+审查范围为 `d3629e0...c6df83c`，共 96 个提交、70 个变更文件。已运行 `git diff d3629e0...HEAD`、`git status` 和 `git diff --check d3629e0...HEAD`。已跟踪工作区与暂存区均干净。工作区原有一份未跟踪的 `review-07.md`，本轮报告在对话中独立交付，未修改任何文件。
+
+## P0 · 阻断上线
+
+### P0-1 · 候选方案的浏览器打印仍可放行过期托盘数据
+
+工作台用草稿或候选布局里的托盘尺寸、重量执行打印资格判定。当前托盘数据虽已加载，却只参与判断部分作废方案是否仍有占用。服务端 CSV 另行核对当前托盘行，两个正式输出入口因此可能给出不同结果。内存验证中，同一托盘从 **300 kg** 改为 **1,200 kg**，当前地板限值为 **1,000 kg/m**。按当前重量计算得到 `FLOOR_LOAD=FAIL`，浏览器打印资格仍放行。**最小修复**是让正式打印和 CSV 共同消费服务端对同一方案版本的资格判定，覆盖当前托盘、规则和柜型。离线预览保留明确的草稿标识。 [Workbench3DPage.tsx:500](/Users/tongbucke/OnlyAntigravity/GA-package-planner/cargo-load-planner/src/smartpack/pages/Workbench3DPage.tsx:500) · [Workbench3DPage.tsx:768](/Users/tongbucke/OnlyAntigravity/GA-package-planner/cargo-load-planner/src/smartpack/pages/Workbench3DPage.tsx:768) · [plans.ts:543](/Users/tongbucke/OnlyAntigravity/GA-package-planner/cargo-load-planner/server/routes/plans.ts:543)
+
+### P0-2 · 全量候选生成后新增托盘，旧方案仍可完成选定
+
+全量与显式选托的区别只保留在初算请求的 `hasExplicitUnitScope` 中。候选写入后新增托盘，选定时的 `resolvePlanUnitIds` 仍从已有摆放和未装清单重建参与集合。新托盘不会进入完整性检查，选定仍可把关联订单整体标记为 `SELECTED`。候选 CSV 的新鲜度检查也只遍历已有摆放。**最小修复**是随候选持久化参与范围，在订单锁内对全量候选核对当前托盘全集，并复用该判定拦截过期输出。显式选托继续按原集合验收。 [plans.ts:368](/Users/tongbucke/OnlyAntigravity/GA-package-planner/cargo-load-planner/server/routes/plans.ts:368) · [plans.ts:1042](/Users/tongbucke/OnlyAntigravity/GA-package-planner/cargo-load-planner/server/routes/plans.ts:1042) · [orders.ts:754](/Users/tongbucke/OnlyAntigravity/GA-package-planner/cargo-load-planner/server/routes/orders.ts:754) · [plans.ts:2094](/Users/tongbucke/OnlyAntigravity/GA-package-planner/cargo-load-planner/server/routes/plans.ts:2094) · [plans.ts:2220](/Users/tongbucke/OnlyAntigravity/GA-package-planner/cargo-load-planner/server/routes/plans.ts:2220)
+
+### P0-3 · 选定快照仍存在升级兼容和 3D 回放缺口
+
+已有选定记录缺少 `operationalSnapshot` 时，CSV 和浏览器打印均回退到当前主数据。内存验证中，同代码柜型门高降至 **1,200 mm** 后，已有 **1,300 mm** 托盘的旧选定记录被浏览器拦截，带新快照的对照记录通过。与此同时，原生 3D 适配仍从当前 Store 读取柜型和托盘尺寸。内存验证还确认，同一摆放在打印中为 **第 1、2 层**，当原生适配读到较短的底托尺寸时，回放变为 **第 1、1 层**。**最小修复**是为既有作业记录提供可验证的快照迁移或显式复验，并让已选定方案的视口、回放、打印和 CSV 共用同一份冻结输入。 [plans.ts:2625](/Users/tongbucke/OnlyAntigravity/GA-package-planner/cargo-load-planner/server/routes/plans.ts:2625) · [Workbench3DPage.tsx:256](/Users/tongbucke/OnlyAntigravity/GA-package-planner/cargo-load-planner/src/smartpack/pages/Workbench3DPage.tsx:256) · [SmartPackViewport.tsx:207](/Users/tongbucke/OnlyAntigravity/GA-package-planner/cargo-load-planner/src/smartpack/components/SmartPackViewport.tsx:207) · [plannerBridge.ts:139](/Users/tongbucke/OnlyAntigravity/GA-package-planner/cargo-load-planner/src/smartpack/plannerBridge.ts:139) · [sequence.ts:75](/Users/tongbucke/OnlyAntigravity/GA-package-planner/cargo-load-planner/src/sim/sequence.ts:75)
+
+### P0-4 · 单柜重排成功会清除其他柜未提交的编辑
+
+单柜重排请求只发送目标柜和托盘 ID，服务端从已持久化方案构造其他柜。成功后，Store 用整份响应替换草稿，并清理整份会话备份。用真实 Store 和内存 API 替身验证，先把 B 柜托盘从 **2,400 mm** 移到 **2,500 mm**，再重排 A 柜。请求成功后，B 柜回到 **2,400 mm**，备份也被清除。**最小修复**是要求先保存未涵盖的编辑，或把这些编辑合并到重排结果并保留备份。补双柜测试，覆盖重排未触及的柜。 [store.ts:1394](/Users/tongbucke/OnlyAntigravity/GA-package-planner/cargo-load-planner/src/smartpack/store.ts:1394) · [plans.ts:1515](/Users/tongbucke/OnlyAntigravity/GA-package-planner/cargo-load-planner/server/routes/plans.ts:1515) · [store.ts:1443](/Users/tongbucke/OnlyAntigravity/GA-package-planner/cargo-load-planner/src/smartpack/store.ts:1443)
+
+### P0-5 · 单柜重排与最终选定仍可提交旧安全输入
+
+单柜重排在写事务外按旧托盘、柜型和规则复验，提交条件只比较方案版本。期间托盘重量或主数据更新可以独立提交，重排仍能写入旧结果。最终选定持有订单锁，但未持有主数据提交锁。柜型或规则可在选定读取后、冻结快照前提交，随后旧限值会被固化为正式作业输入。**最小修复**是让单柜重排和选定复用最终提交锁，在写入布局或冻结快照前复核输入。用双连接实库测试验证输入变化时版本、占用和出站记录保持一致。 [plans.ts:1459](/Users/tongbucke/OnlyAntigravity/GA-package-planner/cargo-load-planner/server/routes/plans.ts:1459) · [plans.ts:1627](/Users/tongbucke/OnlyAntigravity/GA-package-planner/cargo-load-planner/server/routes/plans.ts:1627) · [plans.ts:2099](/Users/tongbucke/OnlyAntigravity/GA-package-planner/cargo-load-planner/server/routes/plans.ts:2099) · [plans.ts:2151](/Users/tongbucke/OnlyAntigravity/GA-package-planner/cargo-load-planner/server/routes/plans.ts:2151) · [masterData.ts:205](/Users/tongbucke/OnlyAntigravity/GA-package-planner/cargo-load-planner/server/routes/masterData.ts:205)
+
+### P0-6 · 地板集中载荷低估了经支撑托盘传到地板的重量
+
+地板滑窗将每件货物的重量沿其自身长度摊开。对悬挑的上层托盘，这会把部分重量分配到下层支撑覆盖范围以外。内存验证中，**3,500 kg** 的底托在 **1 m** 范围内独自支撑 **1,090 kg** 的上托。地板在这一范围内承受 **4,590 kg**，引擎却得出 **4,490.91 kg/m**，低于配置的 **4,500 kg/m** 限值，逐托盘校验也均通过。**最小修复**是先按支撑关系把重量传递到落地托盘，再计算连续滑窗峰值，补单支撑悬挑和多支撑的手算断言。 [engine.ts:284](/Users/tongbucke/OnlyAntigravity/GA-package-planner/cargo-load-planner/src/smartpack/engine.ts:284) · [engine.ts:718](/Users/tongbucke/OnlyAntigravity/GA-package-planner/cargo-load-planner/src/smartpack/engine.ts:718) · [engine.ts:992](/Users/tongbucke/OnlyAntigravity/GA-package-planner/cargo-load-planner/src/smartpack/engine.ts:992)
+
+### P0-7 · 已配置为禁止同柜的危险品组合仍通过硬校验
+
+SmartPack 规则要求按 `hazmatMatrix` 判断同柜兼容性。当前引擎的危规判定检查危普混装开关、混装靠门和压顶，未读取该矩阵。用项目自带矩阵中的一对 `never` 分类做合成验证，两个托盘均通过逐托校验，柜级 `HAZMAT` 返回 `PASS`。**最小修复**是把矩阵判定放入共享硬校验，确保初算、精调、选定和正式输出执行同一规则，并补禁止与允许的对照测试。 [03-engine-and-codebase-migration.md:39](/Users/tongbucke/OnlyAntigravity/GA-package-planner/cargo-load-planner/docs/smartpack/03-engine-and-codebase-migration.md:39) · [seedData.ts:167](/Users/tongbucke/OnlyAntigravity/GA-package-planner/cargo-load-planner/src/smartpack/seedData.ts:167) · [engine.ts:1028](/Users/tongbucke/OnlyAntigravity/GA-package-planner/cargo-load-planner/src/smartpack/engine.ts:1028) · [engine.ts:1129](/Users/tongbucke/OnlyAntigravity/GA-package-planner/cargo-load-planner/src/smartpack/engine.ts:1129)
+
+### P0-8 · 只读和请求锁未传到底层 3D 交互
+
+工作台切到 `preview` 后，SmartPack 隐藏编辑按钮并取消草稿回写。原生 `Viewport` 没有接收只读属性，仍可拖拽并写入原生 Store。现场人员因此能在已选定方案的视口中看到不同于锁定方案的摆放，请求期间也可能出现只改了视口的布局。**最小修复**是将只读状态传到原生拖拽、投放和提交入口，在进入锁定状态时取消正在进行的拖拽，并补浏览器测试验证回放布局与冻结方案一致。 [Workbench3DPage.tsx:1006](/Users/tongbucke/OnlyAntigravity/GA-package-planner/cargo-load-planner/src/smartpack/pages/Workbench3DPage.tsx:1006) · [SmartPackViewport.tsx:252](/Users/tongbucke/OnlyAntigravity/GA-package-planner/cargo-load-planner/src/smartpack/components/SmartPackViewport.tsx:252) · [SmartPackViewport.tsx:393](/Users/tongbucke/OnlyAntigravity/GA-package-planner/cargo-load-planner/src/smartpack/components/SmartPackViewport.tsx:393) · [Viewport.tsx:301](/Users/tongbucke/OnlyAntigravity/GA-package-planner/cargo-load-planner/src/scene/Viewport.tsx:301) · [DragController.tsx:183](/Users/tongbucke/OnlyAntigravity/GA-package-planner/cargo-load-planner/src/scene/DragController.tsx:183)
+
+## P1 · 强烈建议上线前修复
+
+| 发现 | 风险与最小修复 |
+|---|---|
+| 地区格式造成候选误判过期 | 签名比较格式化后的检查文案。内存验证中，同一 VGM 在 `en-US` 显示 `3,461 kg`，在 `de-DE` 显示 `3.461 kg`，判定由通过变为过期。用结构化原始数值、规则标识和提示值做比较。 [engine.ts:116](/Users/tongbucke/OnlyAntigravity/GA-package-planner/cargo-load-planner/src/smartpack/engine.ts:116) · [engine.ts:1056](/Users/tongbucke/OnlyAntigravity/GA-package-planner/cargo-load-planner/src/smartpack/engine.ts:1056) |
+| 工作台双语及施工提示仍不完整 | 本地 CSV 固定中文，服务端下载未传语言，打印和草稿提示仍有硬编码。柜级加固提示存在于 CSV，打印模板未渲染。贯通当前语言并共享施工提示数据，补中英文打印及下载断言。 [Workbench3DPage.tsx:597](/Users/tongbucke/OnlyAntigravity/GA-package-planner/cargo-load-planner/src/smartpack/pages/Workbench3DPage.tsx:597) · [Workbench3DPage.tsx:1443](/Users/tongbucke/OnlyAntigravity/GA-package-planner/cargo-load-planner/src/smartpack/pages/Workbench3DPage.tsx:1443) · [engine.ts:2087](/Users/tongbucke/OnlyAntigravity/GA-package-planner/cargo-load-planner/src/smartpack/engine.ts:2087) |
+| 跨标签续期失败会清除成功续期的 Cookie | 同一令牌竞争中，失败响应仍清除浏览器共享 Cookie。停止在轮换竞争失败时清除 Cookie，补两种响应到达顺序的断言。 [auth.ts:197](/Users/tongbucke/OnlyAntigravity/GA-package-planner/cargo-load-planner/server/routes/auth.ts:197) |
+| 签名页面会话值进入下载 URL | URL 可进入访问日志。下载改用带页面会话请求头的请求，并在日志中脱敏相关字段。业务接口仍单独校验访问令牌。 [client.ts:942](/Users/tongbucke/OnlyAntigravity/GA-package-planner/cargo-load-planner/src/smartpack/api/client.ts:942) · [auth.ts:163](/Users/tongbucke/OnlyAntigravity/GA-package-planner/cargo-load-planner/server/middleware/auth.ts:163) · [app.ts:25](/Users/tongbucke/OnlyAntigravity/GA-package-planner/cargo-load-planner/server/app.ts:25) |
+| 整单作废的写入范围可超出持锁集合 | 第二次查询能扩展受影响订单，后续直接按扩展集合协调状态。发现集合扩大时重试事务并按完整范围有序取锁。 [plans.ts:2296](/Users/tongbucke/OnlyAntigravity/GA-package-planner/cargo-load-planner/server/routes/plans.ts:2296) · [plans.ts:2377](/Users/tongbucke/OnlyAntigravity/GA-package-planner/cargo-load-planner/server/routes/plans.ts:2377) |
+| 整单重排缺少实时托盘上限，也会扩大原显式选托范围 | 重排直接将关联订单的全部托盘交给 Worker。先确定参与范围，再应用当前 `max_pallets_per_solve`。 [plans.ts:1740](/Users/tongbucke/OnlyAntigravity/GA-package-planner/cargo-load-planner/server/routes/plans.ts:1740) · [plans.ts:1756](/Users/tongbucke/OnlyAntigravity/GA-package-planner/cargo-load-planner/server/routes/plans.ts:1756) |
+| 3D 编辑反馈与权威复验仍有差异 | 拖拽红框调用原生校验，移除支撑时原生认定的最小接触面积也更宽松。视口同步签名只包含位置及朝向等字段，可能跳过单独的尺寸或规则变化。复用共享支撑及物理判定，并在同步输入中纳入尺寸和规则版本。 [DragController.tsx:124](/Users/tongbucke/OnlyAntigravity/GA-package-planner/cargo-load-planner/src/scene/DragController.tsx:124) · [store.ts:269](/Users/tongbucke/OnlyAntigravity/GA-package-planner/cargo-load-planner/src/state/store.ts:269) · [engine.ts:598](/Users/tongbucke/OnlyAntigravity/GA-package-planner/cargo-load-planner/src/smartpack/engine.ts:598) · [SmartPackViewport.tsx:183](/Users/tongbucke/OnlyAntigravity/GA-package-planner/cargo-load-planner/src/smartpack/components/SmartPackViewport.tsx:183) |
+| 推荐标识可与资格结果矛盾 | 无可行方案提示复核了当前资格，批次默认选择和推荐标识仍可使用旧的 `isRecommended`。让三处共享当前资格。 [Workbench3DPage.tsx:535](/Users/tongbucke/OnlyAntigravity/GA-package-planner/cargo-load-planner/src/smartpack/pages/Workbench3DPage.tsx:535) · [Workbench3DPage.tsx:660](/Users/tongbucke/OnlyAntigravity/GA-package-planner/cargo-load-planner/src/smartpack/pages/Workbench3DPage.tsx:660) |
+| 原生视口仍有帧内写入和手写轴转换 | 拖拽帧回调可写入 Zustand。光照中心仍直接对货舱 `y` 取负，当前公式方向正确，但绕过了转换边界。拖拽瞬态更新放到渲染引用，光照坐标复用 `coords.ts`。 [DragController.tsx:127](/Users/tongbucke/OnlyAntigravity/GA-package-planner/cargo-load-planner/src/scene/DragController.tsx:127) · [DragController.tsx:242](/Users/tongbucke/OnlyAntigravity/GA-package-planner/cargo-load-planner/src/scene/DragController.tsx:242) · [Viewport.tsx:268](/Users/tongbucke/OnlyAntigravity/GA-package-planner/cargo-load-planner/src/scene/Viewport.tsx:268) |
+| `sim` 序列模块仍加载浏览器翻译运行时 | `sequence.ts` 经 i18n 加载 React、Zustand 和浏览器存储逻辑。Node 内存验证可运行，纯计算边界仍未满足。将步序和位置分类留在纯计算层，显示文案交给 UI。 [sequence.ts:1](/Users/tongbucke/OnlyAntigravity/GA-package-planner/cargo-load-planner/src/sim/sequence.ts:1) · [i18n/index.ts:1](/Users/tongbucke/OnlyAntigravity/GA-package-planner/cargo-load-planner/src/i18n/index.ts:1) |
+| Compose 的默认跳转端口与构建上下文仍有缺口 | Nginx 跳转默认 HTTPS 端口，Compose 默认对外映射 `8443`。Web 构建还会复制整个仓库上下文，未见 `.dockerignore` 排除本地凭据、证书和交付目录。对齐外部入口并缩小构建上下文。 [nginx.conf:16](/Users/tongbucke/OnlyAntigravity/GA-package-planner/cargo-load-planner/deploy/nginx.conf:16) · [docker-compose.yml:66](/Users/tongbucke/OnlyAntigravity/GA-package-planner/cargo-load-planner/deploy/docker-compose.yml:66) · [Dockerfile.web:7](/Users/tongbucke/OnlyAntigravity/GA-package-planner/cargo-load-planner/deploy/Dockerfile.web:7) |
+| 长任务自动提交可纳入切片外文件 | 预检只警告切片外的未跟踪文件，自动提交随后执行 `git add -A`。改为按切片路径暂存，并核验实际暂存范围。 [preflight.sh:120](/Users/tongbucke/OnlyAntigravity/GA-package-planner/cargo-load-planner/scripts/preflight.sh:120) · [long-run.py:527](/Users/tongbucke/OnlyAntigravity/GA-package-planner/cargo-load-planner/scripts/long-run.py:527) |
+
+## P2 · 可延后优化
+
+- **重复逐柜作废消耗版本配额。** 已作废的柜仍可再次触发版本写入，按最近 N 版裁剪也可能移除选定版本。仅在状态实际变化时追加版本，并保护选定快照。 [plans.ts:2449](/Users/tongbucke/OnlyAntigravity/GA-package-planner/cargo-load-planner/server/routes/plans.ts:2449) · [plans.ts:941](/Users/tongbucke/OnlyAntigravity/GA-package-planner/cargo-load-planner/server/routes/plans.ts:941)
+- **版本摘要读取完整历史摆放。** 查询选取 `containers_json` 和 `unplaced_unit_ids`，响应两项均不使用。只读取摘要需要的列。 [plans.ts:1894](/Users/tongbucke/OnlyAntigravity/GA-package-planner/cargo-load-planner/server/routes/plans.ts:1894)
+
+## 第 6 轮五项 P0 核销
+
+| 原编号 | 第 7 轮结果 |
+|---|---|
+| R6-P0-1 · 过期候选输出 | **部分核销。** 当前柜型限值和加固提示变化已有回归。浏览器缺少当前托盘核对，见 P0-1。 [hardConstraintOutput.test.ts:297](/Users/tongbucke/OnlyAntigravity/GA-package-planner/cargo-load-planner/src/smartpack/hardConstraintOutput.test.ts:297) |
+| R6-P0-2 · 施工层号 | **原用例核销。** 输入一致时，高底托和矮托多层共用支撑链算法。视口若读到不同尺寸仍会分歧，见 P0-3。 [constructionSequenceParity.test.ts:240](/Users/tongbucke/OnlyAntigravity/GA-package-planner/cargo-load-planner/src/smartpack/constructionSequenceParity.test.ts:240) |
+| R6-P0-3 · 选定快照隔离 | **部分核销。** 新选定及部分作废方案的导出已有实库对照。已有记录和原生 3D 仍有缺口，见 P0-3。 [plans.solve.integration.test.ts:795](/Users/tongbucke/OnlyAntigravity/GA-package-planner/cargo-load-planner/server/routes/plans.solve.integration.test.ts:795) |
+| R6-P0-4 · 编辑锁与备份 | **部分核销。** Store 延迟响应测试覆盖新修订和备份。其他柜已存在的未提交编辑、原生视口写入仍有缺口，见 P0-4、P0-8。 [accountIsolation.test.ts:1530](/Users/tongbucke/OnlyAntigravity/GA-package-planner/cargo-load-planner/src/smartpack/accountIsolation.test.ts:1530) |
+| R6-P0-5 · 全量集合与提交锁 | **原 Worker 窗口核销。** 初算和整单重排覆盖运行期间新增托盘及主数据写入串行化。候选提交后的参与范围、单柜重排和最终选定仍有缺口，见 P0-2、P0-5。 [plans.solve.integration.test.ts:966](/Users/tongbucke/OnlyAntigravity/GA-package-planner/cargo-load-planner/server/routes/plans.solve.integration.test.ts:966) · [plans.solve.integration.test.ts:1211](/Users/tongbucke/OnlyAntigravity/GA-package-planner/cargo-load-planner/server/routes/plans.solve.integration.test.ts:1211) |
+
+## 审查覆盖与门禁证据
+
+- **坐标、公制和兼容。** 指定差异未改动 `src/scene/coords.ts`。SmartPack 在适配层将业务毫米转换为原生货舱米制坐标，轴向约定保持一致。A2 已明确退出旧版 JSON、LocalStorage 历史方案及 `#plan=` 链接兼容。已有 SaaS 选定记录和当前会话草稿仍是本次兼容范围。 [coords.ts:5](/Users/tongbucke/OnlyAntigravity/GA-package-planner/cargo-load-planner/src/scene/coords.ts:5) · [plannerBridge.ts:168](/Users/tongbucke/OnlyAntigravity/GA-package-planner/cargo-load-planner/src/smartpack/plannerBridge.ts:168) · [tasks.md:89](/Users/tongbucke/OnlyAntigravity/GA-package-planner/cargo-load-planner/docs/changes/20261207-smartpack-saas-backend/tasks.md:89)
+- **纯计算、双语、R3F 和静态路径。** SmartPack 引擎在 Node 中完成了合成算例。两套词典均为 **1,904 键**，键集和占位符一致。视口差异未新增需要手工释放的 Three.js 资源，原有货物模型缓存仍有引用计数与释放逻辑。Vite 保持 `base: './'`，Nginx 保持 `/api/` 反代。帧更新和部署缺口见 P1。 [i18n.test.ts:37](/Users/tongbucke/OnlyAntigravity/GA-package-planner/cargo-load-planner/src/i18n/i18n.test.ts:37) · [cache.ts:8](/Users/tongbucke/OnlyAntigravity/GA-package-planner/cargo-load-planner/src/scene/goods/cache.ts:8) · [vite.config.ts:8](/Users/tongbucke/OnlyAntigravity/GA-package-planner/cargo-load-planner/vite.config.ts:8) · [nginx.conf:52](/Users/tongbucke/OnlyAntigravity/GA-package-planner/cargo-load-planner/deploy/nginx.conf:52)
+- **鉴权、脱敏、迁移和范围。** 核对了业务路由角色校验、品牌检查、事务级租户上下文和强制 RLS。指定差异中未确认跨租户越权、生产密钥或真实客户数据。CI 中的固定口令用于临时 PostgreSQL 服务。`release/` 未跟踪，指定差异未改依赖清单或 SQL 迁移文件，生产破坏性回退仍受阻。未发现本增量实现了提案明确排除的产品功能。 [auth.ts:118](/Users/tongbucke/OnlyAntigravity/GA-package-planner/cargo-load-planner/server/middleware/auth.ts:118) · [pool.ts:50](/Users/tongbucke/OnlyAntigravity/GA-package-planner/cargo-load-planner/server/db/pool.ts:50) · [0001_init.sql:361](/Users/tongbucke/OnlyAntigravity/GA-package-planner/cargo-load-planner/server/db/migrations/0001_init.sql:361) · [migrate.ts:153](/Users/tongbucke/OnlyAntigravity/GA-package-planner/cargo-load-planner/server/db/migrate.ts:153) · [.github/workflows/deploy.yml:37](/Users/tongbucke/OnlyAntigravity/GA-package-planner/cargo-load-planner/.github/workflows/deploy.yml:37)
+- **本轮直接验证**通过前后端 `npm run typecheck`、Git 差异检查、词典比对及文中标注的内存算例。最后一个修复切片的既有日志记录了 **48 个测试文件、491 项通过、零跳过**，含实库 `42501` 拒绝断言及前后端构建记录。本轮未重跑写数据库或生成产物的测试与构建，也未执行 Compose 空卷、可信 TLS 和浏览器 WebGL 验收。 [最终切片门禁日志](/tmp/long-run-logs/cargo-load-planner/20261207-smartpack-saas-backend/20261217-133054-iter-05-R6-P0-5.log:178) · [tasks.md:78](/Users/tongbucke/OnlyAntigravity/GA-package-planner/cargo-load-planner/docs/changes/20261207-smartpack-saas-backend/tasks.md:78)
+
+**放行门槛仍未满足。** 上述 P0 涉及施工指令、物理硬约束、选定完整性和草稿数据丢失。关闭这些问题并取得待合并提交的实库、生产 Compose 冷启动、可信 TLS 和浏览器作业链证据后，再进入合并与上线检查。
