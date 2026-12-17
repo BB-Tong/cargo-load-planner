@@ -1927,9 +1927,46 @@ export function registerPlanRoutes(
       });
 
       const updated = await withTenantTx(pool, auth.organizationId, async (client) => {
+        // R7-P0-5: reuse the shared order + master-data commit locks and re-verify the
+        // pallet rows, container specs and rules under those locks before persisting the
+        // single-container repack, so a concurrent weight or master-data update committed
+        // while the worker ran can never be written from stale safety inputs.
+        await acquireOrderedOrderLocks(client, auth.organizationId, prep.plan.order_ids);
+        await acquireMasterDataCommitLock(client, auth.organizationId);
+        const lockedRes = await client.query<PlanRow>(
+          `SELECT ${PLAN_SELECT_COLS} FROM loading_plans WHERE id = $1 AND organization_id = $2 FOR UPDATE`,
+          [prep.plan.id, auth.organizationId],
+        );
+        const lockedPlan = lockedRes.rows[0];
+        if (!lockedPlan) {
+          throw new AppHttpError(404, 'PLAN_NOT_FOUND', '未找到目标装柜方案');
+        }
+        if (isPlanLockedForEdit(lockedPlan)) {
+          throw new AppHttpError(409, 'PLAN_LOCKED', '已选定、部分作废或已废止方案禁止重排');
+        }
+        if (lockedPlan.version !== body.expectedVersion) {
+          throw new AppHttpError(409, 'OPTIMISTIC_LOCK_CONFLICT', '方案已被他人更新，请刷新后重试');
+        }
+        const latestOrders = await loadOrdersForPlan(
+          client,
+          auth.organizationId,
+          lockedPlan.order_ids,
+          true,
+        );
+        if (latestOrders.length !== lockedPlan.order_ids.length) {
+          throw new AppHttpError(404, 'ORDER_NOT_FOUND', '部分关联 KD 订单不存在');
+        }
+        assertOrderSolverInputsUnchanged(prep.orders, latestOrders, '单柜重排');
+        const latestMaster = await loadMasterContext(client, auth.organizationId);
+        assertMasterInputsUnchanged(prep.master, latestMaster, '单柜重排');
+        const latestUnits = await loadUnitsForOrders(client, auth.organizationId, lockedPlan.order_ids);
+        assertParticipatingUnitsUnchanged(prep.units, latestUnits, '单柜重排', {
+          requireSameSet: true,
+        });
+
         const nextContainers = validated.containers;
         const metrics = validated.metrics;
-        const nextVersionNo = prep.plan.current_version_no + 1;
+        const nextVersionNo = lockedPlan.current_version_no + 1;
 
         const updRes = await client.query<PlanRow>(
           `UPDATE loading_plans
@@ -1950,7 +1987,7 @@ export function registerPlanRoutes(
             metrics.unplacedUnitIds,
             nextVersionNo,
             auth.userId,
-            prep.plan.id,
+            lockedPlan.id,
             auth.organizationId,
             body.expectedVersion,
           ],
@@ -1961,7 +1998,7 @@ export function registerPlanRoutes(
 
         await appendPlanVersionAndTrim(client, {
           auth,
-          plan: prep.plan,
+          plan: lockedPlan,
           nextVersionNo,
           changeType: 'REPACK',
           changeSummary: `单柜重排 #${prep.targetCtn.containerSeq} (${prep.ctnCode})`,
@@ -2350,6 +2387,10 @@ export function registerPlanRoutes(
         if (!initialPlan) throw new AppHttpError(404, 'PLAN_NOT_FOUND', '未找到目标装柜方案');
         assertBrandAllowed(auth, initialPlan.brand_code);
         await acquireOrderedOrderLocks(client, auth.organizationId, initialPlan.order_ids);
+        // R7-P0-5: hold the shared master-data commit lock before reading container specs,
+        // rules and route inputs, so a concurrent master-data update cannot commit between
+        // validation and freezing the operational snapshot at selection time.
+        await acquireMasterDataCommitLock(client, auth.organizationId);
         const locked = await client.query<PlanRow>(
           `SELECT ${PLAN_SELECT_COLS} FROM loading_plans WHERE id = $1 AND organization_id = $2 FOR UPDATE`,
           [req.params.id, auth.organizationId],
