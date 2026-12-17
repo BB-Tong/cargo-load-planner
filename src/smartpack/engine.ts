@@ -65,6 +65,72 @@ export function resolveStrategyPolicy(
   return { hazmatMixMode: strategy.hazmatMixMode, allowOrderMerge: strategy.allowOrderMerge };
 }
 
+export type HazmatMatrixRule = LoadingRuleConfig['hazmatMatrix'][string][string];
+
+/** A pair of hazmat placements in one container that the matrix forbids co-loading. */
+export interface HazmatMatrixConflict {
+  unitIdA: string;
+  unitCodeA: string;
+  classA: string;
+  unitIdB: string;
+  unitCodeB: string;
+  classB: string;
+}
+
+/**
+ * Resolve the symmetric hazmat co-loading rule for two classes.
+ * Explicit matrix entries win in either direction (`ok` / `separate` allow sharing a
+ * container, `never` forbids it). Missing entries follow the SmartPack rule that distinct
+ * hazmat classes are forbidden in one container by default, while an unconfigured
+ * same-class pair defaults to `ok`.
+ */
+export function resolveHazmatMatrixRule(
+  matrix: LoadingRuleConfig['hazmatMatrix'] | null | undefined,
+  classA: string | undefined,
+  classB: string | undefined,
+): HazmatMatrixRule {
+  const a = (classA ?? '').trim();
+  const b = (classB ?? '').trim();
+  const explicit = matrix?.[a]?.[b] ?? matrix?.[b]?.[a];
+  if (explicit === 'ok' || explicit === 'separate' || explicit === 'never') return explicit;
+  return a === b ? 'ok' : 'never';
+}
+
+/**
+ * Shared hard-validation judgement for `hazmatMatrix`: list every unordered pair of
+ * hazmat placements in the same container whose matrix rule is `never`.
+ * Consumed by both `validateUnitMove` (per-pallet / drag / draft revalidation) and
+ * `evaluateContainer` (container-level HAZMAT check / selection / job output).
+ */
+export function findHazmatMatrixConflicts(
+  placements: Array<Pick<Placement3D, 'unitId' | 'unitCode' | 'isHazmat' | 'hazmatClass'>>,
+  matrix: LoadingRuleConfig['hazmatMatrix'] | null | undefined,
+): HazmatMatrixConflict[] {
+  const hazmat = Array.from(
+    new Map(
+      placements.filter((p) => p.isHazmat).map((p) => [p.unitId, p]),
+    ).values(),
+  );
+  const conflicts: HazmatMatrixConflict[] = [];
+  for (let i = 0; i < hazmat.length; i++) {
+    for (let j = i + 1; j < hazmat.length; j++) {
+      const a = hazmat[i];
+      const b = hazmat[j];
+      if (resolveHazmatMatrixRule(matrix, a.hazmatClass, b.hazmatClass) === 'never') {
+        conflicts.push({
+          unitIdA: a.unitId,
+          unitCodeA: a.unitCode,
+          classA: (a.hazmatClass ?? '').trim(),
+          unitIdB: b.unitId,
+          unitCodeB: b.unitCode,
+          classB: (b.hazmatClass ?? '').trim(),
+        });
+      }
+    }
+  }
+  return conflicts;
+}
+
 export const HARD_CONTAINER_CHECK_CODES = new Set([
   'VGM',
   'PAYLOAD',
@@ -867,6 +933,15 @@ export function validateUnitMove(
   if (policyEval.orderMergeForbidden) {
     reasons.push('方案策略禁止跨订单拼柜');
   }
+  const hazmatMatrixConflicts = findHazmatMatrixConflicts(policyPlacements, rule.hazmatMatrix).filter(
+    (c) => c.unitIdA === candidate.unitId || c.unitIdB === candidate.unitId,
+  );
+  for (const conflict of hazmatMatrixConflicts) {
+    const otherCode = conflict.unitIdA === candidate.unitId ? conflict.unitCodeB : conflict.unitCodeA;
+    reasons.push(
+      `危规同柜矩阵禁止危险品类别 ${conflict.classA || '未标注'} 与 ${conflict.classB || '未标注'}（${otherCode}）同柜混装`,
+    );
+  }
 
   if (candidate.posZMm > SUPPORT_FLOOR_TOL_MM) {
     if (candidate.bearingLevel === 'A') {
@@ -1054,6 +1129,21 @@ export function evaluateContainer(
   // Shared strategy-snapshot policy judgement (hazmat isolation / no order merge)
   const policyEval = evaluateContainerPolicy(placements, strategyPolicy);
 
+  // Hazmat matrix co-loading compatibility (shared hard validation rule)
+  const hazmatMatrixConflicts = hasHazmat
+    ? findHazmatMatrixConflicts(placements, rule.hazmatMatrix)
+    : [];
+  const hazmatMatrixConflictText =
+    hazmatMatrixConflicts.length > 0
+      ? `危规矩阵禁止同柜：${Array.from(
+          new Set(
+            hazmatMatrixConflicts.map((c) =>
+              [c.classA || '未标注', c.classB || '未标注'].sort().join('+'),
+            ),
+          ),
+        ).join('、')}`
+      : '';
+
   // Hazmat door-zone check (only enforced when mixed with general cargo)
   const hasMixed = hasHazmat && placements.some((p) => !p.isHazmat);
   const hazmatMixForbidden = policyEval.hazmatMixForbidden;
@@ -1163,11 +1253,16 @@ export function evaluateContainer(
           ? '存在普货压顶'
           : hazmatOutOfDoor
             ? '未靠门区'
-            : '合规靠门不压顶',
+            : hazmatMatrixConflicts.length > 0
+              ? hazmatMatrixConflictText
+              : '合规靠门不压顶',
     strategyPolicy?.hazmatMixMode === 'FORBID'
       ? '危险品独立装柜，严禁与普货混装、靠门且严禁被压'
       : '靠门可见且严禁被压',
-    !hasHazmat || (!hazmatCrushed && !hazmatOutOfDoor && !hazmatMixForbidden) ? 'PASS' : 'FAIL',
+    !hasHazmat ||
+    (!hazmatCrushed && !hazmatOutOfDoor && !hazmatMixForbidden && hazmatMatrixConflicts.length === 0)
+      ? 'PASS'
+      : 'FAIL',
   );
 
   pushCheck(
