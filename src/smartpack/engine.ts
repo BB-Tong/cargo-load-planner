@@ -1498,12 +1498,50 @@ export function solveBatch3Candidates(params: {
   const candidates = [c1, c2, c3];
 
   // Step 10: Scoring & Veto check
-  const feasible = candidates.filter((c) => c.unplacedCount === 0);
+  // Hard-constraint failures (e.g. FLOOR_LOAD=FAIL) make a candidate infeasible for
+  // recommendation and field output even when every pallet was placed (R4-P0-3).
+  const describeHardFailures = (
+    failing: Array<{ container: SolvedContainer; failures: ContainerCheckReport['items'] }>,
+  ): string =>
+    failing
+      .map(
+        ({ container, failures }) =>
+          `第 ${container.containerSeq} 柜（${container.containerCode}）：${failures
+            .map((f) => `${f.code} ${f.label}(${f.actualText}，要求 ${f.thresholdText})`)
+            .join('、')}`,
+      )
+      .join('；');
+
+  const hardFailuresByCandidate = new Map<
+    LoadingPlanCandidate,
+    Array<{ container: SolvedContainer; failures: ContainerCheckReport['items'] }>
+  >();
+  for (const c of candidates) {
+    const failing = c.containers
+      .map((container) => ({ container, failures: getHardConstraintFailures(container.checks) }))
+      .filter((entry) => entry.failures.length > 0);
+    hardFailuresByCandidate.set(c, failing);
+    if (failing.length > 0) {
+      c.ruleHits.push({
+        seq: c.ruleHits.length + 1,
+        stepNo: 10,
+        ruleNo: null,
+        ruleName: '第10步硬约束否决',
+        action: `硬约束失败，不参与推荐与作业输出：${describeHardFailures(failing)}`,
+        result: 'TRIGGERED',
+      });
+    }
+  }
+
+  const isFeasibleCandidate = (c: LoadingPlanCandidate): boolean =>
+    c.unplacedCount === 0 && (hardFailuresByCandidate.get(c)?.length ?? 0) === 0;
+
+  const feasible = candidates.filter(isFeasibleCandidate);
   const poolForVeto = feasible.length > 0 ? feasible : candidates;
   const minTeu = Math.min(...poolForVeto.map((c) => c.totalTeu));
   const minTeuBestEta = Math.max(...poolForVeto.filter((c) => c.totalTeu === minTeu).map((c) => c.weightedLoadPct));
 
-  for (const c of candidates) {
+  for (const c of feasible) {
     if (c.totalTeu - minTeu >= 2 && c.weightedLoadPct - minTeuBestEta < 3) {
       c.vetoFlag = true;
       c.vetoReason = `柜当量多出 ≥2 TEU (${c.totalTeu} vs ${minTeu}) 且装载率提升不足 3pp，触发第10步否决条款`;
@@ -1518,24 +1556,43 @@ export function solveBatch3Candidates(params: {
     }
   }
 
-  const eligible = candidates
-    .filter((c) => !c.vetoFlag)
-    .sort((a, b) => {
-      if (a.unplacedCount !== b.unplacedCount) return a.unplacedCount - b.unplacedCount;
-      if (Math.abs(b.weightedLoadPct - a.weightedLoadPct) > 0.05) return b.weightedLoadPct - a.weightedLoadPct;
-      return b.minCtnLoadPct - a.minCtnLoadPct;
-    });
+  const compareCandidates = (a: LoadingPlanCandidate, b: LoadingPlanCandidate): number => {
+    if (a.unplacedCount !== b.unplacedCount) return a.unplacedCount - b.unplacedCount;
+    if (Math.abs(b.weightedLoadPct - a.weightedLoadPct) > 0.05) return b.weightedLoadPct - a.weightedLoadPct;
+    return b.minCtnLoadPct - a.minCtnLoadPct;
+  };
 
-  const winner = eligible[0] ?? candidates[0];
-  winner.isRecommended = true;
-  winner.ruleHits.push({
-    seq: winner.ruleHits.length + 1,
-    stepNo: 10,
-    ruleNo: null,
-    ruleName: '第10步综合评价',
-    action: `加权装载率 ${winner.weightedLoadPct}% · 最低柜 ${winner.minCtnLoadPct}% · 当量 ${winner.totalTeu} TEU，设为系统推荐`,
-    result: 'OK',
-  });
+  const eligible = feasible.filter((c) => !c.vetoFlag).sort(compareCandidates);
+  const winner = eligible[0] ?? [...feasible].sort(compareCandidates)[0];
+
+  if (winner) {
+    winner.isRecommended = true;
+    winner.ruleHits.push({
+      seq: winner.ruleHits.length + 1,
+      stepNo: 10,
+      ruleNo: null,
+      ruleName: '第10步综合评价',
+      action: `加权装载率 ${winner.weightedLoadPct}% · 最低柜 ${winner.minCtnLoadPct}% · 当量 ${winner.totalTeu} TEU，设为系统推荐`,
+      result: 'OK',
+    });
+  } else {
+    // No feasible candidate: keep every candidate and its diagnostics, and record the
+    // explicit no-feasible-plan reason on each candidate.
+    for (const c of candidates) {
+      const failing = hardFailuresByCandidate.get(c) ?? [];
+      const reasons: string[] = [];
+      if (c.unplacedCount > 0) reasons.push(`存在 ${c.unplacedCount} 个未装托盘`);
+      if (failing.length > 0) reasons.push(describeHardFailures(failing));
+      c.ruleHits.push({
+        seq: c.ruleHits.length + 1,
+        stepNo: 10,
+        ruleNo: null,
+        ruleName: '第10步综合评价',
+        action: `无可行方案：${reasons.join('；') || '没有满足全部约束的候选方案'}`,
+        result: 'TRIGGERED',
+      });
+    }
+  }
 
   return candidates;
 }

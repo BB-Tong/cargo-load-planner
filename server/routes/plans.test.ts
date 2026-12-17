@@ -3122,6 +3122,83 @@ describe('plans solver worker, 3D revalidation, versioning, rollback & RBAC', ()
     }
   }, 20_000);
 
+  it('blocks steps.csv export for candidates with hard-constraint failures while keeping diagnostics (R4-P0-3)', async () => {
+    const env = loadEnv({ NODE_ENV: 'test' });
+    const { pool, plans, readyOrder } = createPlansTestPool(users);
+    const runner: PackingRunner = createWorkerPackingRunner();
+    const app = await buildApp({ env, pool, logger: false, packingRunner: runner });
+    try {
+      const plannerToken = await signAccessToken(
+        { sub: plannerId, orgId, role: 'LOAD_PLANNER', username: 'planner_aion' },
+        env.JWT_SECRET,
+      );
+      const solveRes = await app.inject({
+        method: 'POST',
+        url: '/api/v1/plans/solve',
+        headers: { authorization: `Bearer ${plannerToken}` },
+        payload: { orderIds: [readyOrder.id], strategy: DEFAULT_STRATEGY },
+      });
+      expect(solveRes.statusCode).toBe(201);
+      const solvedPlans = solveRes.json().plans as LoadingPlanCandidate[];
+      expect(solvedPlans).toHaveLength(3);
+      expect(solvedPlans.filter((p) => p.isRecommended)).toHaveLength(1);
+      const feasiblePlan = solvedPlans.find((p) => p.isRecommended)!;
+      const failedCandidate = solvedPlans.find((p) => !p.isRecommended)!;
+      expect(solvedPlans.every((p) => p.unplacedCount === 0)).toBe(true);
+
+      const failedStored = plans.find((p) => p.id === failedCandidate.id)!;
+      const failedContainers = failedStored.containers_json as SolvedContainer[];
+      const failingCtn = failedContainers[0];
+      const floorItem = failingCtn.checks.items.find((item) => item.code === 'FLOOR_LOAD');
+      expect(floorItem).toBeDefined();
+      floorItem!.status = 'FAIL';
+      floorItem!.actualText = '4800 kg/m';
+      floorItem!.thresholdText = '≤ 4500 kg/m';
+
+      // Candidate-level exclusion: the failing container and any sibling effective container
+      // in the same candidate are both blocked from job output.
+      const blockedRes = await app.inject({
+        method: 'GET',
+        url: `/api/v1/plans/${failedCandidate.id}/containers/${encodeURIComponent(failingCtn.id)}/steps.csv`,
+        headers: { authorization: `Bearer ${plannerToken}` },
+      });
+      expect(blockedRes.statusCode).toBe(422);
+      expect(blockedRes.json().error.code).toBe('HARD_CONSTRAINT_FAILED');
+      expect(blockedRes.json().error.details.containerId).toBe(failingCtn.id);
+      expect(
+        (blockedRes.json().error.details.failures as Array<{ code: string }>).map((f) => f.code),
+      ).toContain('FLOOR_LOAD');
+      expect(failedStored.unplaced_count).toBe(0);
+
+      const siblingCtn = failedContainers.find(
+        (c) => c.id !== failingCtn.id && c.status !== 'VOIDED',
+      );
+      if (siblingCtn) {
+        const siblingRes = await app.inject({
+          method: 'GET',
+          url: `/api/v1/plans/${failedCandidate.id}/containers/${encodeURIComponent(siblingCtn.id)}/steps.csv`,
+          headers: { authorization: `Bearer ${plannerToken}` },
+        });
+        expect(siblingRes.statusCode).toBe(422);
+        expect(siblingRes.json().error.code).toBe('HARD_CONSTRAINT_FAILED');
+        expect(siblingRes.json().error.details.containerId).toBe(failingCtn.id);
+      }
+
+      // Control: the feasible recommended candidate still exports normally.
+      const feasibleStored = plans.find((p) => p.id === feasiblePlan.id)!;
+      const feasibleCtn = (feasibleStored.containers_json as SolvedContainer[])[0];
+      const okRes = await app.inject({
+        method: 'GET',
+        url: `/api/v1/plans/${feasiblePlan.id}/containers/${encodeURIComponent(feasibleCtn.id)}/steps.csv`,
+        headers: { authorization: `Bearer ${plannerToken}` },
+      });
+      expect(okRes.statusCode).toBe(200);
+      expect(okRes.payload).toContain('SmartPack 装柜作业指导书');
+    } finally {
+      await app.close();
+    }
+  }, 20_000);
+
   it('enforces plan hazmat isolation and no-merge strategy on repack, draft save and select (R3-P0-8)', async () => {
     const env = loadEnv({ NODE_ENV: 'test' });
     const { pool, orders, units, plans, readyOrder, aionItOrder } = createPlansTestPool(users);

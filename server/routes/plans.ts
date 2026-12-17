@@ -3,6 +3,7 @@ import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
 import {
   buildContainerStepsCsv,
+  getHardConstraintFailures,
   resolveOceanDestRuleForContainer,
   runPrecheck,
   validateUnitMove,
@@ -2247,6 +2248,32 @@ export function registerPlanRoutes(
         }
         if (ctn.placements.length === 0) {
           throw new AppHttpError(422, 'EMPTY_CONTAINER', '空集装箱无装载托盘，无法导出装柜作业步骤表');
+        }
+        // R4-P0-3: exclude candidates with hard-constraint failures from job output.
+        // Diagnostics stay on the stored plan; only effective (non-voided) containers gate export.
+        const failingContainers = getEffectiveOperationalContainers(plan.containers_json)
+          .map((container) => ({
+            container,
+            failures: getHardConstraintFailures(container.checks),
+          }))
+          .filter((entry) => entry.failures.length > 0);
+        if (failingContainers.length > 0) {
+          const primary =
+            failingContainers.find((entry) => entry.container.id === ctn.id) ?? failingContainers[0];
+          const detail = primary.failures
+            .map((f) => `${f.label}(${f.actualText}，要求 ${f.thresholdText})`)
+            .join('；');
+          throw new AppHttpError(
+            422,
+            'HARD_CONSTRAINT_FAILED',
+            `第 ${primary.container.containerSeq} 柜（${primary.container.containerCode}）未通过硬约束校验：${detail}`,
+            {
+              containerId: primary.container.id,
+              containerSeq: primary.container.containerSeq,
+              containerCode: primary.container.containerCode,
+              failures: primary.failures,
+            },
+          );
         }
         return buildContainerStepsCsv(ctn, plan.order_nos, lang);
       });

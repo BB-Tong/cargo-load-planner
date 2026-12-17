@@ -1334,4 +1334,129 @@ describe('support-aware construction sequencing (R3-P0-5b)', () => {
       }
     }
   });
+
+  it('excludes FLOOR_LOAD hard-fail candidates from recommendation and reports no feasible plan (R4-P0-3)', () => {
+    const c20 = SEED_CONTAINERS.find((c) => c.code === '20GP')!;
+    const makeOrder = (id: string): KdOrder => ({
+      id,
+      orderNo: id,
+      orderBatchNo: `OB-${id}`,
+      prodBatchNo: `PB-${id}`,
+      shipBatchNo: `SB-${id}`,
+      brandCode: 'GAC_AION',
+      kdMode: 'SKD',
+      destCountry: 'KH',
+      destCountryName: '柬埔寨',
+      shippingLine: 'COSCO',
+      vehicleModel: 'AION Y',
+      setQty: 1,
+      etdDate: '2026-12-30',
+      planStatus: 'CANDIDATE',
+      version: 1,
+    });
+    const makeUnit = (
+      id: string,
+      order: KdOrder,
+      overrides: Partial<LoadingUnit> = {},
+    ): LoadingUnit => ({
+      id,
+      orderId: order.id,
+      orderNo: order.orderNo,
+      unitCode: `PLT-${id}`,
+      unitName: id,
+      partSummary: id,
+      lengthMm: 1000,
+      widthMm: 1000,
+      heightMm: 1000,
+      grossWeightKg: 500,
+      bearingLevel: 'A',
+      bearingSource: 'MANUAL',
+      allowYaw90: false,
+      allowSideLying: false,
+      maxLoadOnTopKg: 0,
+      loadPriority: 1,
+      isHazmat: false,
+      isIrregular: false,
+      planStatus: 'UNPLANNED',
+      ...overrides,
+    });
+
+    // All three candidates place every pallet (unplacedCount = 0) but breach the 20GP
+    // floor load limit (4800 kg/m > 4500 kg/m): none may be recommended, diagnostics remain.
+    const orderAllFail = makeOrder('ord-floor-all-fail');
+    const heavyUnit = makeUnit('u-heavy', orderAllFail, { grossWeightKg: 4800 });
+    const allFailPlans = solveBatch3Candidates({
+      taskNo: 'TSK-FLOOR-ALL-FAIL',
+      orders: [orderAllFail],
+      units: [heavyUnit],
+      containers: [c20],
+      strategy: DEFAULT_STRATEGY,
+      rule: SEED_LOADING_RULE,
+      repack: SEED_REPACK_CONFIG,
+      destRules: SEED_OCEAN_RULES,
+    });
+    expect(allFailPlans).toHaveLength(3);
+    for (const plan of allFailPlans) {
+      expect(plan.unplacedCount).toBe(0);
+      expect(plan.containers.length).toBeGreaterThan(0);
+      expect(
+        plan.containers.flatMap((ctn) => getHardConstraintFailures(ctn.checks).map((i) => i.code)),
+      ).toContain('FLOOR_LOAD');
+      expect(plan.isRecommended).toBe(false);
+      expect(
+        plan.ruleHits.some(
+          (h) => h.stepNo === 10 && h.action.includes('硬约束失败，不参与推荐'),
+        ),
+      ).toBe(true);
+      expect(
+        plan.ruleHits.some(
+          (h) => h.stepNo === 10 && h.action.includes('无可行方案') && h.action.includes('FLOOR_LOAD'),
+        ),
+      ).toBe(true);
+    }
+
+    // Mixed outcome: MIN_TEU tail-downgrades to a 20GP whose floor limit fails, while the two
+    // 40HQ candidates stay feasible; only a feasible candidate may be recommended.
+    const c40 = SEED_CONTAINERS.find((c) => c.code === '40HQ')!;
+    const lowFloor20 = { ...c20, unitLengthLoadKgPerM: 3000 };
+    const orderMixed = makeOrder('ord-floor-mixed');
+    const unitsMixed = [
+      makeUnit('u-mix-1', orderMixed, { grossWeightKg: 1600 }),
+      makeUnit('u-mix-2', orderMixed, { grossWeightKg: 1600 }),
+    ];
+    const mixedPlans = solveBatch3Candidates({
+      taskNo: 'TSK-FLOOR-MIXED',
+      orders: [orderMixed],
+      units: unitsMixed,
+      containers: [c40, lowFloor20],
+      strategy: { ...DEFAULT_STRATEGY, allowTailDowngrade: false },
+      rule: SEED_LOADING_RULE,
+      repack: SEED_REPACK_CONFIG,
+      destRules: SEED_OCEAN_RULES,
+    });
+    expect(mixedPlans).toHaveLength(3);
+    for (const plan of mixedPlans) expect(plan.unplacedCount).toBe(0);
+    const minTeuPlan = mixedPlans.find((p) => p.strategyCode === 'MIN_TEU')!;
+    expect(minTeuPlan.containers.every((ctn) => ctn.containerCode === '20GP')).toBe(true);
+    expect(
+      minTeuPlan.containers.flatMap((ctn) => getHardConstraintFailures(ctn.checks).map((i) => i.code)),
+    ).toContain('FLOOR_LOAD');
+    expect(minTeuPlan.isRecommended).toBe(false);
+    expect(
+      minTeuPlan.ruleHits.some(
+        (h) => h.stepNo === 10 && h.action.includes('硬约束失败，不参与推荐'),
+      ),
+    ).toBe(true);
+    expect(minTeuPlan.ruleHits.some((h) => h.action.includes('无可行方案'))).toBe(false);
+
+    const recommended = mixedPlans.filter((p) => p.isRecommended);
+    expect(recommended).toHaveLength(1);
+    expect(recommended[0].strategyCode).not.toBe('MIN_TEU');
+    expect(
+      recommended[0].containers.flatMap((ctn) =>
+        getHardConstraintFailures(ctn.checks).map((i) => i.code),
+      ),
+    ).toHaveLength(0);
+    expect(recommended[0].ruleHits.some((h) => h.stepNo === 10 && h.result === 'OK')).toBe(true);
+  });
 });

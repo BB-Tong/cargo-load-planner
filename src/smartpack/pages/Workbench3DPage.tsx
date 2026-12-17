@@ -18,6 +18,7 @@ import {
   X,
 } from 'lucide-react';
 import { useEffect, useState } from 'react';
+import { useI18n, type MessageKey } from '../../i18n';
 import { Button } from '../../ui/common/Button';
 import { Card } from '../../ui/common/Card';
 import { SegmentedControl } from '../../ui/common/fields';
@@ -26,7 +27,7 @@ import { PlanVersionsModal } from '../components/PlanVersionsModal';
 import { SmartPackViewport } from '../components/SmartPackViewport';
 import { exportContainerStepsCsv } from '../csvDownload';
 import { loadDraftFromSession } from '../draftRecovery';
-import { sequencePlacementsWithSteps, validateUnitMove } from '../engine';
+import { getHardConstraintFailures, sequencePlacementsWithSteps, validateUnitMove } from '../engine';
 import {
   getEffectiveOperationalContainers,
   isEffectiveOperationalContainer,
@@ -60,7 +61,43 @@ export function sequencedContainerPlacements(
   return sequencePlacementsWithSteps(placements);
 }
 
+export interface PlanHardConstraintBlocker {
+  containerId: string;
+  containerSeq: number;
+  containerCode: string;
+  failures: SolvedContainer['checks']['items'];
+}
+
+/**
+ * Hard-constraint blockers for a candidate plan (R4-P0-3). A candidate with any
+ * hard-constraint failure (e.g. FLOOR_LOAD=FAIL) is excluded from recommendation,
+ * printing and step CSV export; voided containers are ignored.
+ */
+export function getPlanHardConstraintBlockers(
+  containers: SolvedContainer[],
+): PlanHardConstraintBlocker[] {
+  return getEffectiveOperationalContainers(containers)
+    .map((container) => ({
+      containerId: container.id,
+      containerSeq: container.containerSeq,
+      containerCode: container.containerCode,
+      failures: getHardConstraintFailures(container.checks),
+    }))
+    .filter((entry) => entry.failures.length > 0);
+}
+
+const HARD_CHECK_LABEL_KEYS: Record<string, MessageKey> = {
+  VGM: 'sp.check.VGM',
+  PAYLOAD: 'sp.check.PAYLOAD',
+  FLOOR_LOAD: 'sp.check.FLOOR_LOAD',
+  COG_ECCENTRIC: 'sp.check.COG_ECCENTRIC',
+  CO_LOAD: 'sp.check.CO_LOAD',
+  HAZMAT: 'sp.check.HAZMAT',
+  AXLE: 'sp.check.AXLE',
+};
+
 export function Workbench3DPage() {
+  const { t } = useI18n();
   const {
     activeRole,
     currentUserId,
@@ -174,6 +211,33 @@ export function Workbench3DPage() {
     currentPlan.planStatus === 'VOIDED';
   const canEditPlan = canWriteRole && !isLockedStatus;
   const effectiveContainers = getEffectiveOperationalContainers(matchedDraft.containers);
+  const planHardBlockers = getPlanHardConstraintBlockers(effectiveContainers);
+  const jobOutputBlocked = planHardBlockers.length > 0;
+  const blockerReasons = planHardBlockers
+    .map((b) =>
+      t('sp.workbench.blockerItem', {
+        seq: b.containerSeq,
+        containerCode: b.containerCode,
+        reasons: b.failures
+          .map(
+            (f) =>
+              `${t(HARD_CHECK_LABEL_KEYS[f.code] ?? 'sp.check.UNKNOWN')}(${f.actualText} / ${f.thresholdText})`,
+          )
+          .join('、'),
+      }),
+    )
+    .join('；');
+  const hasRecommendedCandidate = displayPlans.some(
+    (p) =>
+      p.isRecommended &&
+      p.unplacedCount === 0 &&
+      getPlanHardConstraintBlockers(
+        p.id === currentPlan.id ? matchedDraft.containers : p.containers,
+      ).length === 0,
+  );
+  const noFeasibleDiagnostics = currentPlan.ruleHits
+    .filter((h) => h.stepNo === 10 && h.action.startsWith('无可行方案：'))
+    .map((h) => h.action);
   const currentVersionNo = currentPlan.currentVersionNo ?? 1;
   const activeConflict =
     planConflictBanner && planConflictBanner.planId === currentPlan.id ? planConflictBanner : null;
@@ -205,6 +269,10 @@ export function Workbench3DPage() {
 
   const handleExportSteps = () => {
     if (!activeCtn || !isEffectiveOperationalContainer(activeCtn)) return;
+    if (jobOutputBlocked) {
+      showToast(t('sp.toast.jobOutputBlocked', { reasons: blockerReasons }), 'err');
+      return;
+    }
     if (matchedDraft.dirty) {
       exportContainerStepsCsv(activeCtn, currentPlan.orderNos);
       showToast('当前草稿尚未保存至服务端，已按本地 3D 草稿导出步骤卡', 'warn');
@@ -336,10 +404,30 @@ export function Workbench3DPage() {
           )}
           {activeCtn && (
             <>
-              <Button size="sm" variant="secondary" icon={<Download className="h-3.5 w-3.5" />} onClick={handleExportSteps}>
+              <Button
+                size="sm"
+                variant="secondary"
+                icon={<Download className="h-3.5 w-3.5" />}
+                disabled={jobOutputBlocked}
+                title={jobOutputBlocked ? blockerReasons : undefined}
+                onClick={handleExportSteps}
+              >
                 导出步骤卡
               </Button>
-              <Button size="sm" variant="secondary" icon={<Printer className="h-3.5 w-3.5" />} onClick={() => setPrintCtn(activeCtn)}>
+              <Button
+                size="sm"
+                variant="secondary"
+                icon={<Printer className="h-3.5 w-3.5" />}
+                disabled={jobOutputBlocked}
+                title={jobOutputBlocked ? blockerReasons : undefined}
+                onClick={() => {
+                  if (jobOutputBlocked) {
+                    showToast(t('sp.toast.jobOutputBlocked', { reasons: blockerReasons }), 'err');
+                    return;
+                  }
+                  setPrintCtn(activeCtn);
+                }}
+              >
                 打印施工图
               </Button>
             </>
@@ -402,6 +490,23 @@ export function Workbench3DPage() {
             >
               恢复本地草稿
             </Button>
+          </div>
+        </div>
+      )}
+
+      {/* Hard-constraint failure / no-feasible-plan Banner (R4-P0-3) */}
+      {(jobOutputBlocked || !hasRecommendedCandidate) && (
+        <div className="flex items-start gap-2 rounded-xl border border-bad/40 bg-bad-soft px-4 py-2.5 text-xs text-bad">
+          <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
+          <div className="space-y-1">
+            <div className="font-medium">
+              {!hasRecommendedCandidate
+                ? t('sp.workbench.noFeasiblePlanBanner')
+                : t('sp.workbench.hardFailBanner', { reasons: blockerReasons })}
+            </div>
+            {!hasRecommendedCandidate && (blockerReasons || noFeasibleDiagnostics[0]) && (
+              <div>{blockerReasons || noFeasibleDiagnostics[0]}</div>
+            )}
           </div>
         </div>
       )}
@@ -972,7 +1077,7 @@ export function Workbench3DPage() {
       )}
 
       {/* Modal 4: Printable Instructions */}
-      {activePrintCtn && (
+      {activePrintCtn && !jobOutputBlocked && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4">
           <Card className="w-full max-w-4xl p-6">
             <div className="flex items-center justify-between border-b border-line pb-3">
