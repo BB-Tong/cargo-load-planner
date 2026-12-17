@@ -25,15 +25,17 @@ import { SegmentedControl } from '../../ui/common/fields';
 import { plansApi } from '../api/client';
 import { PlanVersionsModal } from '../components/PlanVersionsModal';
 import { SmartPackViewport } from '../components/SmartPackViewport';
-import { exportContainerStepsCsv } from '../csvDownload';
 import { loadDraftFromSession } from '../draftRecovery';
 import {
   SUPPORT_CONTACT_TOL_MM,
   SUPPORT_FLOOR_TOL_MM,
   SUPPORT_MIN_OVERLAP_MM2,
+  buildContainerStepsCsv,
   getHardConstraintFailures,
+  qualifyPlanInputsAgainstCurrentMaster,
   sequencePlacementsWithSteps,
   validateUnitMove,
+  type PlanContainerValidationContext,
 } from '../engine';
 import {
   getEffectiveOperationalContainers,
@@ -42,11 +44,8 @@ import {
 } from '../operationalContainers';
 import { isSelectBlockedByUnsavedDraft, useSmartPackStore, type Editor3DDraft } from '../store';
 import type {
-  ContainerTypeSpec,
   LoadingPlanCandidate,
-  LoadingRuleConfig,
   LoadingUnit,
-  RepackConfig,
   SolvedContainer,
 } from '../types';
 
@@ -80,13 +79,6 @@ export interface PlanHardConstraintBlocker {
   containerSeq: number;
   containerCode: string;
   failures: SolvedContainer['checks']['items'];
-}
-
-export interface PlanContainerValidationContext {
-  containerSpecs: ContainerTypeSpec[];
-  loadingRule: LoadingRuleConfig;
-  repackConfig: RepackConfig;
-  strategySnapshot?: LoadingPlanCandidate['strategySnapshot'];
 }
 
 const PHYSICAL_VALIDATION_CODE = 'PHYSICAL_VALIDATION';
@@ -187,10 +179,22 @@ export function getContainerPhysicalFailures(
 export function getPlanHardConstraintBlockers(
   containers: SolvedContainer[],
   context?: PlanContainerValidationContext,
+  options: { includeCurrentInputs?: boolean } = {},
 ): PlanHardConstraintBlocker[] {
-  return getEffectiveOperationalContainers(containers)
+  const effective = getEffectiveOperationalContainers(containers);
+  const includeCurrentInputs = options.includeCurrentInputs ?? Boolean(context);
+  const inputQualification =
+    context && includeCurrentInputs
+      ? qualifyPlanInputsAgainstCurrentMaster({ containers: effective, context })
+      : null;
+  const inputFailuresByContainer = new Map(
+    (inputQualification?.blockers ?? []).map((blocker) => [blocker.containerId, blocker.failures]),
+  );
+  return effective
     .map((container) => {
-      const hard = getHardConstraintFailures(container.checks);
+      const hard = inputQualification
+        ? inputFailuresByContainer.get(container.id) ?? []
+        : getHardConstraintFailures(container.checks);
       const physical = getContainerPhysicalFailures(container, context);
       const failures = [...hard, ...physical];
       return {
@@ -239,13 +243,19 @@ export function getPlanJobOutputQualification(params: {
   units?: Array<Pick<LoadingUnit, 'currentPlanId'>>;
 }): PlanJobOutputQualification {
   const effectiveContainers = getEffectiveOperationalContainers(params.containers);
-  const blockers = getPlanHardConstraintBlockers(effectiveContainers, params.context);
   const operationalSelected =
     params.operationalSelected ??
     isOperationalSelectedPlan(
       { id: params.plan.id ?? '', planStatus: params.plan.planStatus },
       params.units ?? [],
     );
+  // R6-P0-1: unselected candidates must be re-evaluated against current master inputs so a
+  // stale snapshot (rule notes/thresholds) or a current hard-constraint failure (FLOOR_LOAD
+  // after lowering the spec limit) blocks print and step-card output. Selected operational
+  // plans keep using their stored snapshot.
+  const blockers = getPlanHardConstraintBlockers(effectiveContainers, params.context, {
+    includeCurrentInputs: !operationalSelected,
+  });
   const placed = new Set(
     effectiveContainers.flatMap((container) =>
       container.placements.map((placement) => placement.unitId),
@@ -312,6 +322,8 @@ export function Workbench3DPage() {
     containers,
     loadingRule,
     repackConfig,
+    oceanRules,
+    orders,
     editorDraft,
     planVersions,
     loadingVersions,
@@ -425,6 +437,10 @@ export function Workbench3DPage() {
     loadingRule,
     repackConfig,
     strategySnapshot: currentPlan.strategySnapshot,
+    oceanRules,
+    orders,
+    fallbackDestCountry: currentPlan.destCountry,
+    weightedLoadPct: currentPlan.weightedLoadPct,
   };
   const planQualification = getPlanJobOutputQualification({
     plan: currentPlan,
@@ -463,6 +479,10 @@ export function Workbench3DPage() {
         loadingRule,
         repackConfig,
         strategySnapshot: p.strategySnapshot ?? currentPlan.strategySnapshot,
+        oceanRules,
+        orders,
+        fallbackDestCountry: p.destCountry,
+        weightedLoadPct: p.weightedLoadPct,
       },
       operationalSelected: isOperationalSelectedPlan(p, units),
     }).blocked;
@@ -510,8 +530,19 @@ export function Workbench3DPage() {
       return;
     }
     if (matchedDraft.dirty) {
-      exportContainerStepsCsv(activeCtn, currentPlan.orderNos);
-      showToast('当前草稿尚未保存至服务端，已按本地 3D 草稿导出步骤卡', 'warn');
+      // R6-P0-1: unsaved 3D drafts are offline previews only and must carry an explicit
+      // draft marker rather than masquerade as a formal construction instruction.
+      const { filename, content } = buildContainerStepsCsv(activeCtn, currentPlan.orderNos, 'zh', {
+        draftPreview: true,
+      });
+      const blob = new Blob([content], { type: 'text/csv;charset=utf-8;' });
+      const url = URL.createObjectURL(blob);
+      const draftLink = document.createElement('a');
+      draftLink.href = url;
+      draftLink.download = filename;
+      draftLink.click();
+      URL.revokeObjectURL(url);
+      showToast('当前草稿尚未保存至服务端，已导出带「草稿预览」标识的本地步骤卡（非正式施工指令）', 'warn');
       return;
     }
     const link = document.createElement('a');
@@ -1349,7 +1380,9 @@ export function Workbench3DPage() {
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4">
           <Card className="w-full max-w-4xl p-6">
             <div className="flex items-center justify-between border-b border-line pb-3">
-              <h3 className="text-base font-semibold text-ink">SmartPack 现场装箱作业指导书（打印预览）</h3>
+              <h3 className="text-base font-semibold text-ink">
+                SmartPack 现场装箱作业指导书{matchedDraft.dirty ? '（草稿预览）' : '（打印预览）'}
+              </h3>
               <div className="flex items-center gap-2">
                 <Button size="sm" variant="primary" icon={<Printer className="h-3.5 w-3.5" />} onClick={() => window.print()}>
                   打印 / 导出 PDF
@@ -1359,6 +1392,11 @@ export function Workbench3DPage() {
                 </button>
               </div>
             </div>
+            {matchedDraft.dirty && (
+              <div className="mt-3 rounded-lg border border-warn/40 bg-warn-soft px-3 py-2 text-[11px] font-medium text-warn">
+                草稿预览：当前布局来自尚未保存至服务端的本地 3D 草稿，仅供核对预览，不作为现场正式施工指令；请先保存修改并选定方案后再输出正式施工单。
+              </div>
+            )}
             <div className="mt-4 max-h-[70vh] space-y-4 overflow-y-auto text-xs">
               <div className="grid grid-cols-4 gap-3 rounded-lg border border-line bg-canvas p-3">
                 <div>虚拟柜号：<b>{activePrintCtn.virtualCtnNo ?? `草稿#${activePrintCtn.containerSeq}`}</b></div>

@@ -1460,3 +1460,56 @@ describe('support-aware construction sequencing (R3-P0-5b)', () => {
     expect(recommended[0].ruleHits.some((h) => h.stepNo === 10 && h.result === 'OK')).toBe(true);
   });
 });
+
+describe('draft-preview CSV labelling (R6-P0-1)', () => {
+  it('marks offline draft step CSVs as draft previews in both languages', () => {
+    const c20 = SEED_CONTAINERS.find((container) => container.code === '20GP')!;
+    const placement: Placement3D = {
+      unitId: 'u-draft-csv',
+      unitCode: 'PLT-DRAFT',
+      unitName: 'Draft Pallet',
+      partSummary: 'Part',
+      orderId: 'ord-draft',
+      orderNo: 'ORD-DRAFT',
+      loadStepNo: 1,
+      posXMm: 100,
+      posYMm: 0,
+      posZMm: 0,
+      sizeXMm: 1000,
+      sizeYMm: 1000,
+      sizeZMm: 800,
+      rotated90: false,
+      layerNo: 1,
+      grossWeightKg: 300,
+      bearingLevel: 'A',
+      isHazmat: false,
+    };
+    const evalRes = evaluateContainer([placement], c20, SEED_LOADING_RULE, SEED_REPACK_CONFIG);
+    const container: SolvedContainer = {
+      id: 'ctn-draft-csv',
+      planId: 'plan-draft',
+      orderId: 'ord-draft',
+      orderNo: 'ORD-DRAFT',
+      virtualCtnNo: null,
+      containerSeq: 1,
+      containerCode: '20GP',
+      status: 'WAIT_OP',
+      unitCount: 1,
+      placements: [placement],
+      ...evalRes,
+    };
+
+    const zhDraft = buildContainerStepsCsv(container, ['ORD-DRAFT'], 'zh', { draftPreview: true });
+    expect(zhDraft.filename).toContain('草稿预览');
+    expect(zhDraft.content).toContain('草稿预览');
+    expect(zhDraft.content).toContain('不作为现场正式施工指令');
+    const enDraft = buildContainerStepsCsv(container, ['ORD-DRAFT'], 'en', { draftPreview: true });
+    expect(enDraft.filename).toContain('Draft_Preview');
+    expect(enDraft.content).toContain('DRAFT PREVIEW');
+    expect(enDraft.content).toContain('not a formal construction instruction');
+
+    const formal = buildContainerStepsCsv(container, ['ORD-DRAFT'], 'zh');
+    expect(formal.filename).not.toContain('草稿预览');
+    expect(formal.content).not.toContain('草稿预览');
+  });
+});

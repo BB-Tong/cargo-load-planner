@@ -3,10 +3,11 @@ import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
 import {
   buildContainerStepsCsv,
-  evaluateContainer,
   getHardConstraintFailures,
+  qualifyPlanInputsAgainstCurrentMaster,
   resolveOceanDestRuleForContainer,
   runPrecheck,
+  STALE_PLAN_INPUTS_CODE,
   validateUnitMove,
 } from '../../src/smartpack/engine';
 import {
@@ -485,19 +486,13 @@ function assertParticipatingUnitsUnchanged(
   }
 }
 
-function ruleSignature(checks: SolvedContainer['checks'] | undefined): string {
-  const items = Array.isArray(checks?.items) ? checks!.items : [];
-  return canonicalJson({
-    vgmLimitKg: checks?.vgmLimitKg ?? null,
-    items: items.map((item) => ({ code: item.code, thresholdText: item.thresholdText })),
-  });
-}
-
 /**
- * R5-P0-4: block step-CSV export for an unselected candidate whose stored snapshot no
- * longer matches current pallet rows or the applicable route / loading-rule inputs.
- * Selected (or operational partially voided) plans keep operating from their selected
- * snapshot and skip this guard before reaching this helper.
+ * R5-P0-4 / R6-P0-1: block step-CSV export for an unselected candidate whose stored
+ * snapshot no longer matches current pallet rows or the applicable route / loading-rule
+ * inputs (including dynamic bracing notes from `voidBraceWarnMm` / route wood notice,
+ * check statuses and the current hard-constraint verdict such as FLOOR_LOAD after a
+ * container limit change). Selected (or operational partially voided) plans keep
+ * operating from their selected snapshot and skip this guard before reaching this helper.
  */
 function assertCandidateInputsFresh(params: {
   plan: PlanRow;
@@ -568,32 +563,47 @@ function assertCandidateInputsFresh(params: {
         );
       }
     }
+  }
 
-    const destRule = resolveOceanDestRuleForContainer({
-      containerCode: ctn.containerCode,
-      destRules: params.master.oceanRules,
+  // R6-P0-1: consume the same pure qualification used by browser print / local step-card
+  // output. It re-evaluates each effective container with current master inputs and flags
+  // both snapshot drift (brace notes, thresholds, statuses) and current hard failures.
+  const inputQualification = qualifyPlanInputsAgainstCurrentMaster({
+    containers: effectiveContainers,
+    context: {
+      containerSpecs: params.master.containerSpecs,
+      loadingRule: params.master.loadingRule,
+      repackConfig: params.master.repackConfig,
+      strategySnapshot: params.plan.strategy_snapshot_json,
+      oceanRules: params.master.oceanRules,
       orders: params.orders,
-      placements: ctn.placements,
-      fallbackOrderId: ctn.orderId,
       fallbackDestCountry: params.plan.dest_country,
-    });
-    const currentEval = evaluateContainer(
-      ctn.placements,
-      spec,
-      params.master.loadingRule,
-      params.master.repackConfig,
-      destRule,
-      params.plan.weighted_load_pct,
-      params.plan.strategy_snapshot_json,
+      weightedLoadPct: params.plan.weighted_load_pct,
+    },
+  });
+  if (inputQualification.stale || inputQualification.blockers.length > 0) {
+    const blocker = inputQualification.blockers[0];
+    const staleFailures = blocker.failures.filter((f) => f.code === STALE_PLAN_INPUTS_CODE);
+    const currentHardFailures = blocker.failures.filter((f) => f.code !== STALE_PLAN_INPUTS_CODE);
+    const details = [
+      ...staleFailures.map((f) => f.actualText),
+      ...currentHardFailures.map(
+        (f) => `${f.code}(${f.actualText}，要求 ${f.thresholdText})`,
+      ),
+    ].join('；');
+    throw new AppHttpError(
+      409,
+      'STALE_PLAN_INPUTS',
+      `方案输入已过期：第 ${blocker.containerSeq} 柜适用的航线或装柜规则已变更${details ? `（${details}）` : ''}，请重新算柜后再导出作业步骤表`,
+      {
+        containerId: blocker.containerId,
+        containerSeq: blocker.containerSeq,
+        containerCode: blocker.containerCode,
+        stale: staleFailures.length > 0,
+        staleReasons: staleFailures.map((f) => f.actualText),
+        currentHardFailures,
+      },
     );
-    if (ruleSignature(currentEval.checks) !== ruleSignature(ctn.checks)) {
-      throw new AppHttpError(
-        409,
-        'STALE_PLAN_INPUTS',
-        `方案输入已过期：第 ${ctn.containerSeq} 柜适用的航线或装柜规则已变更，请重新算柜后再导出作业步骤表`,
-        { containerId: ctn.id, containerSeq: ctn.containerSeq },
-      );
-    }
   }
 }
 
@@ -2547,17 +2557,9 @@ export function registerPlanRoutes(
           loadOrdersForPlan(client, auth.organizationId, plan.order_ids),
           loadUnitsForOrders(client, auth.organizationId, plan.order_ids),
         ]);
-        // R5-P0-4: unselected candidates whose pallet rows or route/rule inputs changed
-        // after the snapshot was produced must not emit construction instructions. A
-        // selected / operational partially-voided plan keeps operating from its snapshot.
-        if (!operationalSelected) {
-          assertCandidateInputsFresh({
-            plan,
-            units: planUnits,
-            master,
-            orders: planOrders,
-          });
-        }
+        // R5-P0-2: per-pallet physical validation and participating-pallet completeness.
+        // Run before the candidate freshness guard so a dangling pallet or unplaced unit
+        // keeps its dedicated physical/unplaced error code.
         qualifyContainerJobOutput({
           containers: plan.containers_json,
           planId: plan.id,
@@ -2573,6 +2575,17 @@ export function registerPlanRoutes(
           orders: planOrders,
           fallbackDestCountry: plan.dest_country,
         });
+        // R5-P0-4 / R6-P0-1: unselected candidates whose pallet rows or route/rule inputs
+        // changed after the snapshot was produced must not emit construction instructions.
+        // A selected / operational partially-voided plan keeps operating from its snapshot.
+        if (!operationalSelected) {
+          assertCandidateInputsFresh({
+            plan,
+            units: planUnits,
+            master,
+            orders: planOrders,
+          });
+        }
         return buildContainerStepsCsv(ctn, plan.order_nos, lang);
       });
 

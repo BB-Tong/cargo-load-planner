@@ -15,6 +15,7 @@ import type {
   BearingLevel,
   ContainerCheckReport,
   LoadingPlanCandidate,
+  OceanDestRule,
   Placement3D,
   SolvedContainer,
 } from './types';
@@ -285,5 +286,143 @@ describe('job output qualification blocks dangling and unplaced pallets (R5-P0-2
     });
     expect(draftRemoved.blocked).toBe(true);
     expect(draftRemoved.unplacedUnitIds).toEqual(['p1']);
+  });
+});
+
+describe('candidate input freshness and current hard constraints (R6-P0-1)', () => {
+  const baseContext = {
+    containerSpecs: SEED_CONTAINERS,
+    loadingRule: SEED_LOADING_RULE,
+    repackConfig: SEED_REPACK_CONFIG,
+    strategySnapshot: DEFAULT_STRATEGY,
+  };
+
+  it('blocks a candidate whose lowered container floor-load limit makes current FLOOR_LOAD FAIL', () => {
+    // 1,200 kg over a 1,000 mm footprint => 1,200 kg/m running floor load.
+    const placement = makePlacement('u-floor', 1200, {
+      unitCode: 'PLT-FLOOR',
+      posXMm: 100,
+      posYMm: 0,
+      posZMm: 0,
+      sizeXMm: 1000,
+      sizeYMm: 1000,
+      sizeZMm: 900,
+    });
+    const container = makeContainerWithPlacements('ctn-floor', [placement]);
+    expect(container.checks.items.find((item) => item.code === 'FLOOR_LOAD')?.status).toBe('PASS');
+
+    const loweredSpec = { ...c20, unitLengthLoadKgPerM: 1100 };
+    const loweredContext = {
+      ...baseContext,
+      containerSpecs: SEED_CONTAINERS.map((spec) => (spec.code === c20.code ? loweredSpec : spec)),
+    };
+    const qualification = getPlanJobOutputQualification({
+      plan: candidatePlan([container]),
+      containers: [container],
+      context: loweredContext,
+    });
+
+    expect(qualification.blocked).toBe(true);
+    const failures = qualification.blockers[0].failures;
+    expect(failures.some((f) => f.code === 'FLOOR_LOAD' && f.status === 'FAIL')).toBe(true);
+    expect(failures.some((f) => f.code === 'STALE_PLAN_INPUTS')).toBe(true);
+
+    // The same snapshot still passes when the current limit is unchanged.
+    expect(
+      getPlanJobOutputQualification({
+        plan: candidatePlan([container]),
+        containers: [container],
+        context: baseContext,
+      }).blocked,
+    ).toBe(false);
+  });
+
+  it('blocks a candidate when voidBraceWarnMm or route wood-notice rule hints change', () => {
+    const placement = makePlacement('u-brace', 100, {
+      unitCode: 'PLT-BRACE',
+      posXMm: 100,
+      posYMm: 0,
+      posZMm: 0,
+      sizeXMm: 5000,
+      sizeYMm: 1000,
+      sizeZMm: 800,
+    });
+    const destRule: OceanDestRule = {
+      id: 'or-test',
+      destCountry: 'TH',
+      destCountryName: '泰国',
+      shippingLine: 'COSCO',
+      containerCode: '*',
+      maxVgmOverrideKg: null,
+      maxCogEccentricMm: null,
+      allowCoLoad: true,
+      allowAboveRack: true,
+      ippcWoodNotice: '旧版木质包装提示',
+    };
+    const storedChecks = evaluateContainer(
+      [placement],
+      c20,
+      SEED_LOADING_RULE,
+      SEED_REPACK_CONFIG,
+      destRule,
+      undefined,
+      DEFAULT_STRATEGY,
+    ).checks;
+    const container: SolvedContainer = {
+      ...makeContainer('ctn-brace', 1, storedChecks),
+      placements: [placement],
+      unitCount: 1,
+      cargoWeightKg: 100,
+    };
+    const orders = [{ id: placement.orderId, destCountry: 'TH', shippingLine: 'COSCO' }];
+
+    // 1) Route wood packaging notice changed -> dynamic bracing notes differ.
+    const noticeQualification = getPlanJobOutputQualification({
+      plan: candidatePlan([container]),
+      containers: [container],
+      context: {
+        ...baseContext,
+        oceanRules: [{ ...destRule, ippcWoodNotice: '新版木质包装提示' }],
+        orders,
+        fallbackDestCountry: 'TH',
+      },
+    });
+    expect(noticeQualification.blocked).toBe(true);
+    expect(
+      noticeQualification.blockers[0].failures.some(
+        (f) => f.code === 'STALE_PLAN_INPUTS' && f.actualText.includes('加固与作业提示'),
+      ),
+    ).toBe(true);
+
+    // 2) voidBraceWarnMm raised above all gaps -> void/door bracing warnings disappear.
+    const braceChecks = evaluateContainer(
+      [placement],
+      c20,
+      SEED_LOADING_RULE,
+      SEED_REPACK_CONFIG,
+      undefined,
+      undefined,
+      DEFAULT_STRATEGY,
+    ).checks;
+    const braceContainer: SolvedContainer = {
+      ...makeContainer('ctn-brace-threshold', 1, braceChecks),
+      placements: [placement],
+      unitCount: 1,
+      cargoWeightKg: 100,
+    };
+    const braceQualification = getPlanJobOutputQualification({
+      plan: candidatePlan([braceContainer]),
+      containers: [braceContainer],
+      context: {
+        ...baseContext,
+        loadingRule: { ...SEED_LOADING_RULE, voidBraceWarnMm: 10000 },
+      },
+    });
+    expect(braceQualification.blocked).toBe(true);
+    expect(
+      braceQualification.blockers[0].failures.some(
+        (f) => f.code === 'STALE_PLAN_INPUTS' && f.actualText.includes('加固与作业提示'),
+      ),
+    ).toBe(true);
   });
 });

@@ -15,6 +15,7 @@ import type {
   OceanDestRule,
   SolvedContainer,
 } from '../../src/smartpack/types';
+import { evaluateContainer, resolveOceanDestRuleForContainer } from '../../src/smartpack/engine';
 import { buildApp } from '../app';
 import { signAccessToken, type AppRoleCode } from '../auth/jwt';
 import { loadEnv } from '../config/env';
@@ -3088,7 +3089,7 @@ describe('plans solver worker, 3D revalidation, versioning, rollback & RBAC', ()
 
   it('hardens steps.csv RFC-4180 escaping, formula neutralization, and ?lang=en round-trip (R2-P1-6)', async () => {
     const env = loadEnv({ NODE_ENV: 'test' });
-    const { pool, plans, orders: orderRows, units, readyOrder } = createPlansTestPool(users);
+    const { pool, plans, orders: orderRows, units, readyOrder, containerSpecs, loadingRule, oceanRules } = createPlansTestPool(users);
     const runner: PackingRunner = createWorkerPackingRunner();
     const app = await buildApp({ env, pool, logger: false, packingRunner: runner });
     try {
@@ -3117,7 +3118,7 @@ describe('plans solver worker, 3D revalidation, versioning, rollback & RBAC', ()
           partSummary: '-PART-1\n@TAG',
           orderId: readyOrder.id,
           orderNo: 'ORD, "SPECIAL"\n01',
-          posXMm: 120,
+          posXMm: 5200,
           posYMm: 80,
           posZMm: 0,
           grossWeightKg: 512.25,
@@ -3135,6 +3136,28 @@ describe('plans solver worker, 3D revalidation, versioning, rollback & RBAC', ()
       const csvOrder = orderRows.find((o) => o.id === readyOrder.id)!;
       csvOrder.order_no = 'ORD, "SPECIAL"\n01';
       csvUnit.order_no = 'ORD, "SPECIAL"\n01';
+      // Recompute the container snapshot after the synthetic placement edit so the
+      // R6-P0-1 freshness guard sees consistent rule outputs (braces, thresholds).
+      baseCtn.checks = evaluateContainer(
+        baseCtn.placements,
+        containerSpecs.find((s) => s.code === baseCtn.containerCode)!,
+        loadingRule,
+        SEED_REPACK_CONFIG,
+        resolveOceanDestRuleForContainer({
+          containerCode: baseCtn.containerCode,
+          destRules: oceanRules,
+          orders: orderRows.map((o) => ({
+            id: o.id,
+            destCountry: o.dest_country,
+            shippingLine: o.shipping_line,
+          })),
+          placements: baseCtn.placements,
+          fallbackOrderId: baseCtn.orderId,
+          fallbackDestCountry: String(storedPlan.dest_country),
+        }),
+        Number(storedPlan.weighted_load_pct),
+        storedPlan.strategy_snapshot_json as Parameters<typeof evaluateContainer>[6],
+      ).checks;
 
       const enCsvRes = await app.inject({
         method: 'GET',
@@ -3156,7 +3179,7 @@ describe('plans solver worker, 3D revalidation, versioning, rollback & RBAC', ()
       expect(parsedEn.data[4][3]).toBe('Crate, "Heavy"\nTop');
       expect(parsedEn.data[4][4]).toBe("'-PART-1\n@TAG");
       expect(parsedEn.data[4][5]).toBe('ORD, "SPECIAL"\n01');
-      expect(Number(parsedEn.data[4][6])).toBe(120);
+      expect(Number(parsedEn.data[4][6])).toBe(5200);
       expect(Number(parsedEn.data[4][7])).toBe(80);
       expect(Number(parsedEn.data[4][12])).toBe(512.25);
       expect(parsedEn.data[4][15]).toBe('\'=CMD("evil"), strap "A"\nverify');
@@ -3815,6 +3838,89 @@ describe('plans solver worker, 3D revalidation, versioning, rollback & RBAC', ()
       });
       expect(selectedStillOk.statusCode).toBe(200);
       expect(plans.find((p) => p.id === selectedPlan.id)?.plan_status).toBe('SELECTED');
+    } finally {
+      await app.close();
+    }
+  }, 20_000);
+
+  it('blocks candidate steps.csv after lowering the FLOOR_LOAD limit or changing bracing rule hints (R6-P0-1)', async () => {
+    const env = loadEnv({ NODE_ENV: 'test' });
+    const {
+      pool,
+      plans,
+      containerSpecs,
+      oceanRules,
+      loadingRule,
+      readyOrder,
+    } = createPlansTestPool(users);
+    const app = await buildApp({
+      env,
+      pool,
+      logger: false,
+      packingRunner: createWorkerPackingRunner(),
+    });
+    try {
+      const plannerToken = await signAccessToken(
+        { sub: plannerId, orgId, role: 'LOAD_PLANNER', username: 'planner_aion' },
+        env.JWT_SECRET,
+      );
+      const solveRes = await app.inject({
+        method: 'POST',
+        url: '/api/v1/plans/solve',
+        headers: { authorization: `Bearer ${plannerToken}` },
+        payload: { orderIds: [readyOrder.id], strategy: DEFAULT_STRATEGY },
+      });
+      expect(solveRes.statusCode).toBe(201);
+      const solvedPlans = solveRes.json().plans as LoadingPlanCandidate[];
+      const candidate =
+        solvedPlans.find((p) => p.containers[0]?.placements.length && p.unplacedCount === 0) ??
+        solvedPlans.find((p) => p.containers[0]?.placements.length)!;
+      expect(candidate).toBeDefined();
+      const storedPlan = plans.find((p) => p.id === candidate.id)!;
+      const ctn = (storedPlan.containers_json as SolvedContainer[])[0];
+      const stepsUrl = `/api/v1/plans/${candidate.id}/containers/${encodeURIComponent(ctn.id)}/steps.csv`;
+      const headers = { authorization: `Bearer ${plannerToken}` };
+
+      // Control: unchanged inputs export normally.
+      const okRes = await app.inject({ method: 'GET', url: stepsUrl, headers });
+      expect(okRes.statusCode).toBe(200);
+
+      // 1) Lower the container floor-load limit below the snapshot's peak load.
+      const spec = containerSpecs.find((s) => s.code === ctn.containerCode)!;
+      expect(spec).toBeDefined();
+      const originalLimit = spec.unitLengthLoadKgPerM;
+      spec.unitLengthLoadKgPerM = Math.max(1, Math.floor(ctn.checks.floorPeakKgPerM) - 1);
+      const floorRes = await app.inject({ method: 'GET', url: stepsUrl, headers });
+      expect(floorRes.statusCode).toBe(409);
+      expect(floorRes.json().error.code).toBe('STALE_PLAN_INPUTS');
+      expect(JSON.stringify(floorRes.json().error.details.currentHardFailures)).toContain('FLOOR_LOAD');
+      spec.unitLengthLoadKgPerM = originalLimit;
+
+      // 2) Route wood packaging notice change alters dynamic bracing/handling notes.
+      const originalNotices = oceanRules.map((rule) => rule.ippcWoodNotice);
+      for (const rule of oceanRules) rule.ippcWoodNotice = `${rule.ippcWoodNotice}（更新木质包装提示）`;
+      const noticeRes = await app.inject({ method: 'GET', url: stepsUrl, headers });
+      expect(noticeRes.statusCode).toBe(409);
+      expect(noticeRes.json().error.code).toBe('STALE_PLAN_INPUTS');
+      expect(JSON.stringify(noticeRes.json().error.details)).toContain('加固与作业提示');
+      oceanRules.forEach((rule, idx) => {
+        rule.ippcWoodNotice = originalNotices[idx];
+      });
+
+      // 3) voidBraceWarnMm change alters gap-bracing suggestions.
+      const originalVoidBraceWarnMm = loadingRule.voidBraceWarnMm;
+      const hasGapWarning = ctn.checks.braceSuggestions.some(
+        (suggestion) => suggestion.includes('空隙') || suggestion.includes('留白'),
+      );
+      loadingRule.voidBraceWarnMm = hasGapWarning ? 1_000_000 : 0;
+      const braceRes = await app.inject({ method: 'GET', url: stepsUrl, headers });
+      expect(braceRes.statusCode).toBe(409);
+      expect(braceRes.json().error.code).toBe('STALE_PLAN_INPUTS');
+      expect(JSON.stringify(braceRes.json().error.details)).toContain('加固与作业提示');
+      loadingRule.voidBraceWarnMm = originalVoidBraceWarnMm;
+
+      const restoredRes = await app.inject({ method: 'GET', url: stepsUrl, headers });
+      expect(restoredRes.statusCode).toBe(200);
     } finally {
       await app.close();
     }

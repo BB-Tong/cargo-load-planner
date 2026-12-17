@@ -1,3 +1,4 @@
+import { getEffectiveOperationalContainers } from './operationalContainers';
 import type {
   BearingLevel,
   ContainerCheckReport,
@@ -73,6 +74,207 @@ export const HARD_CONTAINER_CHECK_CODES = new Set([
   'HAZMAT',
   'AXLE',
 ]);
+
+/** Synthetic blocker code for candidates whose stored snapshot no longer matches current inputs. */
+export const STALE_PLAN_INPUTS_CODE = 'STALE_PLAN_INPUTS';
+
+/**
+ * Context used to re-evaluate a plan container against the current master data
+ * (R6-P0-1). Shared by the browser print / local step-card qualification and the
+ * server-side candidate freshness guard so both consume the same evaluation inputs.
+ */
+export interface PlanContainerValidationContext {
+  containerSpecs: ContainerTypeSpec[];
+  loadingRule: LoadingRuleConfig;
+  repackConfig: RepackConfig;
+  strategySnapshot?: LoadingStrategy | null;
+  oceanRules?: OceanDestRule[];
+  orders?: Array<Pick<KdOrder, 'id' | 'destCountry' | 'shippingLine'>>;
+  fallbackDestCountry?: string;
+  weightedLoadPct?: number;
+}
+
+function canonicalSignatureJson(value: unknown): string {
+  if (value === undefined) return 'null';
+  if (value === null || typeof value !== 'object') return JSON.stringify(value);
+  if (Array.isArray(value)) return `[${value.map(canonicalSignatureJson).join(',')}]`;
+  const entries = Object.entries(value as Record<string, unknown>)
+    .filter(([, v]) => v !== undefined)
+    .sort(([a], [b]) => a.localeCompare(b));
+  return `{${entries.map(([k, v]) => `${JSON.stringify(k)}:${canonicalSignatureJson(v)}`).join(',')}}`;
+}
+
+// TAIL_DIFF depends on the cross-container average and is evaluated without it by the
+// offline 3D draft editor, so it is not part of the rule-input freshness signature.
+const FRESHNESS_IGNORED_CHECK_CODES = new Set(['TAIL_DIFF']);
+
+/**
+ * Canonical signature of the construction-output-relevant fields of a container check
+ * report: hard-constraint items (including status / actual / threshold) and the dynamic
+ * bracing & handling notes derived from `voidBraceWarnMm` and route wood-notice inputs.
+ */
+export function containerChecksFreshnessSignature(
+  checks: ContainerCheckReport | undefined,
+): string {
+  if (!checks) return canonicalSignatureJson(null);
+  const items = Array.isArray(checks.items) ? checks.items : [];
+  const braceSuggestions = Array.isArray(checks.braceSuggestions) ? checks.braceSuggestions : [];
+  return canonicalSignatureJson({
+    vgmLimitKg: checks.vgmLimitKg ?? null,
+    maxVoidGapMm: checks.maxVoidGapMm ?? null,
+    braceSuggestions,
+    items: items
+      .filter((item) => !FRESHNESS_IGNORED_CHECK_CODES.has(item.code))
+      .map((item) => ({
+        code: item.code,
+        label: item.label,
+        actualText: item.actualText,
+        thresholdText: item.thresholdText,
+        status: item.status,
+      })),
+  });
+}
+
+export type CurrentContainerEvaluation =
+  | { specFound: false }
+  | { specFound: true; checks: ContainerCheckReport; destRule?: OceanDestRule };
+
+/**
+ * Re-evaluate a container against the current master inputs (container spec, loading
+ * rule, repack config, ocean dest rule and strategy snapshot). Pure and Node-safe.
+ */
+export function evaluateContainerChecksWithCurrentInputs(
+  container: Pick<SolvedContainer, 'containerCode' | 'placements' | 'orderId'>,
+  context: PlanContainerValidationContext,
+): CurrentContainerEvaluation {
+  const spec = context.containerSpecs.find((s) => s.code === container.containerCode);
+  if (!spec) return { specFound: false };
+  const destRule = context.oceanRules
+    ? resolveOceanDestRuleForContainer({
+        containerCode: container.containerCode,
+        destRules: context.oceanRules,
+        orders: context.orders ?? [],
+        placements: container.placements,
+        fallbackOrderId: container.orderId,
+        fallbackDestCountry: context.fallbackDestCountry,
+      })
+    : undefined;
+  const evalRes = evaluateContainer(
+    container.placements,
+    spec,
+    context.loadingRule,
+    context.repackConfig,
+    destRule,
+    context.weightedLoadPct,
+    context.strategySnapshot ?? null,
+  );
+  return { specFound: true, checks: evalRes.checks, destRule };
+}
+
+export interface PlanInputBlocker {
+  containerId: string;
+  containerSeq: number;
+  containerCode: string;
+  failures: ContainerCheckReport['items'];
+  missingContainerSpec: boolean;
+}
+
+export interface PlanInputQualification {
+  stale: boolean;
+  blockers: PlanInputBlocker[];
+}
+
+function describeStaleDifference(
+  stored: ContainerCheckReport | undefined,
+  current: ContainerCheckReport,
+): string {
+  if (!stored) return '当前输入与方案快照不一致：缺少历史体检快照';
+  const differences: string[] = [];
+  if ((stored.vgmLimitKg ?? null) !== (current.vgmLimitKg ?? null)) differences.push('VGM');
+  if ((stored.maxVoidGapMm ?? null) !== (current.maxVoidGapMm ?? null)) differences.push('最大空隙');
+  const storedByCode = new Map(stored.items.map((item) => [item.code, item]));
+  for (const item of current.items) {
+    if (FRESHNESS_IGNORED_CHECK_CODES.has(item.code)) continue;
+    const prior = storedByCode.get(item.code);
+    if (
+      !prior ||
+      prior.label !== item.label ||
+      prior.actualText !== item.actualText ||
+      prior.thresholdText !== item.thresholdText ||
+      prior.status !== item.status
+    ) {
+      differences.push(item.code);
+    }
+  }
+  if (
+    canonicalSignatureJson(stored.braceSuggestions ?? []) !==
+    canonicalSignatureJson(current.braceSuggestions ?? [])
+  ) {
+    differences.push('加固与作业提示');
+  }
+  return `当前输入与方案快照不一致：${differences.length > 0 ? differences.join('、') : '规则输入'}`;
+}
+
+/**
+ * Single source of truth for candidate input-version / current hard-constraint
+ * qualification (R6-P0-1). Re-evaluates every effective container against current
+ * inputs, flags a stored snapshot mismatch (rule notes, thresholds, statuses) and
+ * surfaces current hard-constraint failures (e.g. FLOOR_LOAD after a lower spec limit).
+ * Selected operational plans are expected to skip this guard and use their snapshot.
+ */
+export function qualifyPlanInputsAgainstCurrentMaster(params: {
+  containers: SolvedContainer[];
+  context: PlanContainerValidationContext;
+}): PlanInputQualification {
+  const { context } = params;
+  const blockers: PlanInputBlocker[] = [];
+  for (const container of getEffectiveOperationalContainers(params.containers)) {
+    const evaluation = evaluateContainerChecksWithCurrentInputs(container, context);
+    if (!evaluation.specFound) {
+      blockers.push({
+        containerId: container.id,
+        containerSeq: container.containerSeq,
+        containerCode: container.containerCode,
+        missingContainerSpec: true,
+        failures: [
+          {
+            code: STALE_PLAN_INPUTS_CODE,
+            label: '柜型输入已过期',
+            actualText: `柜型 ${container.containerCode} 已不存在`,
+            thresholdText: '当前主数据柜型存在',
+            status: 'FAIL',
+          },
+        ],
+      });
+      continue;
+    }
+    const currentChecks = evaluation.checks;
+    const storedSignature = containerChecksFreshnessSignature(container.checks);
+    const currentSignature = containerChecksFreshnessSignature(currentChecks);
+    const stale = storedSignature !== currentSignature;
+    const failures: ContainerCheckReport['items'] = [];
+    if (stale) {
+      failures.push({
+        code: STALE_PLAN_INPUTS_CODE,
+        label: '方案输入已过期',
+        actualText: describeStaleDifference(container.checks, currentChecks),
+        thresholdText: '与当前规则输入一致',
+        status: 'FAIL',
+      });
+    }
+    failures.push(...getHardConstraintFailures(currentChecks));
+    if (failures.length > 0) {
+      blockers.push({
+        containerId: container.id,
+        containerSeq: container.containerSeq,
+        containerCode: container.containerCode,
+        missingContainerSpec: false,
+        failures,
+      });
+    }
+  }
+  return { stale: blockers.some((b) => b.missingContainerSpec || b.failures.some((f) => f.code === STALE_PLAN_INPUTS_CODE)), blockers };
+}
 
 /**
  * Compute exact peak running floor load (kg/m) over any continuous 1m window along container X.
@@ -1697,14 +1899,18 @@ export function buildContainerStepsCsv(
   container: SolvedContainer,
   orderNos: string[],
   locale: 'zh' | 'en' = 'zh',
+  options: { draftPreview?: boolean } = {},
 ): { filename: string; content: string } {
   const isEn = locale === 'en';
+  const draftPreview = Boolean(options.draftPreview);
   const lines: string[] = [];
   lines.push(
     encodeCsvRow(
       isEn
         ? [
-            'SmartPack Container Loading Guide',
+            draftPreview
+              ? 'SmartPack Container Loading Guide (DRAFT PREVIEW - NOT A CONSTRUCTION INSTRUCTION)'
+              : 'SmartPack Container Loading Guide',
             'Virtual Container:',
             container.virtualCtnNo ?? 'Unselected Draft',
             'Container Type:',
@@ -1713,7 +1919,9 @@ export function buildContainerStepsCsv(
             `${container.volumeLoadPct}%`,
           ]
         : [
-            'SmartPack 装柜作业指导书',
+            draftPreview
+              ? 'SmartPack 装柜作业指导书（草稿预览·非正式施工指令）'
+              : 'SmartPack 装柜作业指导书',
             '虚拟柜号:',
             container.virtualCtnNo ?? '未选定草稿',
             '柜型:',
@@ -1723,6 +1931,15 @@ export function buildContainerStepsCsv(
           ],
     ),
   );
+  if (draftPreview) {
+    lines.push(
+      encodeCsvRow([
+        isEn
+          ? 'Draft preview: unsaved local 3D draft, for review only; not a formal construction instruction'
+          : '草稿预览：本文件来自尚未保存至服务端的本地 3D 草稿，仅供核对预览，不作为现场正式施工指令',
+      ]),
+    );
+  }
   lines.push(
     encodeCsvRow(
       isEn
@@ -1853,8 +2070,8 @@ export function buildContainerStepsCsv(
 
   return {
     filename: isEn
-      ? `SmartPack_Loading_Steps_${container.virtualCtnNo ?? container.id}_${container.containerCode}.csv`
-      : `SmartPack_装柜步骤_${container.virtualCtnNo ?? container.id}_${container.containerCode}.csv`,
+      ? `SmartPack_${draftPreview ? 'Draft_Preview_' : ''}Loading_Steps_${container.virtualCtnNo ?? container.id}_${container.containerCode}.csv`
+      : `SmartPack_${draftPreview ? '草稿预览_' : ''}装柜步骤_${container.virtualCtnNo ?? container.id}_${container.containerCode}.csv`,
     content: '\ufeff' + lines.join('\n'),
   };
 }
