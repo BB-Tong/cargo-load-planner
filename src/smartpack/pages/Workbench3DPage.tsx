@@ -317,6 +317,7 @@ export function Workbench3DPage() {
     loadingVersions,
     planConflictBanner,
     savingDraft,
+    draftEditLock,
     setActivePlan,
     selectPlan,
     voidOrderPlans,
@@ -369,6 +370,11 @@ export function Workbench3DPage() {
     editorDraft,
   });
   const currentPlanId = currentPlan?.id ?? '';
+  const draftEditLocked = Boolean(
+    draftEditLock &&
+      (draftEditLock.planId === matchedDraft?.planId ||
+        draftEditLock.planId === currentPlan.id),
+  );
 
   useEffect(() => {
     if (scopeReady && currentPlanId && !matchedDraft) {
@@ -411,6 +417,8 @@ export function Workbench3DPage() {
     currentPlan.planStatus === 'PARTIAL_VOID' ||
     currentPlan.planStatus === 'VOIDED';
   const canEditPlan = canWriteRole && !isLockedStatus;
+  // R5-P0-3: while a select/save request is in flight for this plan, same-plan 3D edits are locked.
+  const canEditDraft = canEditPlan && !draftEditLocked;
   const effectiveContainers = getEffectiveOperationalContainers(matchedDraft.containers);
   const currentValidationContext: PlanContainerValidationContext = {
     containerSpecs: containers,
@@ -473,6 +481,10 @@ export function Workbench3DPage() {
       ? loadDraftFromSession(currentUserId, currentPlan.id)
       : null;
 
+  const pendingRecoveredDraftBlockingSelect = Boolean(recoveredDraft);
+  const selectBlockedByDraft =
+    isSelectBlockedByUnsavedDraft(matchedDraft) || pendingRecoveredDraftBlockingSelect;
+
   const activeCtn = resolveEffectiveActiveContainer(
     matchedDraft.containers,
     matchedDraft.activeContainerId,
@@ -511,7 +523,7 @@ export function Workbench3DPage() {
   };
 
   const handleRotateSelected = () => {
-    if (!canEditPlan || !activeCtn || !selectedPlacement) return;
+    if (!canEditDraft || !activeCtn || !selectedPlacement) return;
     const cand = {
       ...selectedPlacement,
       sizeXMm: selectedPlacement.sizeYMm,
@@ -622,15 +634,22 @@ export function Workbench3DPage() {
                   {t('sp.workbench.saveBeforeSelect')}
                 </span>
               )}
+              {pendingRecoveredDraftBlockingSelect && (
+                <span className="text-[11px] font-medium text-warn">
+                  {t('sp.toast.selectBlockedPendingDraft')}
+                </span>
+              )}
               <Button
                 size="sm"
                 variant="primary"
                 icon={<CheckCircle2 className="h-3.5 w-3.5" />}
-                disabled={savingDraft || isSelectBlockedByUnsavedDraft(matchedDraft)}
+                disabled={savingDraft || draftEditLocked || selectBlockedByDraft}
                 title={
                   isSelectBlockedByUnsavedDraft(matchedDraft)
                     ? t('sp.toast.selectBlockedUnsavedDraft')
-                    : undefined
+                    : pendingRecoveredDraftBlockingSelect
+                      ? t('sp.toast.selectBlockedPendingDraft')
+                      : undefined
                 }
                 onClick={() => selectPlan(currentPlan.id)}
               >
@@ -778,7 +797,7 @@ export function Workbench3DPage() {
               size="sm"
               variant="secondary"
               icon={<RefreshCw className="h-3.5 w-3.5" />}
-              disabled={savingDraft}
+              disabled={savingDraft || draftEditLocked}
               onClick={repackDraftOrder}
               className="w-full"
             >
@@ -834,20 +853,24 @@ export function Workbench3DPage() {
             <>
               <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2 border-b border-line pb-2">
                 <div className="text-xs text-muted">
-                  {canEditPlan ? (
+                  {canEditDraft ? (
                     <>
                       拖拽调位（红框阻断）· 月台拖入 · <kbd className="rounded border border-line px-1 font-mono">R</kbd> 旋转 ·{' '}
                       <kbd className="rounded border border-line px-1 font-mono">Del</kbd> 移至月台
                     </>
                   ) : (
-                    <span>只读预览模式 · 可自由旋转/缩放视角并点击托盘核对步骤明细</span>
+                    <span>
+                      {draftEditLocked
+                        ? t('sp.workbench.draftEditLocked')
+                        : '只读预览模式 · 可自由旋转/缩放视角并点击托盘核对步骤明细'}
+                    </span>
                   )}
                 </div>
                 <div className="flex flex-wrap items-center gap-2 text-xs">
                   <div className="flex items-center gap-1">
                     <span className="text-muted">柜型</span>
                     <select
-                      disabled={!canEditPlan || savingDraft}
+                      disabled={!canEditDraft || savingDraft}
                       value={activeCtn.containerCode}
                       onChange={(e) => changeDraftContainerType(activeCtn.id, e.target.value)}
                       className="h-8 rounded-lg border border-line bg-card px-2 font-mono font-semibold text-ink disabled:cursor-not-allowed disabled:opacity-60"
@@ -865,7 +888,7 @@ export function Workbench3DPage() {
                         size="sm"
                         variant="secondary"
                         icon={<RefreshCw className="h-3.5 w-3.5" />}
-                        disabled={savingDraft}
+                        disabled={savingDraft || draftEditLocked}
                         onClick={() => repackDraftSingleContainer(activeCtn.id)}
                       >
                         单柜重算
@@ -874,7 +897,7 @@ export function Workbench3DPage() {
                         size="sm"
                         variant="primary"
                         icon={<Save className="h-3.5 w-3.5" />}
-                        disabled={savingDraft}
+                        disabled={savingDraft || draftEditLocked}
                         onClick={saveEditorDraft}
                       >
                         {savingDraft ? '保存中...' : '保存修改'}
@@ -885,7 +908,7 @@ export function Workbench3DPage() {
               </div>
 
               <SmartPackViewport
-                mode={canEditPlan ? 'edit' : 'preview'}
+                mode={canEditDraft ? 'edit' : 'preview'}
                 kdMode={true}
                 plan={currentPlan}
                 containers={effectiveContainers}
@@ -919,7 +942,7 @@ export function Workbench3DPage() {
                 </div>
                 {canEditPlan && (
                   <div className="mt-2 flex gap-1.5">
-                    <Button size="sm" variant="secondary" icon={<RotateCw className="h-3 w-3" />} onClick={handleRotateSelected} className="flex-1">
+                    <Button size="sm" variant="secondary" icon={<RotateCw className="h-3 w-3" />} onClick={handleRotateSelected} disabled={draftEditLocked} className="flex-1">
                       旋转90°
                     </Button>
                     <Button
@@ -927,6 +950,7 @@ export function Workbench3DPage() {
                       variant="danger"
                       icon={<Trash2 className="h-3 w-3" />}
                       onClick={() => removeUnitFromDraft(activeCtn.id, selectedPlacement.unitId)}
+                      disabled={draftEditLocked}
                       className="flex-1"
                     >
                       移出
@@ -1071,6 +1095,7 @@ export function Workbench3DPage() {
                           <Button
                             size="sm"
                             variant="danger"
+                            disabled={draftEditLocked}
                             onClick={(e) => {
                               e.stopPropagation();
                               removeUnitFromDraft(activeCtn.id, p.unitId);
@@ -1116,6 +1141,7 @@ export function Workbench3DPage() {
                             size="sm"
                             variant="primary"
                             icon={<Plus className="h-3 w-3" />}
+                            disabled={draftEditLocked}
                             onClick={() => addUnitToDraft(activeCtn.id, u.id)}
                           >
                             装入当前柜

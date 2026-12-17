@@ -13,7 +13,7 @@ import {
   SEED_OCEAN_RULES,
   SEED_REPACK_CONFIG,
 } from './seedData';
-import type { AuthUser, KdOrder, LoadingPlanCandidate, LoadingUnit } from './types';
+import type { AuthUser, KdOrder, LoadingPlanCandidate, LoadingUnit, SolvedContainer } from './types';
 
 function createMemoryStorage(): Storage {
   const map = new Map<string, string>();
@@ -121,7 +121,12 @@ import { t } from '../i18n';
 import { ApiError } from './api/client';
 import { useAuthStore } from './authStore';
 import { loadDraftFromSession, saveDraftToSession } from './draftRecovery';
-import { buildUserScopeKey, isSelectBlockedByUnsavedDraft, useSmartPackStore } from './store';
+import {
+  buildUserScopeKey,
+  isSelectBlockedByPendingRecoveredDraft,
+  isSelectBlockedByUnsavedDraft,
+  useSmartPackStore,
+} from './store';
 
 function makeOrder(id: string, orderNo: string, brandCode: 'GAC_AION' | 'GAC_TRUMPCHI'): KdOrder {
   return {
@@ -1151,5 +1156,299 @@ describe('R4-P0-5 select blocked while unsaved 3D draft exists', () => {
     expect(state.editorDraft?.containers[0].placements[0].posXMm).toBe(1234);
     expect(loadDraftFromSession(userA.userId, planA.id, storage)).toBeNull();
     expect(state.toast?.kind).toBe('ok');
+  });
+});
+
+describe('R5-P0-3 in-flight select/save draft lock, revision guard and pending backup interception', () => {
+  const userA: AuthUser = {
+    userId: 'user-a',
+    organizationId: 'org-1',
+    username: 'planner_aion',
+    displayName: 'AION Plan',
+    role: 'LOAD_PLANNER',
+    allowedBrands: ['GAC_AION'],
+    mustChangePassword: false,
+  };
+
+  const masterPayload = {
+    containers: SEED_CONTAINERS,
+    parts: [],
+    oceanRules: SEED_OCEAN_RULES,
+    loadingRule: SEED_LOADING_RULE,
+    repackConfig: SEED_REPACK_CONFIG,
+    ruleConfigVersion: 1,
+    thresholds: null,
+  };
+
+  const origWindow = (globalThis as { window?: unknown }).window;
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    useSmartPackStore.getState().clearAuthScope();
+    useAuthStore.setState({
+      status: 'unauthenticated',
+      user: null,
+      error: null,
+      sessionExpiredNotice: null,
+    });
+    mockApiState.masterGetAll.mockResolvedValue(masterPayload);
+    mockApiState.integrationOverview.mockResolvedValue({
+      inboundLogs: [],
+      outboundLogs: [],
+      actualRecords: [],
+    });
+  });
+
+  afterEach(() => {
+    if (origWindow === undefined) {
+      delete (globalThis as { window?: unknown }).window;
+    } else {
+      (globalThis as { window?: unknown }).window = origWindow;
+    }
+  });
+
+  async function loginAndHydrate(
+    plan: LoadingPlanCandidate,
+    order: KdOrder,
+    unit: LoadingUnit,
+  ) {
+    mockApiState.authLogin.mockResolvedValueOnce({ user: userA });
+    await useAuthStore.getState().login('planner_aion', 'pass');
+    mockApiState.ordersList.mockResolvedValueOnce({ orders: [order], items: [], units: [unit] });
+    mockApiState.plansList.mockResolvedValueOnce({ plans: [plan] });
+    await useSmartPackStore.getState().hydrateAll();
+  }
+
+  function hydrateMocks(plan: LoadingPlanCandidate, order: KdOrder, unit: LoadingUnit) {
+    mockApiState.ordersList.mockResolvedValue({ orders: [order], items: [], units: [unit] });
+    mockApiState.plansList.mockResolvedValue({ plans: [plan] });
+  }
+
+  it('locks same-plan edits while select is in flight and applies the response without losing it', async () => {
+    const storage = createMemoryStorage();
+    (globalThis as { window?: unknown }).window = { sessionStorage: storage };
+    const orderA = makeOrder('ord-a', 'AION-001', 'GAC_AION');
+    const unitA = makeUnit('unit-a', orderA.id, orderA.orderNo);
+    const planA = makePlan('plan-a', 'PLAN-A-01', 'GAC_AION', orderA.id, unitA.id);
+
+    await loginAndHydrate(planA, orderA, unitA);
+    const deferred = createDeferred<{ plan: LoadingPlanCandidate }>();
+    mockApiState.plansSelect.mockReturnValueOnce(deferred.promise);
+
+    const selectPromise = useSmartPackStore.getState().selectPlan(planA.id);
+    expect(useSmartPackStore.getState().draftEditLock).toEqual({ planId: planA.id, kind: 'select' });
+
+    // Same-plan edits (drag, remove, add, container type, viewport sync, plan switch) are locked.
+    const draftBefore = useSmartPackStore.getState().editorDraft!;
+    useSmartPackStore
+      .getState()
+      .updatePlacementInDraft(planA.containers[0].id, unitA.id, { x: 2520, y: 345, z: 0 });
+    useSmartPackStore.getState().removeUnitFromDraft(planA.containers[0].id, unitA.id);
+    useSmartPackStore.getState().addUnitToDraft(planA.containers[0].id, unitA.id);
+    useSmartPackStore.getState().changeDraftContainerType(planA.containers[0].id, '20GP');
+    useSmartPackStore
+      .getState()
+      .syncDraftFromPlanner(planA.containers, [], unitA.id, planA.id);
+    useSmartPackStore.getState().setActivePlan(planA.id);
+    expect(useSmartPackStore.getState().editorDraft).toEqual(draftBefore);
+    expect(useSmartPackStore.getState().editorDraft?.dirty).toBe(false);
+    expect(loadDraftFromSession(userA.userId, planA.id, storage)).toBeNull();
+
+    const selectedPlan: LoadingPlanCandidate = {
+      ...planA,
+      planStatus: 'SELECTED',
+      version: 2,
+      currentVersionNo: 2,
+    };
+    hydrateMocks(selectedPlan, orderA, unitA);
+    deferred.resolve({ plan: selectedPlan });
+    await selectPromise;
+
+    const after = useSmartPackStore.getState();
+    expect(after.draftEditLock).toBeNull();
+    expect(after.activePlanId).toBe(planA.id);
+    expect(after.editorDraft?.dirty).toBe(false);
+    expect(after.editorDraft?.containers[0].placements[0].posXMm).toBe(
+      planA.containers[0].placements[0].posXMm,
+    );
+    expect(loadDraftFromSession(userA.userId, planA.id, storage)).toBeNull();
+    expect(after.toast?.text).toBe(t('sp.toast.planSelected', { planNo: planA.planNo }));
+  });
+
+  it('locks same-plan edits while save is in flight and keeps a newer draft/backup untouched by the response', async () => {
+    const storage = createMemoryStorage();
+    (globalThis as { window?: unknown }).window = { sessionStorage: storage };
+    const orderA = makeOrder('ord-a', 'AION-001', 'GAC_AION');
+    const unitA = makeUnit('unit-a', orderA.id, orderA.orderNo);
+    const planA = makePlan('plan-a', 'PLAN-A-01', 'GAC_AION', orderA.id, unitA.id);
+
+    await loginAndHydrate(planA, orderA, unitA);
+    useSmartPackStore.getState().updatePlacementInDraft(planA.containers[0].id, unitA.id, {
+      x: 1000,
+      y: 345,
+      z: 0,
+    });
+    const submittedDraft = useSmartPackStore.getState().editorDraft!;
+    expect(submittedDraft.revision).toBe(1);
+    expect(loadDraftFromSession(userA.userId, planA.id, storage)?.containers[0].placements[0].posXMm).toBe(1000);
+
+    const deferred = createDeferred<{ plan: LoadingPlanCandidate }>();
+    mockApiState.plansSaveDraft.mockReturnValueOnce(deferred.promise);
+    const savePromise = useSmartPackStore.getState().saveEditorDraft();
+    expect(useSmartPackStore.getState().draftEditLock).toEqual({ planId: planA.id, kind: 'save' });
+    expect(useSmartPackStore.getState().savingDraft).toBe(true);
+
+    // Same-plan edits during the save request are locked and must not touch draft or backup.
+    useSmartPackStore.getState().updatePlacementInDraft(planA.containers[0].id, unitA.id, {
+      x: 2520,
+      y: 345,
+      z: 0,
+    });
+    expect(useSmartPackStore.getState().editorDraft?.containers[0].placements[0].posXMm).toBe(1000);
+    expect(useSmartPackStore.getState().editorDraft?.revision).toBe(1);
+    expect(loadDraftFromSession(userA.userId, planA.id, storage)?.containers[0].placements[0].posXMm).toBe(1000);
+
+    // Simulate a newer edit that slipped in during the in-flight window (bypassing the store lock).
+    const newerContainers = JSON.parse(JSON.stringify(submittedDraft.containers)) as SolvedContainer[];
+    newerContainers[0].placements[0].posXMm = 2520;
+    const newerDraft = { ...submittedDraft, containers: newerContainers, revision: 2, dirty: true };
+    useSmartPackStore.setState({ editorDraft: newerDraft });
+    saveDraftToSession({
+      planId: planA.id,
+      userId: userA.userId,
+      baseVersion: 1,
+      savedAt: '2026-12-17T11:00:00.000Z',
+      containers: newerContainers,
+    });
+
+    const savedPlan: LoadingPlanCandidate = {
+      ...planA,
+      version: 2,
+      currentVersionNo: 2,
+      containers: submittedDraft.containers,
+    };
+    hydrateMocks(savedPlan, orderA, unitA);
+    deferred.resolve({ plan: savedPlan });
+    await savePromise;
+
+    const after = useSmartPackStore.getState();
+    expect(after.draftEditLock).toBeNull();
+    expect(after.savingDraft).toBe(false);
+    expect(after.editorDraft?.containers[0].placements[0].posXMm).toBe(2520);
+    expect(after.editorDraft?.dirty).toBe(true);
+    expect(after.editorDraft?.revision).toBe(2);
+    expect(after.editorDraft?.baseVersion).toBe(2);
+    expect(loadDraftFromSession(userA.userId, planA.id, storage)?.containers[0].placements[0].posXMm).toBe(2520);
+    expect(after.toast?.text).toBe(t('sp.toast.draftChangedDuringRequest'));
+    expect(after.toast?.kind).toBe('warn');
+  });
+
+  it('does not overwrite newer edits or clear their backup when a delayed select response resolves', async () => {
+    const storage = createMemoryStorage();
+    (globalThis as { window?: unknown }).window = { sessionStorage: storage };
+    const orderA = makeOrder('ord-a', 'AION-001', 'GAC_AION');
+    const unitA = makeUnit('unit-a', orderA.id, orderA.orderNo);
+    const planA = makePlan('plan-a', 'PLAN-A-01', 'GAC_AION', orderA.id, unitA.id);
+    await loginAndHydrate(planA, orderA, unitA);
+
+    const deferred = createDeferred<{ plan: LoadingPlanCandidate }>();
+    mockApiState.plansSelect.mockReturnValueOnce(deferred.promise);
+    const selectPromise = useSmartPackStore.getState().selectPlan(planA.id);
+
+    const cleanDraft = useSmartPackStore.getState().editorDraft!;
+    const newerContainers = JSON.parse(JSON.stringify(cleanDraft.containers)) as SolvedContainer[];
+    newerContainers[0].placements[0].posXMm = 2520;
+    const newerDraft = { ...cleanDraft, containers: newerContainers, revision: 1, dirty: true };
+    useSmartPackStore.setState({ editorDraft: newerDraft });
+    saveDraftToSession({
+      planId: planA.id,
+      userId: userA.userId,
+      baseVersion: 1,
+      savedAt: '2026-12-17T11:00:00.000Z',
+      containers: newerContainers,
+    });
+
+    const selectedPlan: LoadingPlanCandidate = {
+      ...planA,
+      planStatus: 'SELECTED',
+      version: 2,
+      currentVersionNo: 2,
+    };
+    hydrateMocks(selectedPlan, orderA, unitA);
+    deferred.resolve({ plan: selectedPlan });
+    await selectPromise;
+
+    const after = useSmartPackStore.getState();
+    expect(after.draftEditLock).toBeNull();
+    expect(after.editorDraft?.containers[0].placements[0].posXMm).toBe(2520);
+    expect(after.editorDraft?.dirty).toBe(true);
+    expect(loadDraftFromSession(userA.userId, planA.id, storage)?.containers[0].placements[0].posXMm).toBe(2520);
+    expect(after.toast?.text).toBe(t('sp.toast.draftChangedDuringRequest'));
+  });
+
+  it('blocks direct select while an unhandled recovered backup exists until it is discarded or restored', async () => {
+    const storage = createMemoryStorage();
+    (globalThis as { window?: unknown }).window = { sessionStorage: storage };
+    const orderA = makeOrder('ord-a', 'AION-001', 'GAC_AION');
+    const unitA = makeUnit('unit-a', orderA.id, orderA.orderNo);
+    const planA = makePlan('plan-a', 'PLAN-A-01', 'GAC_AION', orderA.id, unitA.id);
+    await loginAndHydrate(planA, orderA, unitA);
+
+    const backupContainers = JSON.parse(JSON.stringify(planA.containers)) as SolvedContainer[];
+    backupContainers[0].placements[0].posXMm = 2520;
+    saveDraftToSession({
+      planId: planA.id,
+      userId: userA.userId,
+      baseVersion: 1,
+      savedAt: '2026-12-17T11:00:00.000Z',
+      containers: backupContainers,
+    });
+    expect(isSelectBlockedByPendingRecoveredDraft(userA.userId, planA.id)).toBe(true);
+
+    await useSmartPackStore.getState().selectPlan(planA.id);
+    expect(mockApiState.plansSelect).not.toHaveBeenCalled();
+    let state = useSmartPackStore.getState();
+    expect(state.toast?.text).toBe(t('sp.toast.selectBlockedPendingDraft'));
+    expect(state.toast?.kind).toBe('warn');
+    expect(loadDraftFromSession(userA.userId, planA.id, storage)).not.toBeNull();
+
+    // Restoring the backup marks the draft dirty, which keeps select blocked until it is saved.
+    useSmartPackStore.getState().restoreRecoveredDraft({
+      planId: planA.id,
+      userId: userA.userId,
+      baseVersion: 1,
+      savedAt: '2026-12-17T11:00:00.000Z',
+      containers: backupContainers,
+    });
+    expect(useSmartPackStore.getState().editorDraft?.dirty).toBe(true);
+    await useSmartPackStore.getState().selectPlan(planA.id);
+    expect(mockApiState.plansSelect).not.toHaveBeenCalled();
+    expect(useSmartPackStore.getState().toast?.text).toBe(t('sp.toast.selectBlockedUnsavedDraft'));
+
+    // Explicitly discarding the backup (fresh session) unblocks select.
+    useSmartPackStore.getState().clearAuthScope();
+    await loginAndHydrate(planA, orderA, unitA);
+    saveDraftToSession({
+      planId: planA.id,
+      userId: userA.userId,
+      baseVersion: 1,
+      savedAt: '2026-12-17T11:00:00.000Z',
+      containers: backupContainers,
+    });
+    useSmartPackStore.getState().dismissRecoveredDraft(planA.id);
+    expect(loadDraftFromSession(userA.userId, planA.id, storage)).toBeNull();
+    const selectedPlan: LoadingPlanCandidate = {
+      ...planA,
+      planStatus: 'SELECTED',
+      version: 2,
+      currentVersionNo: 2,
+    };
+    hydrateMocks(selectedPlan, orderA, unitA);
+    mockApiState.plansSelect.mockResolvedValueOnce({ plan: selectedPlan });
+    await useSmartPackStore.getState().selectPlan(planA.id);
+    expect(mockApiState.plansSelect).toHaveBeenCalledTimes(1);
+    state = useSmartPackStore.getState();
+    expect(state.activePlanId).toBe(planA.id);
+    expect(state.planConflictBanner).toBeNull();
   });
 });

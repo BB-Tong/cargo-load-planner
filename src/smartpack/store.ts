@@ -16,6 +16,7 @@ import {
   clearDraftFromSession,
   getPlanLockVersion,
   isDraftVersionStale,
+  loadDraftFromSession,
   saveDraftToSession,
   type RecoveredDraftRecord,
 } from './draftRecovery';
@@ -61,6 +62,17 @@ export interface Editor3DDraft {
   removedUnits: LoadingUnit[];
   selectedUnitId: string | null;
   dirty: boolean;
+  /**
+   * Monotonic revision of local draft content (R5-P0-3). Every local edit bumps it so an
+   * in-flight select/save response can tell whether the draft it was submitted for is still
+   * the current one before overwriting the draft or clearing its session backup.
+   */
+  revision?: number;
+}
+
+export interface DraftEditLock {
+  planId: string;
+  kind: 'select' | 'save';
 }
 
 export interface SmartPackState {
@@ -83,6 +95,8 @@ export interface SmartPackState {
   loadingVersions: boolean;
   planConflictBanner: { planId: string; message: string } | null;
   savingDraft: boolean;
+  /** Same-plan edit lock held while a select or save request is in flight (R5-P0-3). */
+  draftEditLock: DraftEditLock | null;
 
   // Master Data
   containers: ContainerTypeSpec[];
@@ -235,6 +249,24 @@ function persistDraftSnapshot(
 }
 
 /**
+ * R5-P0-3: Only clear the session draft backup when it still matches the snapshot that the
+ * successful select/save response was confirmed against. A newer backup (written by edits that
+ * arrived while the request was in flight) is left untouched.
+ */
+function clearConfirmedDraftBackup(
+  userId: string | null,
+  planId: string,
+  submittedContainers: SolvedContainer[],
+): void {
+  if (!userId || !planId) return;
+  const backup = loadDraftFromSession(userId, planId);
+  if (backup && JSON.stringify(backup.containers) !== JSON.stringify(submittedContainers)) {
+    return;
+  }
+  clearDraftFromSession(userId, planId);
+}
+
+/**
  * R4-P0-5: A plan must not be selected while the current 3D draft still has
  * unsaved edits, otherwise the server would select the last saved layout and
  * silently discard what the planner is looking at. Save the draft first to
@@ -244,6 +276,30 @@ export function isSelectBlockedByUnsavedDraft(
   draft: Editor3DDraft | null | undefined,
 ): boolean {
   return Boolean(draft?.dirty);
+}
+
+export function getDraftRevision(draft: Editor3DDraft | null | undefined): number {
+  return typeof draft?.revision === 'number' ? draft.revision : 0;
+}
+
+export function isDraftEditLocked(
+  lock: DraftEditLock | null | undefined,
+  planId: string | null | undefined,
+): boolean {
+  return Boolean(lock && planId && lock.planId === planId);
+}
+
+/**
+ * R5-P0-3: A pending session draft backup for the target plan means the planner has not yet
+ * restored or explicitly discarded the recovered backup, so selecting directly would silently
+ * bypass it. The backup must be restored (which marks the draft dirty) or dismissed first.
+ */
+export function isSelectBlockedByPendingRecoveredDraft(
+  userId: string | null | undefined,
+  planId: string,
+): boolean {
+  if (!userId || !planId) return false;
+  return loadDraftFromSession(userId, planId) !== null;
 }
 
 export function buildDraftForPlan(plan: LoadingPlanCandidate | undefined): Editor3DDraft | null {
@@ -261,6 +317,7 @@ export function buildDraftForPlan(plan: LoadingPlanCandidate | undefined): Edito
     removedUnits: [],
     selectedUnitId: firstUnit,
     dirty: false,
+    revision: 0,
   };
 }
 
@@ -279,6 +336,7 @@ const EMPTY_BUSINESS_SNAPSHOT = {
   loadingVersions: false,
   planConflictBanner: null as { planId: string; message: string } | null,
   savingDraft: false,
+  draftEditLock: null as DraftEditLock | null,
   orders: [] as KdOrder[],
   items: [] as KdOrderItem[],
   units: [] as LoadingUnit[],
@@ -320,6 +378,13 @@ export const useSmartPackStore = create<SmartPackState>((set, get) => {
     );
   };
 
+  const releaseDraftEditLock = (planId: string, kind: DraftEditLock['kind']): void => {
+    const lock = get().draftEditLock;
+    if (lock && lock.planId === planId && lock.kind === kind) {
+      set({ draftEditLock: null });
+    }
+  };
+
   return {
   activePage: 'orders',
   activeRole: 'LOAD_PLANNER',
@@ -340,6 +405,7 @@ export const useSmartPackStore = create<SmartPackState>((set, get) => {
   loadingVersions: false,
   planConflictBanner: null,
   savingDraft: false,
+  draftEditLock: null as DraftEditLock | null,
 
   containers: SEED_CONTAINERS,
   parts: [],
@@ -682,6 +748,7 @@ export const useSmartPackStore = create<SmartPackState>((set, get) => {
   setActivePlan: (planId) => {
     const plan = get().plans.find((p) => p.id === planId);
     if (!plan) return;
+    if (get().draftEditLock) return;
     set({
       activePlanId: plan.id,
       activeTaskNo: plan.taskNo,
@@ -699,22 +766,63 @@ export const useSmartPackStore = create<SmartPackState>((set, get) => {
       current.showToast(t('sp.toast.selectBlockedUnsavedDraft'), 'warn');
       return;
     }
+    if (isSelectBlockedByPendingRecoveredDraft(current.currentUserId, planId)) {
+      current.showToast(t('sp.toast.selectBlockedPendingDraft'), 'warn');
+      return;
+    }
     const ctx = captureSessionContext();
+    const submittedDraft = current.editorDraft;
+    const submittedDraftPlanId = submittedDraft?.planId ?? null;
+    const submittedRevision = getDraftRevision(submittedDraft);
+    const submittedContainers = submittedDraft?.containers ?? [];
+    // Lock edits on the draft that the select response would replace.
+    const lockPlanId = submittedDraft?.planId ?? planId;
+    set({ draftEditLock: { planId: lockPlanId, kind: 'select' } });
     try {
       const res = await plansApi.select(planId, getPlanLockVersion(target));
-      if (!isSameSessionContext(ctx)) return;
-      clearDraftFromSession(ctx.userId ?? '', planId);
-      set({ planConflictBanner: null, editorDraft: buildDraftForPlan(res.plan) });
+      if (!isSameSessionContext(ctx)) {
+        releaseDraftEditLock(lockPlanId, 'select');
+        return;
+      }
+      const latestDraft = get().editorDraft;
+      const draftChangedDuringRequest =
+        (latestDraft?.planId ?? null) !== submittedDraftPlanId ||
+        getDraftRevision(latestDraft) !== submittedRevision;
+      if (draftChangedDuringRequest) {
+        // Newer local edits arrived while the request was in flight: keep both the draft and
+        // its session backup, and never overwrite with the selection response snapshot.
+        await get().hydrateAll();
+        if (!isSameSessionContext(ctx)) {
+          releaseDraftEditLock(lockPlanId, 'select');
+          return;
+        }
+        set({
+          activePlanId: res.plan.id,
+          activeTaskNo: res.plan.taskNo,
+          activePage: 'workbench',
+        });
+        releaseDraftEditLock(lockPlanId, 'select');
+        get().showToast(t('sp.toast.draftChangedDuringRequest'), 'warn');
+        return;
+      }
+      clearConfirmedDraftBackup(ctx.userId, planId, submittedContainers);
+      const selectedDraft = buildDraftForPlan(res.plan);
+      set({ planConflictBanner: null, editorDraft: selectedDraft });
       await get().hydrateAll();
-      if (!isSameSessionContext(ctx)) return;
+      if (!isSameSessionContext(ctx)) {
+        releaseDraftEditLock(lockPlanId, 'select');
+        return;
+      }
       set({
         activePlanId: res.plan.id,
         activeTaskNo: res.plan.taskNo,
-        editorDraft: buildDraftForPlan(res.plan),
+        editorDraft: selectedDraft,
         activePage: 'workbench',
       });
+      releaseDraftEditLock(lockPlanId, 'select');
       get().showToast(t('sp.toast.planSelected', { planNo: res.plan.planNo }), 'ok');
     } catch (err) {
+      releaseDraftEditLock(lockPlanId, 'select');
       if (!isSameSessionContext(ctx)) return;
       if (err instanceof ApiError && err.status === 409) {
         set({ planConflictBanner: { planId, message: err.message } });
@@ -829,6 +937,7 @@ export const useSmartPackStore = create<SmartPackState>((set, get) => {
     if (!state.currentUserId || record.userId !== state.currentUserId) return;
     const plan = state.plans.find((p) => p.id === record.planId);
     if (!plan) return;
+    if (isDraftEditLocked(state.draftEditLock, plan.id)) return;
     if (record.containers.some((c) => c.planId !== plan.id)) return;
     const prevDraft = state.editorDraft;
     const clonedContainers: SolvedContainer[] = getEffectiveOperationalContainers(
@@ -859,6 +968,7 @@ export const useSmartPackStore = create<SmartPackState>((set, get) => {
         removedUnits: [],
         selectedUnitId: firstUnit,
         dirty: true,
+        revision: 1,
       },
     });
     get().showToast(
@@ -894,7 +1004,7 @@ export const useSmartPackStore = create<SmartPackState>((set, get) => {
 
   openEditorForPlan: (planId, containerId) => {
     const plan = get().plans.find((p) => p.id === planId);
-    if (!plan) return;
+    if (!plan || get().draftEditLock) return;
     set({
       activePlanId: planId,
       activeTaskNo: plan.taskNo,
@@ -927,9 +1037,15 @@ export const useSmartPackStore = create<SmartPackState>((set, get) => {
   syncDraftFromPlanner: (nextContainers, nextRemovedUnits, selectedUnitId, expectedPlanId) =>
     set((s) => {
       if (!s.editorDraft) return s;
+      if (isDraftEditLocked(s.draftEditLock, s.editorDraft.planId)) return s;
       if (expectedPlanId && s.editorDraft.planId !== expectedPlanId) return s;
       if (nextContainers.some((c) => c.planId !== s.editorDraft!.planId)) return s;
       const nextDirty = nextRemovedUnits !== null ? true : s.editorDraft.dirty;
+      const contentChanged = nextRemovedUnits !== null || nextContainers !== s.editorDraft.containers;
+      const nextRevision =
+        nextDirty && contentChanged
+          ? getDraftRevision(s.editorDraft) + 1
+          : getDraftRevision(s.editorDraft);
       if (nextDirty) {
         persistDraftSnapshot(
           s.currentUserId,
@@ -945,6 +1061,7 @@ export const useSmartPackStore = create<SmartPackState>((set, get) => {
           removedUnits: nextRemovedUnits !== null ? nextRemovedUnits : s.editorDraft.removedUnits,
           selectedUnitId,
           dirty: nextDirty,
+          revision: nextRevision,
         },
       };
     }),
@@ -953,6 +1070,7 @@ export const useSmartPackStore = create<SmartPackState>((set, get) => {
     const state = get();
     const draft = state.editorDraft;
     if (!draft) return;
+    if (isDraftEditLocked(state.draftEditLock, draft.planId)) return;
     const plan = state.plans.find((p) => p.id === draft.planId);
 
     const nextContainers = draft.containers.map((c) => {
@@ -996,7 +1114,14 @@ export const useSmartPackStore = create<SmartPackState>((set, get) => {
       };
     });
 
-    set({ editorDraft: { ...draft, containers: nextContainers, dirty: true } });
+    set({
+      editorDraft: {
+        ...draft,
+        containers: nextContainers,
+        dirty: true,
+        revision: getDraftRevision(draft) + 1,
+      },
+    });
     persistDraftSnapshot(state.currentUserId, draft.planId, draft.baseVersion, nextContainers);
   },
 
@@ -1004,6 +1129,7 @@ export const useSmartPackStore = create<SmartPackState>((set, get) => {
     const state = get();
     const draft = state.editorDraft;
     if (!draft) return;
+    if (isDraftEditLocked(state.draftEditLock, draft.planId)) return;
     const unitObj = state.units.find((u) => u.id === unitId);
     const plan = state.plans.find((p) => p.id === draft.planId);
 
@@ -1043,6 +1169,7 @@ export const useSmartPackStore = create<SmartPackState>((set, get) => {
             : draft.removedUnits,
         selectedUnitId: null,
         dirty: true,
+        revision: getDraftRevision(draft) + 1,
       },
     });
     persistDraftSnapshot(state.currentUserId, draft.planId, draft.baseVersion, nextContainers);
@@ -1053,6 +1180,7 @@ export const useSmartPackStore = create<SmartPackState>((set, get) => {
     const state = get();
     const draft = state.editorDraft;
     if (!draft) return;
+    if (isDraftEditLocked(state.draftEditLock, draft.planId)) return;
     const u = state.units.find((x) => x.id === unitId);
     const ctn = draft.containers.find((c) => c.id === containerId);
     if (!u || !ctn) return;
@@ -1103,6 +1231,7 @@ export const useSmartPackStore = create<SmartPackState>((set, get) => {
         removedUnits: draft.removedUnits.filter((r) => r.id !== unitId),
         selectedUnitId: unitId,
         dirty: true,
+        revision: getDraftRevision(draft) + 1,
       },
     });
     persistDraftSnapshot(state.currentUserId, draft.planId, draft.baseVersion, nextContainers);
@@ -1113,6 +1242,7 @@ export const useSmartPackStore = create<SmartPackState>((set, get) => {
     const state = get();
     const draft = state.editorDraft;
     if (!draft) return;
+    if (isDraftEditLocked(state.draftEditLock, draft.planId)) return;
     const plan = state.plans.find((p) => p.id === draft.planId);
     const nextContainers = draft.containers.map((c) => {
       if (c.id !== containerId) return c;
@@ -1136,7 +1266,14 @@ export const useSmartPackStore = create<SmartPackState>((set, get) => {
       );
       return { ...c, containerCode: nextCode, ...evalRes };
     });
-    set({ editorDraft: { ...draft, containers: nextContainers, dirty: true } });
+    set({
+      editorDraft: {
+        ...draft,
+        containers: nextContainers,
+        dirty: true,
+        revision: getDraftRevision(draft) + 1,
+      },
+    });
     persistDraftSnapshot(state.currentUserId, draft.planId, draft.baseVersion, nextContainers);
     get().showToast(t('sp.toast.containerTypeChanged', { code: nextCode }), 'ok');
   },
@@ -1259,16 +1396,43 @@ export const useSmartPackStore = create<SmartPackState>((set, get) => {
     const plan = state.plans.find((p) => p.id === draft.planId);
     if (!plan) return;
     const ctx = captureSessionContext();
+    const submittedRevision = getDraftRevision(draft);
+    const submittedContainers = draft.containers;
 
-    set({ savingDraft: true });
+    set({ savingDraft: true, draftEditLock: { planId: draft.planId, kind: 'save' } });
     try {
       const res = await plansApi.saveDraft(plan.id, {
         containers: draft.containers,
         changeSummary: t('sp.draft.manualSaveSummary'),
         expectedVersion: draft.baseVersion,
       });
-      if (!isSameSessionContext(ctx)) return;
-      clearDraftFromSession(ctx.userId ?? '', plan.id);
+      if (!isSameSessionContext(ctx)) {
+        releaseDraftEditLock(draft.planId, 'save');
+        return;
+      }
+      const latestDraft = get().editorDraft;
+      const draftChangedDuringRequest =
+        !latestDraft ||
+        latestDraft.planId !== draft.planId ||
+        getDraftRevision(latestDraft) !== submittedRevision;
+      if (draftChangedDuringRequest) {
+        // Newer local edits arrived while saving: keep the newer draft and its backup, only
+        // advance the draft's optimistic-lock base to the version the server just produced.
+        if (latestDraft && latestDraft.planId === draft.planId) {
+          set({
+            savingDraft: false,
+            editorDraft: { ...latestDraft, baseVersion: getPlanLockVersion(res.plan) },
+          });
+        } else {
+          set({ savingDraft: false });
+        }
+        await get().hydrateAll();
+        releaseDraftEditLock(draft.planId, 'save');
+        if (!isSameSessionContext(ctx)) return;
+        get().showToast(t('sp.toast.draftChangedDuringRequest'), 'warn');
+        return;
+      }
+      clearConfirmedDraftBackup(ctx.userId, plan.id, submittedContainers);
       const savedDraft: Editor3DDraft = {
         planId: res.plan.id,
         baseVersion: getPlanLockVersion(res.plan),
@@ -1282,6 +1446,7 @@ export const useSmartPackStore = create<SmartPackState>((set, get) => {
         removedUnits: [],
         selectedUnitId: draft.selectedUnitId,
         dirty: false,
+        revision: 0,
       };
       set({
         savingDraft: false,
@@ -1289,14 +1454,19 @@ export const useSmartPackStore = create<SmartPackState>((set, get) => {
         editorDraft: savedDraft,
       });
       await get().hydrateAll();
-      if (!isSameSessionContext(ctx)) return;
+      if (!isSameSessionContext(ctx)) {
+        releaseDraftEditLock(draft.planId, 'save');
+        return;
+      }
       set({
         activePlanId: res.plan.id,
         activeTaskNo: res.plan.taskNo,
         editorDraft: savedDraft,
       });
+      releaseDraftEditLock(draft.planId, 'save');
       get().showToast(t('sp.toast.saveDraftOk', { version: res.plan.currentVersionNo ?? 1 }), 'ok');
     } catch (err) {
+      releaseDraftEditLock(draft.planId, 'save');
       persistDraftSnapshot(ctx.userId, draft.planId, draft.baseVersion, draft.containers);
       if (!isSameSessionContext(ctx)) return;
       set({ savingDraft: false });
