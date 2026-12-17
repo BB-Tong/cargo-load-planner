@@ -433,6 +433,9 @@ function createPlansTestPool(users: MockUser[]) {
       p.unplaced_unit_ids = values[7];
       p.current_version_no = values[8];
       p.version = Number(p.version) + 1;
+      if (values[13] !== undefined) {
+        p.strategy_snapshot_json = JSON.parse(String(values[13]));
+      }
       return { rows: [p] as T[], rowCount: 1 };
     }
     if (q.startsWith('UPDATE loading_plans SET plan_status = $1, containers_json = $2::jsonb')) {
@@ -3921,6 +3924,112 @@ describe('plans solver worker, 3D revalidation, versioning, rollback & RBAC', ()
 
       const restoredRes = await app.inject({ method: 'GET', url: stepsUrl, headers });
       expect(restoredRes.statusCode).toBe(200);
+    } finally {
+      await app.close();
+    }
+  }, 20_000);
+
+  it('keeps selected and partially-voided operational plans exportable after lowering the same-code container door height (R6-P0-3)', async () => {
+    const env = loadEnv({ NODE_ENV: 'test' });
+    const { pool, plans, units, containerSpecs, readyOrder } = createPlansTestPool(users);
+    const app = await buildApp({
+      env,
+      pool,
+      logger: false,
+      packingRunner: createWorkerPackingRunner(),
+    });
+    try {
+      const plannerToken = await signAccessToken(
+        { sub: plannerId, orgId, role: 'LOAD_PLANNER', username: 'planner_aion' },
+        env.JWT_SECRET,
+      );
+      const headers = { authorization: `Bearer ${plannerToken}` };
+
+      // Raise one participating pallet to 1,300 mm so it only clears the original door
+      // height (2,280 / 2,585 mm) but not the later-lowered 1,200 mm master value.
+      const tallUnit = units.find((u) => u.order_id === readyOrder.id)!;
+      tallUnit.height_mm = 1300;
+      const tallUnitId = tallUnit.id;
+
+      const solveRes = await app.inject({
+        method: 'POST',
+        url: '/api/v1/plans/solve',
+        headers,
+        payload: { orderIds: [readyOrder.id], strategy: DEFAULT_STRATEGY },
+      });
+      expect(solveRes.statusCode).toBe(201);
+      const solvedPlans = solveRes.json().plans as LoadingPlanCandidate[];
+      const selectable =
+        solvedPlans.find(
+          (p) =>
+            p.unplacedCount === 0 &&
+            p.containers.length >= 2 &&
+            p.containers.some((c) => c.placements.some((pl) => pl.unitId === tallUnitId)),
+        ) ??
+        solvedPlans.find(
+          (p) =>
+            p.unplacedCount === 0 &&
+            p.containers.some((c) => c.placements.some((pl) => pl.unitId === tallUnitId)),
+        )!;
+      expect(selectable).toBeDefined();
+
+      const selectRes = await app.inject({
+        method: 'POST',
+        url: `/api/v1/plans/${selectable.id}/select`,
+        headers,
+        payload: { expectedVersion: selectable.version },
+      });
+      expect(selectRes.statusCode).toBe(200);
+      const selectedPlan = selectRes.json().plan as LoadingPlanCandidate;
+      const tallContainer = selectedPlan.containers.find((c) =>
+        c.placements.some((pl) => pl.unitId === tallUnitId),
+      )!;
+      expect(tallContainer.placements.find((pl) => pl.unitId === tallUnitId)?.sizeZMm).toBe(1300);
+
+      // Frozen snapshot is persisted alongside strategy switches on the stored plan.
+      const storedSelected = plans.find((p) => p.id === selectedPlan.id)!;
+      const frozen = (storedSelected.strategy_snapshot_json as Record<string, unknown>)
+        .operationalSnapshot as { schemaVersion?: number; containerSpecs?: unknown[] } | undefined;
+      expect(frozen?.schemaVersion).toBe(1);
+      expect(Array.isArray(frozen?.containerSpecs)).toBe(true);
+
+      // Lower the current same-code door height to 1,200 mm for every used container code.
+      for (const container of selectedPlan.containers) {
+        const spec = containerSpecs.find((s) => s.code === container.containerCode)!;
+        spec.doorHeightMm = 1200;
+      }
+
+      // Selected operational plan still exports from its frozen selection snapshot.
+      const selectedCsv = await app.inject({
+        method: 'GET',
+        url: `/api/v1/plans/${selectedPlan.id}/containers/${encodeURIComponent(tallContainer.id)}/steps.csv`,
+        headers,
+      });
+      expect(selectedCsv.statusCode).toBe(200);
+      expect(selectedCsv.payload).toContain('SmartPack 装柜作业指导书');
+      expect(selectedCsv.payload).toContain(tallContainer.placements.find((pl) => pl.unitId === tallUnitId)!.unitCode);
+
+      // Partially void another container while operational occupancy remains: the
+      // remaining effective container still exports from the frozen snapshot.
+      const otherContainer = selectedPlan.containers.find((c) => c.id !== tallContainer.id);
+      if (otherContainer) {
+        const voidRes = await app.inject({
+          method: 'POST',
+          url: `/api/v1/plans/${selectedPlan.id}/void-containers`,
+          headers,
+          payload: { containerIds: [otherContainer.id], expectedVersion: selectedPlan.version },
+        });
+        expect(voidRes.statusCode).toBe(200);
+        const partial = voidRes.json().plan as LoadingPlanCandidate;
+        expect(partial.planStatus).toBe('PARTIAL_VOID');
+        const partialCsv = await app.inject({
+          method: 'GET',
+          url: `/api/v1/plans/${selectedPlan.id}/containers/${encodeURIComponent(tallContainer.id)}/steps.csv`,
+          headers,
+        });
+        expect(partialCsv.statusCode).toBe(200);
+        expect(partialCsv.payload).toContain('SmartPack 装柜作业指导书');
+      }
     } finally {
       await app.close();
     }

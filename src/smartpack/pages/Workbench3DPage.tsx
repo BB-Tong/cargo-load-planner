@@ -44,8 +44,13 @@ import {
 } from '../operationalContainers';
 import { isSelectBlockedByUnsavedDraft, useSmartPackStore, type Editor3DDraft } from '../store';
 import type {
+  ContainerTypeSpec,
+  KdOrder,
   LoadingPlanCandidate,
+  LoadingRuleConfig,
   LoadingUnit,
+  OceanDestRule,
+  RepackConfig,
   SolvedContainer,
 } from '../types';
 
@@ -216,6 +221,60 @@ export interface PlanJobOutputQualification {
 }
 
 /**
+ * R6-P0-3: frozen operational inputs captured when a plan was selected. Stored as an
+ * additive key inside `strategySnapshot` (schema unchanged) so browser print/local CSV
+ * qualification uses the same frozen specs and rules as the server step CSV export.
+ */
+export const OPERATIONAL_SNAPSHOT_KEY = 'operationalSnapshot';
+
+export interface OperationalSnapshot {
+  schemaVersion: number;
+  containerSpecs: ContainerTypeSpec[];
+  loadingRule: LoadingRuleConfig;
+  repackConfig: RepackConfig;
+  oceanRules?: OceanDestRule[];
+  orders?: Array<Pick<KdOrder, 'id' | 'destCountry' | 'shippingLine'>>;
+  units?: LoadingUnit[];
+}
+
+export function readOperationalSnapshot(strategySnapshot: unknown): OperationalSnapshot | null {
+  if (!strategySnapshot || typeof strategySnapshot !== 'object') return null;
+  const raw = (strategySnapshot as Record<string, unknown>)[OPERATIONAL_SNAPSHOT_KEY];
+  if (!raw || typeof raw !== 'object') return null;
+  const snapshot = raw as Partial<OperationalSnapshot>;
+  if (
+    snapshot.schemaVersion !== 1 ||
+    !Array.isArray(snapshot.containerSpecs) ||
+    !snapshot.loadingRule ||
+    !snapshot.repackConfig
+  ) {
+    return null;
+  }
+  return snapshot as OperationalSnapshot;
+}
+
+function resolveOperationalValidationContext(params: {
+  strategySnapshot?: LoadingPlanCandidate['strategySnapshot'] | null;
+  fallbackContext?: PlanContainerValidationContext;
+  operationalSelected: boolean;
+}): PlanContainerValidationContext | undefined {
+  if (!params.operationalSelected) return params.fallbackContext;
+  const frozen = readOperationalSnapshot(params.strategySnapshot);
+  if (!frozen) return params.fallbackContext;
+  return {
+    containerSpecs: frozen.containerSpecs,
+    loadingRule: frozen.loadingRule,
+    repackConfig: frozen.repackConfig,
+    strategySnapshot:
+      params.strategySnapshot ?? params.fallbackContext?.strategySnapshot ?? null,
+    oceanRules: frozen.oceanRules ?? params.fallbackContext?.oceanRules,
+    orders: frozen.orders ?? params.fallbackContext?.orders,
+    fallbackDestCountry: params.fallbackContext?.fallbackDestCountry,
+    weightedLoadPct: params.fallbackContext?.weightedLoadPct,
+  };
+}
+
+/**
  * Complete browser-side job-output qualification shared by print preview and local step CSV
  * (R5-P0-2): effective container status, container hard constraints, per-pallet physical
  * validation, and participating-pallet completeness (no unplaced pallets). A selected plan
@@ -236,7 +295,7 @@ export function getPlanJobOutputQualification(params: {
     LoadingPlanCandidate,
     'planStatus' | 'containers' | 'unplacedCount' | 'unplacedUnitIds'
   > &
-    Partial<Pick<LoadingPlanCandidate, 'id'>>;
+    Partial<Pick<LoadingPlanCandidate, 'id' | 'strategySnapshot'>>;
   containers: SolvedContainer[];
   removedUnits?: Array<Pick<LoadingUnit, 'id'>>;
   context?: PlanContainerValidationContext;
@@ -250,11 +309,16 @@ export function getPlanJobOutputQualification(params: {
       { id: params.plan.id ?? '', planStatus: params.plan.planStatus },
       params.units ?? [],
     );
+  const effectiveContext = resolveOperationalValidationContext({
+    strategySnapshot: params.plan.strategySnapshot,
+    fallbackContext: params.context,
+    operationalSelected,
+  });
   // R6-P0-1: unselected candidates must be re-evaluated against current master inputs so a
   // stale snapshot (rule notes/thresholds) or a current hard-constraint failure (FLOOR_LOAD
   // after lowering the spec limit) blocks print and step-card output. Selected operational
-  // plans keep using their stored snapshot.
-  const blockers = getPlanHardConstraintBlockers(effectiveContainers, params.context, {
+  // plans keep using their stored layout/checks and the frozen selection snapshot.
+  const blockers = getPlanHardConstraintBlockers(effectiveContainers, effectiveContext, {
     includeCurrentInputs: !operationalSelected,
   });
   const placed = new Set(

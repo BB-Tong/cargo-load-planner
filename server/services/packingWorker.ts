@@ -149,6 +149,52 @@ export function computePlanMetrics(
 }
 
 /**
+ * R6-P0-3: Frozen operational snapshot captured when a plan is selected. It lives
+ * alongside the strategy switches inside `strategy_snapshot_json` so selected /
+ * partially-voided operational plans keep generating construction output from the
+ * specs, layout and checks frozen at selection time even after master data changes.
+ * (Server and browser both read this additive JSON payload; the schema is unchanged.)
+ */
+export const OPERATIONAL_SNAPSHOT_KEY = 'operationalSnapshot';
+
+export interface OperationalSnapshot {
+  schemaVersion: 1;
+  containerSpecs: ContainerTypeSpec[];
+  loadingRule: LoadingRuleConfig;
+  repackConfig: RepackConfig;
+  oceanRules: OceanDestRule[];
+  orders: Array<Pick<KdOrder, 'id' | 'destCountry' | 'shippingLine'>>;
+  units: LoadingUnit[];
+}
+
+export function attachOperationalSnapshot(
+  strategySnapshot: LoadingStrategy,
+  snapshot: Omit<OperationalSnapshot, 'schemaVersion'>,
+): LoadingStrategy {
+  const frozen: OperationalSnapshot = { schemaVersion: 1, ...snapshot };
+  return { ...strategySnapshot, [OPERATIONAL_SNAPSHOT_KEY]: frozen } as unknown as LoadingStrategy;
+}
+
+export function readOperationalSnapshot(strategySnapshot: unknown): OperationalSnapshot | null {
+  if (!strategySnapshot || typeof strategySnapshot !== 'object') return null;
+  const raw = (strategySnapshot as Record<string, unknown>)[OPERATIONAL_SNAPSHOT_KEY];
+  if (!raw || typeof raw !== 'object') return null;
+  const snapshot = raw as Partial<OperationalSnapshot>;
+  if (
+    snapshot.schemaVersion !== 1 ||
+    !Array.isArray(snapshot.containerSpecs) ||
+    !snapshot.loadingRule ||
+    !snapshot.repackConfig ||
+    !Array.isArray(snapshot.oceanRules) ||
+    !Array.isArray(snapshot.orders) ||
+    !Array.isArray(snapshot.units)
+  ) {
+    return null;
+  }
+  return snapshot as OperationalSnapshot;
+}
+
+/**
  * Complete server-side job-output qualification shared by the step CSV export route
  * (R5-P0-2). Reuses revalidateDraftContainers for per-pallet physical validation over
  * effective containers (including dangling pallets left after a support was removed),

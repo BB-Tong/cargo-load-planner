@@ -44,8 +44,10 @@ import {
 } from '../middleware/auth';
 import { recordAuditLog } from '../services/audit';
 import {
+  attachOperationalSnapshot,
   computePlanMetrics,
   qualifyContainerJobOutput,
+  readOperationalSnapshot,
   revalidateDraftContainers,
   type PackingRunner,
 } from '../services/packingWorker';
@@ -2101,6 +2103,26 @@ export function registerPlanRoutes(
             `VCTN-${plan.plan_no.slice(-6)}-${String(idx + 1).padStart(2, '0')}`,
         }));
 
+        // R6-P0-3: freeze the operational inputs used at selection time so subsequent
+        // master-data edits (container specs, rules, route notices, pallet attributes)
+        // cannot invalidate an already-locked job plan's construction output.
+        const frozenUnitIds = new Set(planUnitIds);
+        const strategySnapshotWithOperational = attachOperationalSnapshot(
+          plan.strategy_snapshot_json,
+          {
+            containerSpecs: master.containerSpecs,
+            loadingRule: master.loadingRule,
+            repackConfig: master.repackConfig,
+            oceanRules: master.oceanRules,
+            orders: orders.map((order) => ({
+              id: order.id,
+              destCountry: order.destCountry,
+              shippingLine: order.shippingLine,
+            })),
+            units: units.filter((unit) => frozenUnitIds.has(unit.id)),
+          },
+        );
+
         const nextVersionNo = plan.current_version_no + 1;
 
         const updRes = await client.query<PlanRow>(
@@ -2117,7 +2139,8 @@ export function registerPlanRoutes(
                current_version_no = $9,
                version = version + 1,
                updated_by = $10,
-               updated_at = NOW()
+               updated_at = NOW(),
+               strategy_snapshot_json = $14::jsonb
            WHERE id = $11 AND organization_id = $12 AND version = $13
            RETURNING ${PLAN_SELECT_COLS}`,
           [
@@ -2134,6 +2157,7 @@ export function registerPlanRoutes(
             plan.id,
             auth.organizationId,
             body.expectedVersion,
+            JSON.stringify(strategySnapshotWithOperational),
           ],
         );
         if (updRes.rows.length === 0) {
@@ -2552,6 +2576,13 @@ export function registerPlanRoutes(
           plan.plan_status === 'SELECTED' ||
           (plan.plan_status === 'PARTIAL_VOID' &&
             (await planHasOperationalOccupancy(client, auth.organizationId, plan.id)));
+        // R6-P0-3: a selected/partially-voided operational plan must build its
+        // construction guidance from the inputs frozen at selection, not from the
+        // current master data. Explicit disable/revalidate flows are the only way to
+        // bring an existing job under new rules.
+        const operationalSnapshot = operationalSelected
+          ? readOperationalSnapshot(plan.strategy_snapshot_json)
+          : null;
         const [master, planOrders, planUnits] = await Promise.all([
           loadMasterContext(client, auth.organizationId),
           loadOrdersForPlan(client, auth.organizationId, plan.order_ids),
@@ -2566,13 +2597,13 @@ export function registerPlanRoutes(
           operationalSelected,
           planUnplacedCount: plan.unplaced_count,
           planUnplacedUnitIds: plan.unplaced_unit_ids,
-          units: planUnits,
-          containerSpecs: master.containerSpecs,
-          rule: master.loadingRule,
-          repack: master.repackConfig,
+          units: operationalSnapshot?.units ?? planUnits,
+          containerSpecs: operationalSnapshot?.containerSpecs ?? master.containerSpecs,
+          rule: operationalSnapshot?.loadingRule ?? master.loadingRule,
+          repack: operationalSnapshot?.repackConfig ?? master.repackConfig,
           strategySnapshot: plan.strategy_snapshot_json,
-          oceanRules: master.oceanRules,
-          orders: planOrders,
+          oceanRules: operationalSnapshot?.oceanRules ?? master.oceanRules,
+          orders: operationalSnapshot?.orders ?? planOrders,
           fallbackDestCountry: plan.dest_country,
         });
         // R5-P0-4 / R6-P0-1: unselected candidates whose pallet rows or route/rule inputs

@@ -1,9 +1,14 @@
 import { describe, expect, it } from 'vitest';
-import { evaluateContainer, getHardConstraintFailures as getHardConstraintFailuresForTest } from './engine';
+import {
+  buildContainerStepsCsv,
+  evaluateContainer,
+  getHardConstraintFailures as getHardConstraintFailuresForTest,
+} from './engine';
 import {
   getPlanHardConstraintBlockers,
   getPlanJobOutputQualification,
   isOperationalSelectedPlan,
+  sequencedContainerPlacements,
 } from './pages/Workbench3DPage';
 import {
   DEFAULT_STRATEGY,
@@ -424,5 +429,105 @@ describe('candidate input freshness and current hard constraints (R6-P0-1)', () 
         (f) => f.code === 'STALE_PLAN_INPUTS' && f.actualText.includes('加固与作业提示'),
       ),
     ).toBe(true);
+  });
+});
+
+describe('selected operational plans keep exporting from their frozen snapshot (R6-P0-3)', () => {
+  const baseContext = {
+    containerSpecs: SEED_CONTAINERS,
+    loadingRule: SEED_LOADING_RULE,
+    repackConfig: SEED_REPACK_CONFIG,
+    strategySnapshot: DEFAULT_STRATEGY,
+  };
+
+  it('still qualifies print and local CSV for a 1,300 mm pallet after the same-code door height drops to 1,200 mm', () => {
+    const placement = makePlacement('u-tall', 500, {
+      unitCode: 'PLT-TALL-1300',
+      posXMm: 2449,
+      posYMm: 676,
+      posZMm: 0,
+      sizeXMm: 1000,
+      sizeYMm: 1000,
+      sizeZMm: 1300,
+      bearingLevel: 'A' as BearingLevel,
+    });
+    const container = makeContainerWithPlacements('ctn-tall', [placement]);
+    const voidedContainer = makeContainerWithPlacements(
+      'ctn-voided-tall',
+      [makePlacement('u-voided', 100, { unitCode: 'PLT-VOIDED' })],
+      'VOIDED',
+      2,
+    );
+    expect(getHardConstraintFailuresForTest(container.checks)).toHaveLength(0);
+
+    const loweredSpecs = SEED_CONTAINERS.map((spec) =>
+      spec.code === c20.code ? { ...spec, doorHeightMm: 1200 } : spec,
+    );
+    const changedContext = {
+      ...baseContext,
+      containerSpecs: loweredSpecs,
+      loadingRule: { ...SEED_LOADING_RULE, voidBraceWarnMm: 10000 },
+    };
+
+    // Unselected candidate is re-evaluated against current master inputs and blocked.
+    const candidate = getPlanJobOutputQualification({
+      plan: candidatePlan([container]),
+      containers: [container],
+      context: changedContext,
+    });
+    expect(candidate.blocked).toBe(true);
+    expect(
+      candidate.blockers[0].failures.some(
+        (f) => f.code === 'PHYSICAL_VALIDATION' && f.actualText.includes('柜门'),
+      ),
+    ).toBe(true);
+
+    // Selection-time frozen snapshot preserves the original spec/rule inputs.
+    const frozenStrategy = {
+      ...DEFAULT_STRATEGY,
+      operationalSnapshot: {
+        schemaVersion: 1,
+        containerSpecs: SEED_CONTAINERS,
+        loadingRule: SEED_LOADING_RULE,
+        repackConfig: SEED_REPACK_CONFIG,
+        oceanRules: [],
+        orders: [],
+      },
+    } as unknown as LoadingPlanCandidate['strategySnapshot'];
+
+    const selectedQualification = getPlanJobOutputQualification({
+      plan: candidatePlan([container], {
+        planStatus: 'SELECTED',
+        strategySnapshot: frozenStrategy,
+      }),
+      containers: [container],
+      context: changedContext,
+      operationalSelected: true,
+    });
+    expect(selectedQualification.blocked).toBe(false);
+    expect(selectedQualification.blockers).toHaveLength(0);
+
+    // Partially-voided plan that still has operational occupancy keeps the same permission.
+    const partialQualification = getPlanJobOutputQualification({
+      plan: candidatePlan([container, voidedContainer], {
+        planStatus: 'PARTIAL_VOID',
+        unplacedCount: 1,
+        unplacedUnitIds: ['u-voided'],
+        strategySnapshot: frozenStrategy,
+      }),
+      containers: [container],
+      context: changedContext,
+      operationalSelected: true,
+    });
+    expect(partialQualification.blocked).toBe(false);
+
+    // Browser print sequence and local step-card preview still produce the 1,300 mm pallet.
+    const printSequence = sequencedContainerPlacements(container.placements);
+    expect(printSequence.map((p) => p.unitCode)).toEqual(['PLT-TALL-1300']);
+    expect(printSequence[0].loadStepNo).toBe(1);
+    expect(printSequence[0].layerNo).toBe(1);
+    const localCsv = buildContainerStepsCsv(container, ['ORD-FLOOR'], 'zh');
+    expect(localCsv.content).toContain('SmartPack 装柜作业指导书');
+    expect(localCsv.content).toContain('PLT-TALL-1300');
   });
 });

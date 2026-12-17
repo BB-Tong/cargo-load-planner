@@ -757,5 +757,176 @@ describe.skipIf(!hasLivePg)(
         await app.close();
       }
     }, 60_000);
+
+    it('keeps selected and partially-voided operational plans exportable after lowering the same-code door height (R6-P0-3)', async () => {
+      const suffix = crypto.randomBytes(4).toString('hex');
+      const orderId = `${orgId}:ord-snap-${suffix}`;
+      const orderNo = `PG-SNAP-${suffix}`;
+      const tallUnitIds = [`${orgId}:snap-u1-${suffix}`, `${orgId}:snap-u2-${suffix}`];
+      const tallUnitCodes = [`PLT-SNAP-1-${suffix}`, `PLT-SNAP-2-${suffix}`];
+      await withTenantTx(adminPool, orgId, async (client) => {
+        await client.query(
+          `INSERT INTO kd_orders (
+             id, organization_id, order_no, order_batch_no, prod_batch_no, ship_batch_no,
+             brand_code, kd_mode, dest_country, dest_country_name, shipping_line,
+             vehicle_model, set_qty, etd_date, plan_status
+           ) VALUES ($1,$2,$3,$4,$5,$6,'GAC_AION','SKD','KH','柬埔寨','*','AION Y',20,'2026-12-30','UNPLANNED')`,
+          [orderId, orgId, orderNo, `OB-SNAP-1-${suffix}`, `PB-SNAP-1-${suffix}`, `SB-SNAP-1-${suffix}`],
+        );
+        for (let i = 0; i < 2; i++) {
+          await client.query(
+            `INSERT INTO loading_units (
+               id, organization_id, order_id, order_no, brand_code, unit_code, unit_name,
+               part_summary, length_mm, width_mm, height_mm, gross_weight_kg,
+               bearing_level, bearing_source, allow_yaw_90, allow_side_lying, load_priority, is_hazmat
+             ) VALUES ($1,$2,$3,$4,'GAC_AION',$5,'门高快照测试托盘','部件',3000,2300,1300,3000,'A','MANUAL',TRUE,FALSE,1,FALSE)`,
+            [tallUnitIds[i], orgId, orderId, orderNo, tallUnitCodes[i]],
+          );
+          await client.query(
+            `INSERT INTO kd_order_items (
+               id, organization_id, order_id, brand_code, line_no, part_no, part_name,
+               req_qty, packed_qty, pallet_no, loading_unit_id, with_rack_flag, bearing_level, is_hazmat
+             ) VALUES ($1,$2,$3,'GAC_AION','10',$4,'门高快照测试托盘',1,1,$4,$5,FALSE,'A',FALSE)`,
+            [`${orgId}:snap-item-${i}-${suffix}`, orgId, orderId, tallUnitCodes[i], tallUnitIds[i]],
+          );
+        }
+      });
+
+      const app = await buildApp({
+        env,
+        pool: appPool,
+        logger: false,
+        packingRunner: createWorkerPackingRunner(),
+      });
+      try {
+        const headers = { authorization: `Bearer ${plannerToken}` };
+        const solveRes = await app.inject({
+          method: 'POST',
+          url: '/api/v1/plans/solve',
+          headers,
+          payload: {
+            orderIds: [orderId],
+            strategy: { ...DEFAULT_STRATEGY, allowedContainerCodes: ['20GP'] },
+          },
+        });
+        expect(solveRes.statusCode).toBe(201);
+        const solvedPlans = solveRes.json().plans as LoadingPlanCandidate[];
+        const selectable =
+          solvedPlans.find(
+            (p) => p.unplacedCount === 0 && p.containers.length >= 2,
+          ) ??
+          solvedPlans.find((p) => p.unplacedCount === 0 && p.containers.length > 0)!;
+        expect(selectable).toBeDefined();
+        expect(selectable.containers.length).toBeGreaterThanOrEqual(2);
+
+        const selectRes = await app.inject({
+          method: 'POST',
+          url: `/api/v1/plans/${encodeURIComponent(selectable.id)}/select`,
+          headers,
+          payload: { expectedVersion: selectable.version },
+        });
+        expect(selectRes.statusCode).toBe(200);
+        const selectedPlan = selectRes.json().plan as LoadingPlanCandidate;
+        expect(selectedPlan.planStatus).toBe('SELECTED');
+        expect(selectedPlan.containers).toHaveLength(selectable.containers.length);
+        for (const container of selectedPlan.containers) {
+          expect(container.placements.some((p) => p.sizeZMm === 1300)).toBe(true);
+        }
+        const activeContainer = selectedPlan.containers[0];
+        const tallPlacement = activeContainer.placements.find((p) => p.sizeZMm === 1300)!;
+        expect(tallPlacement).toBeDefined();
+
+        // Lower the same-code container door height below the frozen pallet height.
+        await withTenantTx(adminPool, orgId, async (client) => {
+          const specRes = await client.query<{ spec_json: Record<string, unknown> }>(
+            'SELECT spec_json FROM container_type_specs WHERE organization_id = $1 AND code = $2',
+            [orgId, '20GP'],
+          );
+          const nextSpec = { ...specRes.rows[0].spec_json, doorHeightMm: 1200 };
+          await client.query(
+            `UPDATE container_type_specs
+             SET spec_json = $1::jsonb, version = version + 1
+             WHERE organization_id = $2 AND code = $3`,
+            [JSON.stringify(nextSpec), orgId, '20GP'],
+          );
+        });
+
+        // Selected operational plan still exports its 1,300 mm pallet from the frozen snapshot.
+        const selectedExport = await app.inject({
+          method: 'GET',
+          url: `/api/v1/plans/${encodeURIComponent(selectedPlan.id)}/containers/${encodeURIComponent(activeContainer.id)}/steps.csv`,
+          headers,
+        });
+        expect(selectedExport.statusCode).toBe(200);
+        expect(selectedExport.payload).toContain('SmartPack 装柜作业指导书');
+        expect(selectedExport.payload).toContain(tallPlacement.unitCode);
+
+        // An unselected sibling candidate is re-evaluated against the lowered current spec and blocked.
+        const siblingCandidate = solvedPlans.find((p) => p.id !== selectable.id);
+        if (siblingCandidate) {
+          const siblingContainer = siblingCandidate.containers.find(
+            (c) => c.status !== 'VOIDED' && c.placements.some((p) => p.sizeZMm === 1300),
+          );
+          if (siblingContainer) {
+            const siblingExport = await app.inject({
+              method: 'GET',
+              url: `/api/v1/plans/${encodeURIComponent(siblingCandidate.id)}/containers/${encodeURIComponent(siblingContainer.id)}/steps.csv`,
+              headers,
+            });
+            expect(siblingExport.statusCode).toBe(422);
+            expect(['PHYSICAL_VALIDATION_FAILED', 'HARD_CONSTRAINT_FAILED']).toContain(
+              siblingExport.json().error.code,
+            );
+          }
+        }
+
+        // Partial void keeps the remaining effective container operational from the frozen snapshot.
+        const otherContainer = selectedPlan.containers[1];
+        const voidRes = await app.inject({
+          method: 'POST',
+          url: `/api/v1/plans/${encodeURIComponent(selectedPlan.id)}/void-containers`,
+          headers,
+          payload: { containerIds: [otherContainer.id], expectedVersion: selectedPlan.version },
+        });
+        expect(voidRes.statusCode).toBe(200);
+        const partial = voidRes.json().plan as LoadingPlanCandidate;
+        expect(partial.planStatus).toBe('PARTIAL_VOID');
+        const remaining = partial.containers.find((c) => c.status !== 'VOIDED')!;
+        expect(remaining.id).toBe(activeContainer.id);
+        const partialExport = await app.inject({
+          method: 'GET',
+          url: `/api/v1/plans/${encodeURIComponent(selectedPlan.id)}/containers/${encodeURIComponent(remaining.id)}/steps.csv`,
+          headers,
+        });
+        expect(partialExport.statusCode).toBe(200);
+        expect(partialExport.payload).toContain('SmartPack 装柜作业指导书');
+      } finally {
+        await app.close();
+        await withTenantTx(adminPool, orgId, async (client) => {
+          await client.query('DELETE FROM loading_plans WHERE organization_id = $1 AND $2 = ANY(order_ids)', [
+            orgId,
+            orderId,
+          ]);
+          await client.query('DELETE FROM solve_tasks WHERE organization_id = $1 AND $2 = ANY(order_ids)', [
+            orgId,
+            orderId,
+          ]);
+          await client.query('DELETE FROM kd_orders WHERE organization_id = $1 AND id = $2', [orgId, orderId]);
+          const specRes = await client.query<{ spec_json: Record<string, unknown> }>(
+            'SELECT spec_json FROM container_type_specs WHERE organization_id = $1 AND code = $2',
+            [orgId, '20GP'],
+          );
+          if (specRes.rows[0]) {
+            const restored = { ...specRes.rows[0].spec_json, doorHeightMm: 2280 };
+            await client.query(
+              `UPDATE container_type_specs
+               SET spec_json = $1::jsonb, version = version + 1
+               WHERE organization_id = $2 AND code = $3`,
+              [JSON.stringify(restored), orgId, '20GP'],
+            );
+          }
+        });
+      }
+    }, 60_000);
   },
 );
