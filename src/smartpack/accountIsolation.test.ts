@@ -1716,4 +1716,115 @@ describe('R5-P0-3 in-flight select/save draft lock, revision guard and pending b
     secondDeferred.resolve({ plan: repackedPlan });
     await secondPromise;
   });
+
+  it('blocks single-container repack while another container has unsaved draft edits, then preserves them after save', async () => {
+    const storage = createMemoryStorage();
+    (globalThis as { window?: unknown }).window = { sessionStorage: storage };
+    const orderA = makeOrder('ord-a', 'AION-001', 'GAC_AION');
+    const unitA = makeUnit('unit-a', orderA.id, orderA.orderNo);
+    const unitB = makeUnit('unit-b', orderA.id, orderA.orderNo);
+    const basePlan = makePlan('plan-a', 'PLAN-A-01', 'GAC_AION', orderA.id, unitA.id);
+    const containerB: SolvedContainer = {
+      ...(JSON.parse(JSON.stringify(basePlan.containers[0])) as SolvedContainer),
+      id: 'plan-a-c2',
+      containerSeq: 2,
+      placements: [
+        {
+          ...basePlan.containers[0].placements[0],
+          unitId: unitB.id,
+          unitCode: unitB.unitCode,
+          unitName: unitB.unitName,
+          posXMm: 2400,
+        },
+      ],
+      unitCount: 1,
+    };
+    const plan: LoadingPlanCandidate = {
+      ...basePlan,
+      totalContainers: 2,
+      containers: [basePlan.containers[0], containerB],
+    };
+    const containerAId = plan.containers[0].id;
+
+    mockApiState.authLogin.mockResolvedValueOnce({ user: userA });
+    await useAuthStore.getState().login('planner_aion', 'pass');
+    mockApiState.ordersList.mockResolvedValueOnce({
+      orders: [orderA],
+      items: [],
+      units: [unitA, unitB],
+    });
+    mockApiState.plansList.mockResolvedValueOnce({ plans: [plan] });
+    await useSmartPackStore.getState().hydrateAll();
+
+    // Unsaved edit on container B (2,400 mm -> 2,500 mm) writes a session backup.
+    useSmartPackStore.getState().updatePlacementInDraft(containerB.id, unitB.id, {
+      x: 2500,
+      y: 676,
+      z: 0,
+    });
+    expect(loadDraftFromSession(userA.userId, plan.id, storage)?.containers[1].placements[0].posXMm).toBe(2500);
+
+    // Repacking A must not send a request that would revert B from the persisted plan.
+    await useSmartPackStore.getState().repackDraftSingleContainer(containerAId);
+    expect(mockApiState.plansRepackContainer).not.toHaveBeenCalled();
+    let state = useSmartPackStore.getState();
+    expect(state.draftEditLock).toBeNull();
+    expect(state.savingDraft).toBe(false);
+    expect(state.editorDraft?.dirty).toBe(true);
+    expect(
+      state.editorDraft?.containers.find((c) => c.id === containerB.id)?.placements[0].posXMm,
+    ).toBe(2500);
+    expect(state.toast?.kind).toBe('warn');
+    expect(state.toast?.text).toBe(t('sp.toast.repackBlockedUnsavedOtherContainers'));
+    expect(loadDraftFromSession(userA.userId, plan.id, storage)?.containers[1].placements[0].posXMm).toBe(2500);
+
+    // Saving first persists B's edit, then repacking A keeps B at 2,500 mm.
+    const savedContainers = JSON.parse(
+      JSON.stringify(useSmartPackStore.getState().editorDraft!.containers),
+    ) as SolvedContainer[];
+    const savedPlan: LoadingPlanCandidate = {
+      ...plan,
+      version: 2,
+      currentVersionNo: 2,
+      containers: savedContainers,
+    };
+    mockApiState.plansSaveDraft.mockResolvedValueOnce({ plan: savedPlan });
+    mockApiState.ordersList.mockResolvedValue({ orders: [orderA], items: [], units: [unitA, unitB] });
+    mockApiState.plansList.mockResolvedValueOnce({ plans: [savedPlan] });
+    await useSmartPackStore.getState().saveEditorDraft();
+    state = useSmartPackStore.getState();
+    expect(state.editorDraft?.baseVersion).toBe(2);
+    expect(state.editorDraft?.dirty).toBe(false);
+
+    const repackedContainers = JSON.parse(JSON.stringify(savedContainers)) as SolvedContainer[];
+    repackedContainers[0].placements[0].posXMm = 4000;
+    const repackedPlan: LoadingPlanCandidate = {
+      ...savedPlan,
+      version: 3,
+      currentVersionNo: 3,
+      containers: repackedContainers,
+    };
+    mockApiState.plansRepackContainer.mockResolvedValueOnce({ plan: repackedPlan });
+    mockApiState.ordersList.mockResolvedValue({ orders: [orderA], items: [], units: [unitA, unitB] });
+    mockApiState.plansList.mockResolvedValue({ plans: [repackedPlan] });
+    await useSmartPackStore.getState().repackDraftSingleContainer(containerAId);
+
+    expect(mockApiState.plansRepackContainer).toHaveBeenCalledWith(
+      plan.id,
+      expect.objectContaining({ containerId: containerAId, expectedVersion: 2 }),
+    );
+    state = useSmartPackStore.getState();
+    expect(state.draftEditLock).toBeNull();
+    expect(state.savingDraft).toBe(false);
+    expect(state.editorDraft?.baseVersion).toBe(3);
+    expect(state.editorDraft?.dirty).toBe(false);
+    expect(state.editorDraft?.containers[0].placements[0].posXMm).toBe(4000);
+    expect(
+      state.editorDraft?.containers.find((c) => c.id === containerB.id)?.placements[0].posXMm,
+    ).toBe(2500);
+    expect(loadDraftFromSession(userA.userId, plan.id, storage)).toBeNull();
+    expect(state.toast?.text).toBe(
+      t('sp.toast.repackContainerOk', { version: 3, pct: repackedPlan.weightedLoadPct }),
+    );
+  });
 });

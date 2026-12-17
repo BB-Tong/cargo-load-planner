@@ -1889,6 +1889,7 @@ export const en = {
   'sp.toast.containerTypeChanged': 'Switched container type to {code}; run Single-Container Repack or Save Changes',
   'sp.toast.repackContainerOk': 'Single-container server repack completed (v{version}, weighted load {pct}%)',
   'sp.toast.repackConflict': 'Plan version conflict; local edits saved in browser draft. Refresh and try again',
+  'sp.toast.repackBlockedUnsavedOtherContainers': 'Other containers have unsaved 3D draft changes; save changes first before repacking a single container',
   'sp.toast.repackContainerFailed': 'Single-container server repack failed',
   'sp.toast.repackOrderOk': 'Order-level server repack completed (v{version}, weighted load {pct}%)',
   'sp.toast.repackOrderFailed': 'Order-level repack failed',

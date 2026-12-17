@@ -363,6 +363,40 @@ export function isSelectBlockedByPendingRecoveredDraft(
   return loadDraftFromSession(userId, planId) !== null;
 }
 
+function canonicalJson(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(',')}]`;
+  if (value && typeof value === 'object') {
+    const obj = value as Record<string, unknown>;
+    return `{${Object.keys(obj)
+      .sort()
+      .map((key) => `${JSON.stringify(key)}:${canonicalJson(obj[key])}`)
+      .join(',')}}`;
+  }
+  return JSON.stringify(value) ?? 'null';
+}
+
+/**
+ * R7-P0-4: A single-container repack only sends the target container to the server; every
+ * other container in the response comes from the persisted plan. If the local draft has
+ * unsaved edits on any other container, applying that response would silently revert those
+ * edits and clear their session backup, so the planner must save first.
+ */
+export function hasUnsavedEditsOnOtherContainers(
+  draft: Editor3DDraft,
+  plan: LoadingPlanCandidate,
+  targetContainerId: string,
+): boolean {
+  const baseline = getEffectiveOperationalContainers(plan.containers);
+  const baselineById = new Map(baseline.map((container) => [container.id, container]));
+  const otherBaseline = baseline.filter((container) => container.id !== targetContainerId);
+  const otherDraft = draft.containers.filter((container) => container.id !== targetContainerId);
+  if (otherDraft.length !== otherBaseline.length) return true;
+  return otherDraft.some((container) => {
+    const base = baselineById.get(container.id);
+    return !base || canonicalJson(container) !== canonicalJson(base);
+  });
+}
+
 export function buildDraftForPlan(plan: LoadingPlanCandidate | undefined): Editor3DDraft | null {
   if (!plan) return null;
   const clonedContainers: SolvedContainer[] = getEffectiveOperationalContainers(
@@ -1398,6 +1432,10 @@ export const useSmartPackStore = create<SmartPackState>((set, get) => {
     const ctn = draft.containers.find((c) => c.id === containerId);
     const plan = state.plans.find((p) => p.id === draft.planId);
     if (!ctn || !plan) return;
+    if (hasUnsavedEditsOnOtherContainers(draft, plan, containerId)) {
+      get().showToast(t('sp.toast.repackBlockedUnsavedOtherContainers'), 'warn');
+      return;
+    }
     const unitIds = ctn.placements.map((p) => p.unitId);
     const ctx = captureSessionContext();
     const snapshot = captureDraftRequestSnapshot(draft);

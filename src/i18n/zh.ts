@@ -1891,6 +1891,7 @@ export const zh: Record<MessageKey, string> = {
   'sp.toast.containerTypeChanged': '已切换柜型为 {code}，建议点击「单柜重算」或「保存修改」',
   'sp.toast.repackContainerOk': '单柜服务端重算完成（v{version}，加权装载率 {pct}%）',
   'sp.toast.repackConflict': '方案版本冲突，本地修改已保存在浏览器草稿中，请刷新后再试',
+  'sp.toast.repackBlockedUnsavedOtherContainers': '其他货柜存在未保存的 3D 草稿修改，请先点击「保存修改」后再执行单柜重算',
   'sp.toast.repackContainerFailed': '单柜服务端重算失败',
   'sp.toast.repackOrderOk': '订单级服务端重算完成（v{version}，新加权装载率 {pct}%）',
   'sp.toast.repackOrderFailed': '订单全量重算失败',
