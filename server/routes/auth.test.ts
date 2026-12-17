@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import { SignJWT } from 'jose';
 import { describe, expect, it } from 'vitest';
 import { buildApp } from '../app';
+import { PAGE_SESSION_HEADER, signPageSessionToken, verifyPageSessionToken } from '../auth/pageSession';
 import { hashPassword, verifyPassword } from '../auth/password';
 import { loadEnv } from '../config/env';
 import type { DbClient, DbPool, QueryResultLike } from '../db/pool';
@@ -401,10 +402,15 @@ describe('auth routes & scrypt password security', () => {
       expect(changeRes.json().user.mustChangePassword).toBe(false);
 
       const newCookies = cookieHeaderFromRes(changeRes);
+      const newPageSessionToken = changeRes.json().pageSessionToken;
+      expect(typeof newPageSessionToken).toBe('string');
       const allowedAdmin = await app.inject({
         method: 'GET',
         url: '/api/v1/admin/users',
-        headers: { cookie: newCookies },
+        headers: {
+          cookie: newCookies,
+          'x-sp-page-session': newPageSessionToken,
+        },
       });
       expect(allowedAdmin.statusCode).toBe(200);
       expect(Array.isArray(allowedAdmin.json().users)).toBe(true);
@@ -485,6 +491,8 @@ describe('auth routes & scrypt password security', () => {
         headers: { cookie: serializeCookieJar(jar) },
       });
       expect(refreshRes.statusCode).toBe(200);
+      const refreshPageSessionToken = refreshRes.json().pageSessionToken;
+      expect(typeof refreshPageSessionToken).toBe('string');
       applySetCookiesToJar(jar, refreshRes.cookies);
       expect(jar.has('sp_access_token')).toBe(true);
       expect(jar.has('sp_refresh_token')).toBe(true);
@@ -492,7 +500,10 @@ describe('auth routes & scrypt password security', () => {
       const retryRes = await app.inject({
         method: 'GET',
         url: '/api/v1/admin/users',
-        headers: { cookie: serializeCookieJar(jar) },
+        headers: {
+          cookie: serializeCookieJar(jar),
+          'x-sp-page-session': refreshPageSessionToken,
+        },
       });
       expect(retryRes.statusCode).toBe(200);
       expect(Array.isArray(retryRes.json().users)).toBe(true);
@@ -579,6 +590,217 @@ describe('auth routes & scrypt password security', () => {
         headers: { cookie: serializeCookieJar(newJar) },
       });
       expect(refreshRes.statusCode).toBe(200);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('rejects cross-tab page-session identity mismatches for reads and writes while accepting same-account requests (R4-P0-1)', async () => {
+    const orgId = '11111111-1111-4111-8111-111111111111';
+    const userAId = '22222222-2222-4222-8222-222222222222';
+    const userBId = '44444444-4444-4444-8444-444444444444';
+    const passHash = await hashPassword('CrossTab@123456');
+    const env = loadEnv({ NODE_ENV: 'test' });
+    const pool = createAuthTestPool(orgId, [
+      {
+        id: userAId,
+        organization_id: orgId,
+        username: 'admin_a',
+        display_name: 'Admin A',
+        password_hash: passHash,
+        role_code: 'BIZ_ADMIN',
+        allowed_brands: ['GAC_AION', 'GAC_TRUMPCHI'],
+        status: 'ACTIVE',
+        must_change_password: false,
+        last_login_at: null,
+        version: 1,
+        created_at: new Date().toISOString(),
+        updated_at: new Date().toISOString(),
+      },
+      {
+        id: userBId,
+        organization_id: orgId,
+        username: 'admin_b',
+        display_name: 'Admin B',
+        password_hash: passHash,
+        role_code: 'BIZ_ADMIN',
+        allowed_brands: ['GAC_AION'],
+        status: 'ACTIVE',
+        must_change_password: false,
+        last_login_at: null,
+        version: 1,
+        created_at: new Date().toISOString(),
+        updated_at: new Date().toISOString(),
+      },
+    ]);
+    const app = await buildApp({ env, pool, logger: false });
+
+    try {
+      // Tab A signs in as admin_a and binds its page session token.
+      const loginA = await app.inject({
+        method: 'POST',
+        url: '/api/v1/auth/login',
+        payload: { username: 'admin_a', password: 'CrossTab@123456' },
+      });
+      expect(loginA.statusCode).toBe(200);
+      const bodyA = loginA.json();
+      expect(typeof bodyA.pageSessionToken).toBe('string');
+      const cookiesA = cookieHeaderFromRes(loginA);
+
+      const claimsA = await verifyPageSessionToken(bodyA.pageSessionToken, env.JWT_SECRET);
+      expect(claimsA).not.toBeNull();
+      expect(claimsA?.userId).toBe(userAId);
+      expect(claimsA?.organizationId).toBe(orgId);
+
+      // Same-account control: tab A reads and reaches write validation normally.
+      const readA = await app.inject({
+        method: 'GET',
+        url: '/api/v1/admin/users',
+        headers: { cookie: cookiesA, [PAGE_SESSION_HEADER]: bodyA.pageSessionToken },
+      });
+      expect(readA.statusCode).toBe(200);
+      const writeA = await app.inject({
+        method: 'POST',
+        url: '/api/v1/admin/users',
+        headers: { cookie: cookiesA, [PAGE_SESSION_HEADER]: bodyA.pageSessionToken },
+        payload: {},
+      });
+      expect(writeA.statusCode).toBe(400);
+      expect(writeA.json().error.code).toBe('VALIDATION_ERROR');
+
+      // Tab B signs in as admin_b in the same browser; the shared cookie jar now belongs to admin_b.
+      const loginB = await app.inject({
+        method: 'POST',
+        url: '/api/v1/auth/login',
+        payload: { username: 'admin_b', password: 'CrossTab@123456' },
+      });
+      expect(loginB.statusCode).toBe(200);
+      const bodyB = loginB.json();
+      const cookiesB = cookieHeaderFromRes(loginB);
+      expect(bodyB.pageSessionToken).not.toBe(bodyA.pageSessionToken);
+      const claimsB = await verifyPageSessionToken(bodyB.pageSessionToken, env.JWT_SECRET);
+      expect(claimsB?.userId).toBe(userBId);
+      expect(claimsB?.sid).not.toBe(claimsA?.sid);
+
+      // Tab A's bound page session is now stale: both reads and writes must be rejected,
+      // never executed under admin_b's cookie identity.
+      const staleRead = await app.inject({
+        method: 'GET',
+        url: '/api/v1/admin/users',
+        headers: { cookie: cookiesB, [PAGE_SESSION_HEADER]: bodyA.pageSessionToken },
+      });
+      expect(staleRead.statusCode).toBe(401);
+      expect(staleRead.json().error.code).toBe('SESSION_IDENTITY_MISMATCH');
+
+      const staleWrite = await app.inject({
+        method: 'POST',
+        url: '/api/v1/admin/users',
+        headers: { cookie: cookiesB, [PAGE_SESSION_HEADER]: bodyA.pageSessionToken },
+        payload: {
+          username: 'intruder',
+          displayName: 'Intruder',
+          password: 'StrongPass@2026',
+          role: 'OPERATOR',
+          allowedBrands: ['GAC_AION'],
+        },
+      });
+      expect(staleWrite.statusCode).toBe(401);
+      expect(staleWrite.json().error.code).toBe('SESSION_IDENTITY_MISMATCH');
+
+      // Cookie-authenticated business requests without a page session identifier are also rejected.
+      const missingHeader = await app.inject({
+        method: 'GET',
+        url: '/api/v1/admin/users',
+        headers: { cookie: cookiesB },
+      });
+      expect(missingHeader.statusCode).toBe(401);
+      expect(missingHeader.json().error.code).toBe('PAGE_SESSION_REQUIRED');
+
+      // Tampered tokens and authorization claims that differ from the live account are rejected.
+      const tampered = await app.inject({
+        method: 'GET',
+        url: '/api/v1/admin/users',
+        headers: { cookie: cookiesB, [PAGE_SESSION_HEADER]: `${bodyB.pageSessionToken}x` },
+      });
+      expect(tampered.statusCode).toBe(401);
+      expect(tampered.json().error.code).toBe('SESSION_IDENTITY_MISMATCH');
+
+      const widenedBrandsToken = await signPageSessionToken(
+        {
+          userId: userBId,
+          organizationId: orgId,
+          role: 'BIZ_ADMIN',
+          allowedBrands: ['GAC_AION', 'GAC_TRUMPCHI'],
+        },
+        env.JWT_SECRET,
+      );
+      const narrowedRequest = await app.inject({
+        method: 'GET',
+        url: '/api/v1/admin/users',
+        headers: { cookie: cookiesB, [PAGE_SESSION_HEADER]: widenedBrandsToken },
+      });
+      expect(narrowedRequest.statusCode).toBe(401);
+      expect(narrowedRequest.json().error.code).toBe('SESSION_IDENTITY_MISMATCH');
+
+      const roleMismatchToken = await signPageSessionToken(
+        {
+          userId: userBId,
+          organizationId: orgId,
+          role: 'LOAD_PLANNER',
+          allowedBrands: ['GAC_AION'],
+        },
+        env.JWT_SECRET,
+      );
+      const roleMismatch = await app.inject({
+        method: 'GET',
+        url: '/api/v1/admin/users',
+        headers: { cookie: cookiesB, [PAGE_SESSION_HEADER]: roleMismatchToken },
+      });
+      expect(roleMismatch.statusCode).toBe(401);
+      expect(roleMismatch.json().error.code).toBe('SESSION_IDENTITY_MISMATCH');
+
+      // Same-account control with admin_b's own page session token succeeds.
+      const readB = await app.inject({
+        method: 'GET',
+        url: '/api/v1/admin/users',
+        headers: { cookie: cookiesB, [PAGE_SESSION_HEADER]: bodyB.pageSessionToken },
+      });
+      expect(readB.statusCode).toBe(200);
+      const writeB = await app.inject({
+        method: 'POST',
+        url: '/api/v1/admin/users',
+        headers: { cookie: cookiesB, [PAGE_SESSION_HEADER]: bodyB.pageSessionToken },
+        payload: {},
+      });
+      expect(writeB.statusCode).toBe(400);
+      expect(writeB.json().error.code).toBe('VALIDATION_ERROR');
+
+      // Anchor-navigated requests can carry the same page token in the query string.
+      const queryReadB = await app.inject({
+        method: 'GET',
+        url: `/api/v1/admin/users?pageSession=${encodeURIComponent(bodyB.pageSessionToken)}`,
+        headers: { cookie: cookiesB },
+      });
+      expect(queryReadB.statusCode).toBe(200);
+      const queryMismatch = await app.inject({
+        method: 'GET',
+        url: `/api/v1/admin/users?pageSession=${encodeURIComponent(bodyA.pageSessionToken)}`,
+        headers: { cookie: cookiesB },
+      });
+      expect(queryMismatch.statusCode).toBe(401);
+      expect(queryMismatch.json().error.code).toBe('SESSION_IDENTITY_MISMATCH');
+
+      // Identity probe returns the server-verified user and a fresh page session token
+      // so the browser can detect a cross-tab account switch on reload.
+      const meB = await app.inject({
+        method: 'GET',
+        url: '/api/v1/auth/me',
+        headers: { cookie: cookiesB, [PAGE_SESSION_HEADER]: bodyA.pageSessionToken },
+      });
+      expect(meB.statusCode).toBe(200);
+      expect(meB.json().user.userId).toBe(userBId);
+      expect(typeof meB.json().pageSessionToken).toBe('string');
+      expect(meB.json().pageSessionToken).not.toBe(bodyA.pageSessionToken);
     } finally {
       await app.close();
     }

@@ -46,6 +46,8 @@ const API_ERROR_KEY_MAP: Partial<Record<string, MessageKey>> = {
   REFRESH_MISSING: 'sp.api.err.REFRESH_MISSING',
   REFRESH_INVALID: 'sp.api.err.REFRESH_INVALID',
   REFRESH_EXPIRED: 'sp.api.err.REFRESH_EXPIRED',
+  SESSION_IDENTITY_MISMATCH: 'sp.api.err.SESSION_IDENTITY_MISMATCH',
+  PAGE_SESSION_REQUIRED: 'sp.api.err.PAGE_SESSION_REQUIRED',
   USER_DISABLED_OR_MISSING: 'sp.api.err.USER_DISABLED_OR_MISSING',
   PASSWORD_CHANGE_REQUIRED: 'sp.api.err.PASSWORD_CHANGE_REQUIRED',
   SAME_PASSWORD: 'sp.api.err.SAME_PASSWORD',
@@ -223,9 +225,38 @@ export function translateApiError(
 }
 
 let sessionExpiredHandler: ((message: string) => void) | null = null;
-let activeRefreshPromise: Promise<boolean> | null = null;
+type RefreshOutcome = 'ok' | 'failed' | 'mismatch';
+let activeRefreshPromise: Promise<RefreshOutcome> | null = null;
 let activeRefreshEpoch = 0;
 let apiSessionEpoch = 0;
+
+export const PAGE_SESSION_HEADER = 'x-sp-page-session';
+const PAGE_SESSION_STORAGE_KEY = 'smartpack:api-page-session';
+const PAGE_SESSION_BROADCAST_KEY = 'smartpack:api-page-session-broadcast';
+const PAGE_SESSION_CHANNEL_NAME = 'smartpack-api-page-session';
+
+export interface PageSessionIdentity {
+  userId: string;
+  organizationId: string;
+  role: string;
+  allowedBrands: string[];
+}
+
+interface PageSessionBinding {
+  token: string;
+  identityKey: string;
+}
+
+type PageSessionCrossTabMessage =
+  | { type: 'identity-changed'; identityKey: string }
+  | { type: 'logout' };
+
+let memoryPageSessionBinding: PageSessionBinding | null = null;
+let pageSessionBindingLoaded = false;
+let pageSessionMismatchHandled = false;
+let crossTabSyncInitialized = false;
+let pageSessionChannel: BroadcastChannel | null = null;
+let pageSessionStorageListener: ((event: StorageEvent) => void) | null = null;
 
 export function getApiSessionEpoch(): number {
   return apiSessionEpoch;
@@ -240,6 +271,254 @@ export function bumpApiSessionEpoch(): number {
 
 export function setSessionExpiredHandler(fn: (message: string) => void): void {
   sessionExpiredHandler = fn;
+}
+
+function normalizePageSessionBrands(brands: readonly string[]): string[] {
+  return Array.from(new Set(brands.filter((b) => typeof b === 'string'))).sort();
+}
+
+function buildPageSessionIdentity(user: unknown): PageSessionIdentity | null {
+  if (!user || typeof user !== 'object') return null;
+  const u = user as Partial<AuthUser>;
+  if (
+    typeof u.userId !== 'string' ||
+    !u.userId ||
+    typeof u.organizationId !== 'string' ||
+    !u.organizationId ||
+    typeof u.role !== 'string' ||
+    !u.role ||
+    !Array.isArray(u.allowedBrands)
+  ) {
+    return null;
+  }
+  return {
+    userId: u.userId,
+    organizationId: u.organizationId,
+    role: u.role,
+    allowedBrands: normalizePageSessionBrands(u.allowedBrands),
+  };
+}
+
+function pageSessionIdentityKey(identity: PageSessionIdentity): string {
+  return `${identity.organizationId}:${identity.userId}:${identity.role}:${identity.allowedBrands.join(',')}`;
+}
+
+function getPageSessionStorage(): Storage | null {
+  try {
+    if (typeof window === 'undefined') return null;
+    return window.sessionStorage ?? null;
+  } catch {
+    return null;
+  }
+}
+
+function reloadCurrentPage(): void {
+  try {
+    if (typeof window === 'undefined') return;
+    const locationLike = (window as unknown as { location?: { reload?: () => void } }).location;
+    if (locationLike && typeof locationLike.reload === 'function') locationLike.reload();
+  } catch {
+    // ignore navigation errors in restricted environments
+  }
+}
+
+function handlePageSessionIdentityMismatch(): void {
+  if (pageSessionMismatchHandled) return;
+  pageSessionMismatchHandled = true;
+  clearStoredPageSessionBinding();
+  const message = t('sp.auth.sessionIdentityMismatchNotice');
+  sessionExpiredHandler?.(message);
+  reloadCurrentPage();
+}
+
+function handleCrossTabSessionMessage(message: unknown): void {
+  if (!message || typeof message !== 'object') return;
+  const msg = message as { type?: unknown; identityKey?: unknown };
+  const binding = loadPageSessionBinding();
+  if (!binding) return;
+  if (msg.type === 'logout') {
+    handlePageSessionIdentityMismatch();
+    return;
+  }
+  if (
+    msg.type === 'identity-changed' &&
+    typeof msg.identityKey === 'string' &&
+    msg.identityKey !== binding.identityKey
+  ) {
+    handlePageSessionIdentityMismatch();
+  }
+}
+
+function ensureCrossTabSync(): void {
+  if (crossTabSyncInitialized) return;
+  crossTabSyncInitialized = true;
+  try {
+    if (typeof window === 'undefined' || typeof window.addEventListener !== 'function') return;
+    const channelCtor =
+      (window as unknown as { BroadcastChannel?: typeof BroadcastChannel }).BroadcastChannel ??
+      (globalThis as { BroadcastChannel?: typeof BroadcastChannel }).BroadcastChannel;
+    if (typeof channelCtor === 'function') {
+      pageSessionChannel = new channelCtor(PAGE_SESSION_CHANNEL_NAME);
+      const onMessage = (event: { data?: unknown }) => handleCrossTabSessionMessage(event?.data);
+      if (typeof pageSessionChannel.addEventListener === 'function') {
+        pageSessionChannel.addEventListener('message', onMessage as EventListener);
+      } else {
+        pageSessionChannel.onmessage = onMessage as (ev: MessageEvent) => void;
+      }
+    }
+    pageSessionStorageListener = (event: StorageEvent) => {
+      if (event.key !== PAGE_SESSION_BROADCAST_KEY || !event.newValue) return;
+      try {
+        handleCrossTabSessionMessage(JSON.parse(event.newValue));
+      } catch {
+        // ignore malformed cross-tab payloads
+      }
+    };
+    window.addEventListener('storage', pageSessionStorageListener as EventListener);
+  } catch {
+    // Cross-tab sync is best-effort; server-side page-session checks still protect requests.
+  }
+}
+
+function broadcastCrossTabSessionMessage(message: PageSessionCrossTabMessage): void {
+  if (typeof window === 'undefined') return;
+  ensureCrossTabSync();
+  try {
+    pageSessionChannel?.postMessage(message);
+  } catch {
+    // ignore cross-tab channel failures
+  }
+  try {
+    const storage = (window as unknown as { localStorage?: Storage }).localStorage;
+    if (storage) {
+      storage.setItem(
+        PAGE_SESSION_BROADCAST_KEY,
+        JSON.stringify({ ...message, nonce: `${Date.now()}-${Math.random()}` }),
+      );
+    }
+  } catch {
+    // ignore storage failures
+  }
+}
+
+function loadPageSessionBinding(): PageSessionBinding | null {
+  if (pageSessionBindingLoaded) return memoryPageSessionBinding;
+  pageSessionBindingLoaded = true;
+  try {
+    const storage = getPageSessionStorage();
+    if (!storage) return null;
+    const raw = storage.getItem(PAGE_SESSION_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<PageSessionBinding> | null;
+    if (parsed && typeof parsed.token === 'string' && typeof parsed.identityKey === 'string') {
+      memoryPageSessionBinding = { token: parsed.token, identityKey: parsed.identityKey };
+      ensureCrossTabSync();
+    }
+  } catch {
+    memoryPageSessionBinding = null;
+  }
+  return memoryPageSessionBinding;
+}
+
+function savePageSessionBinding(binding: PageSessionBinding): void {
+  memoryPageSessionBinding = binding;
+  pageSessionBindingLoaded = true;
+  pageSessionMismatchHandled = false;
+  try {
+    const storage = getPageSessionStorage();
+    if (storage) storage.setItem(PAGE_SESSION_STORAGE_KEY, JSON.stringify(binding));
+  } catch {
+    // Storage may be unavailable; the in-memory binding still serves this page.
+  }
+  ensureCrossTabSync();
+}
+
+function clearStoredPageSessionBinding(): void {
+  memoryPageSessionBinding = null;
+  pageSessionBindingLoaded = true;
+  try {
+    const storage = getPageSessionStorage();
+    if (storage) storage.removeItem(PAGE_SESSION_STORAGE_KEY);
+  } catch {
+    // ignore storage errors
+  }
+}
+
+export function clearPageSessionBinding(): void {
+  clearStoredPageSessionBinding();
+  pageSessionMismatchHandled = false;
+}
+
+export function resetPageSessionForTests(): void {
+  clearStoredPageSessionBinding();
+  pageSessionMismatchHandled = false;
+  try {
+    pageSessionChannel?.close();
+  } catch {
+    // ignore channel close errors
+  }
+  pageSessionChannel = null;
+  try {
+    if (
+      pageSessionStorageListener &&
+      typeof window !== 'undefined' &&
+      typeof window.removeEventListener === 'function'
+    ) {
+      window.removeEventListener('storage', pageSessionStorageListener as EventListener);
+    }
+  } catch {
+    // ignore listener cleanup errors
+  }
+  pageSessionStorageListener = null;
+  crossTabSyncInitialized = false;
+  pageSessionBindingLoaded = false;
+  memoryPageSessionBinding = null;
+}
+
+function isAuthIdentityResponsePath(url: string): boolean {
+  return (
+    url.includes('/auth/login') ||
+    url.includes('/auth/refresh') ||
+    url.includes('/auth/me') ||
+    url.includes('/auth/change-password')
+  );
+}
+
+function isPageSessionErrorCode(code: string | null | undefined): boolean {
+  return code === 'SESSION_IDENTITY_MISMATCH' || code === 'PAGE_SESSION_REQUIRED';
+}
+
+function applyServerAuthResponse(url: string, payload: unknown): boolean {
+  if (url.includes('/auth/logout')) {
+    clearStoredPageSessionBinding();
+    broadcastCrossTabSessionMessage({ type: 'logout' });
+    return true;
+  }
+  if (!isAuthIdentityResponsePath(url)) return true;
+  if (!payload || typeof payload !== 'object') return true;
+  const data = payload as { user?: unknown; pageSessionToken?: unknown };
+  const token = typeof data.pageSessionToken === 'string' ? data.pageSessionToken.trim() : '';
+  const identity = buildPageSessionIdentity(data.user);
+  if (!identity) return true;
+  const identityKey = pageSessionIdentityKey(identity);
+  const existing = loadPageSessionBinding();
+  const isLogin = url.includes('/auth/login');
+  if (!isLogin && existing && existing.identityKey !== identityKey) {
+    handlePageSessionIdentityMismatch();
+    return false;
+  }
+  const effectiveToken = token || existing?.token || '';
+  savePageSessionBinding({ token: effectiveToken, identityKey });
+  const identityChanged = !existing || existing.identityKey !== identityKey;
+  if (isLogin || identityChanged) {
+    broadcastCrossTabSessionMessage({ type: 'identity-changed', identityKey });
+  }
+  return true;
+}
+
+function getPageSessionToken(): string {
+  const binding = loadPageSessionBinding();
+  return binding?.token ?? '';
 }
 
 function isAuthEndpoint(path: string): boolean {
@@ -268,20 +547,42 @@ async function parseErrorResponse(res: Response): Promise<ApiError> {
   return new ApiError(res.status, 'REQUEST_ERROR', translateApiError('REQUEST_ERROR', res.status));
 }
 
-async function tryRefreshSession(expectedEpoch: number): Promise<boolean> {
+async function peekErrorCode(res: Response): Promise<string | null> {
+  try {
+    const json = (await res.clone().json()) as { error?: { code?: unknown } };
+    return typeof json?.error?.code === 'string' ? json.error.code : null;
+  } catch {
+    return null;
+  }
+}
+
+async function tryRefreshSession(expectedEpoch: number): Promise<RefreshOutcome> {
   if (activeRefreshPromise && activeRefreshEpoch === expectedEpoch) {
     return activeRefreshPromise;
   }
-  let pending!: Promise<boolean>;
+  let pending!: Promise<RefreshOutcome>;
   pending = (async () => {
     try {
       const res = await fetch('/api/v1/auth/refresh', {
         method: 'POST',
         credentials: 'include',
       });
-      return res.ok && apiSessionEpoch === expectedEpoch;
+      if (!res.ok) return 'failed';
+      if (apiSessionEpoch !== expectedEpoch) return 'failed';
+      let payload: unknown = null;
+      try {
+        payload = await res.json();
+      } catch {
+        payload = null;
+      }
+      if (apiSessionEpoch !== expectedEpoch) return 'failed';
+      if (payload !== null) {
+        const applied = applyServerAuthResponse('/auth/refresh', payload);
+        if (!applied) return 'mismatch';
+      }
+      return apiSessionEpoch === expectedEpoch ? 'ok' : 'failed';
     } catch {
-      return false;
+      return 'failed';
     } finally {
       if (activeRefreshPromise === pending) {
         activeRefreshPromise = null;
@@ -320,19 +621,36 @@ export async function requestJson<T>(
     }
   }
 
-  const doFetch = () =>
-    fetch(url, {
+  const doFetch = () => {
+    const attemptHeaders = new Headers(headers);
+    if (isSessionScoped) {
+      const pageSessionToken = getPageSessionToken();
+      if (pageSessionToken) {
+        attemptHeaders.set(PAGE_SESSION_HEADER, pageSessionToken);
+      } else {
+        attemptHeaders.delete(PAGE_SESSION_HEADER);
+      }
+    }
+    return fetch(url, {
       ...init,
-      headers,
+      headers: attemptHeaders,
       body,
       credentials: 'include',
     });
+  };
 
   let res: Response;
   try {
     res = await doFetch();
   } catch {
+    if (url.includes('/auth/logout')) {
+      applyServerAuthResponse('/auth/logout', null);
+    }
     throw new ApiError(0, 'NETWORK_ERROR', translateApiError('NETWORK_ERROR', 0));
+  }
+
+  if (url.includes('/auth/logout')) {
+    applyServerAuthResponse('/auth/logout', null);
   }
 
   if (isSessionScoped && apiSessionEpoch !== reqSessionEpoch) {
@@ -340,11 +658,23 @@ export async function requestJson<T>(
   }
 
   if (res.status === 401 && !isAuthEndpoint(url)) {
-    const refreshed = await tryRefreshSession(reqSessionEpoch);
+    const peekedCode = await peekErrorCode(res);
+    if (isPageSessionErrorCode(peekedCode)) {
+      handlePageSessionIdentityMismatch();
+      throw await parseErrorResponse(res);
+    }
+    const outcome = await tryRefreshSession(reqSessionEpoch);
+    if (outcome === 'mismatch') {
+      throw new ApiError(
+        401,
+        'SESSION_IDENTITY_MISMATCH',
+        translateApiError('SESSION_IDENTITY_MISMATCH', 401),
+      );
+    }
     if (apiSessionEpoch !== reqSessionEpoch) {
       throw new ApiError(401, 'STALE_SESSION', translateApiError('UNAUTHORIZED', 401));
     }
-    if (refreshed) {
+    if (outcome === 'ok') {
       try {
         res = await doFetch();
       } catch {
@@ -356,6 +686,8 @@ export async function requestJson<T>(
     } else {
       const err = await parseErrorResponse(res);
       if (apiSessionEpoch === reqSessionEpoch) {
+        clearStoredPageSessionBinding();
+        broadcastCrossTabSessionMessage({ type: 'logout' });
         sessionExpiredHandler?.(err.message);
       }
       throw err;
@@ -363,7 +695,11 @@ export async function requestJson<T>(
   }
 
   if (!res.ok) {
-    throw await parseErrorResponse(res);
+    const err = await parseErrorResponse(res);
+    if (isPageSessionErrorCode(err.code)) {
+      handlePageSessionIdentityMismatch();
+    }
+    throw err;
   }
 
   if (url.includes('/auth/login')) {
@@ -382,17 +718,31 @@ export async function requestJson<T>(
   if (isSessionScoped && apiSessionEpoch !== reqSessionEpoch) {
     throw new ApiError(401, 'STALE_SESSION', translateApiError('UNAUTHORIZED', 401));
   }
+  if (isAuthIdentityResponsePath(url)) {
+    const applied = applyServerAuthResponse(url, data);
+    if (!applied) {
+      throw new ApiError(
+        401,
+        'SESSION_IDENTITY_MISMATCH',
+        translateApiError('SESSION_IDENTITY_MISMATCH', 401),
+      );
+    }
+  }
   return data;
 }
 
 export const authApi = {
   login: (payload: { username: string; password: string; orgCode?: string }) =>
-    requestJson<{ user: AuthUser }>('/auth/login', { method: 'POST', body: payload }),
-  refresh: () => requestJson<{ user: AuthUser }>('/auth/refresh', { method: 'POST' }),
+    requestJson<{ user: AuthUser; pageSessionToken?: string }>('/auth/login', {
+      method: 'POST',
+      body: payload,
+    }),
+  refresh: () =>
+    requestJson<{ user: AuthUser; pageSessionToken?: string }>('/auth/refresh', { method: 'POST' }),
   logout: () => requestJson<{ ok: boolean }>('/auth/logout', { method: 'POST' }),
-  me: () => requestJson<{ user: AuthUser }>('/auth/me'),
+  me: () => requestJson<{ user: AuthUser; pageSessionToken?: string }>('/auth/me'),
   changePassword: (payload: { currentPassword: string; newPassword: string }) =>
-    requestJson<{ ok: boolean; user: AuthUser }>('/auth/change-password', {
+    requestJson<{ ok: boolean; user: AuthUser; pageSessionToken?: string }>('/auth/change-password', {
       method: 'POST',
       body: payload,
     }),
@@ -529,7 +879,12 @@ export const ordersApi = {
       { method: 'POST', body: fd },
     );
   },
-  templateUrl: () => '/api/v1/orders/import-template',
+  templateUrl: () => {
+    const base = '/api/v1/orders/import-template';
+    const pageSessionToken = getPageSessionToken();
+    if (!pageSessionToken) return base;
+    return `${base}?pageSession=${encodeURIComponent(pageSessionToken)}`;
+  },
 };
 
 export const plansApi = {
@@ -584,8 +939,12 @@ export const plansApi = {
       `/plans/${encodeURIComponent(planId)}/void-containers`,
       { method: 'POST', body: { containerIds, expectedVersion } },
     ),
-  stepsCsvUrl: (planId: string, containerId: string) =>
-    `/api/v1/plans/${encodeURIComponent(planId)}/containers/${encodeURIComponent(containerId)}/steps.csv`,
+  stepsCsvUrl: (planId: string, containerId: string) => {
+    const base = `/api/v1/plans/${encodeURIComponent(planId)}/containers/${encodeURIComponent(containerId)}/steps.csv`;
+    const pageSessionToken = getPageSessionToken();
+    if (!pageSessionToken) return base;
+    return `${base}?pageSession=${encodeURIComponent(pageSessionToken)}`;
+  },
 };
 
 export const integrationApi = {

@@ -14,7 +14,7 @@
 
 ### P0 · 阻断上线
 
-- [ ] **R4-P0-1 · 跨标签页账号切换身份一致性**。范围为 `src/smartpack/api/client.ts`、`src/smartpack/store.ts`、`server/auth/`、`server/middleware/auth.ts` 及账号隔离测试。同步跨标签页账号与授权变更，刷新时校验服务端身份，在业务请求携带页面绑定会话标识并在服务端拒绝身份不符请求，不一致时清空两套 Store 并重新加载。覆盖跨标签页切号读写拒绝、页面会话隔离及同账号正常请求对照。 [复审 P0 #1](review-04.md#L9)
+- [x] **R4-P0-1 · 跨标签页账号切换身份一致性**。范围为 `src/smartpack/api/client.ts`、`src/smartpack/store.ts`、`server/auth/`、`server/middleware/auth.ts` 及账号隔离测试。同步跨标签页账号与授权变更，刷新时校验服务端身份，在业务请求携带页面绑定会话标识并在服务端拒绝身份不符请求，不一致时清空两套 Store 并重新加载。覆盖跨标签页切号读写拒绝、页面会话隔离及同账号正常请求对照。 [复审 P0 #1](review-04.md#L9)
 - [ ] **R4-P0-2 · 统一浏览器 3D 回放与本地 CSV 施工顺序**。范围为 `src/smartpack/plannerBridge.ts`、`src/sim/sequence.ts`、`src/smartpack/pages/Workbench3DPage.tsx` 与 `src/smartpack/engine.ts`。让 SmartPack 草稿、本地 CSV、打印和 3D 回放沿用同一套支撑依赖序列（复用 `sequencePlacementsBySupport`），确保下层支撑件始终排在上层件之前。补单托悬挑与双托承托跨服务端 CSV、本地 CSV、打印与 3D 回放的回归断言。 [复审 P0 #2](review-04.md#L10)
 - [ ] **R4-P0-3 · 地板载荷硬失败候选排除出推荐与作业输出**（原 `R3-P1-1` 升为 P0）。范围为 `src/smartpack/engine.ts`、`server/routes/plans.ts` 与 `src/smartpack/pages/Workbench3DPage.tsx`。保留可诊断失败原因，从推荐候选、打印和步骤 CSV 导出中排除含硬失败项（如 `FLOOR_LOAD=FAIL`）的候选，全部失败时明确无可行方案。覆盖全部硬失败（含无未装托但地板超限）及有可行候选两种结果。 [复审 P0 #3](review-04.md#L11)
 - [ ] **R4-P0-4 · 存在未装托盘时禁止选定方案**。范围为 `server/routes/plans.ts` 与实库集成测试。在写入选定版本、订单/托盘占用和出站日志前，要求本次方案参与托盘全部装入有效作业柜（`unplacedCount === 0`），否则返回 `422` 拒绝。用实库断言失败后订单、方案版本、占用和出站日志均保持原值，全装入方案仍可正常选定。 [复审 P0 #4](review-04.md#L12)

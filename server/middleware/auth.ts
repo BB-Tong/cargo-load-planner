@@ -8,6 +8,11 @@ import {
   type AppRoleCode,
   type ConcreteBrandCode,
 } from '../auth/jwt';
+import {
+  PAGE_SESSION_HEADER,
+  pageSessionIdentityMatches,
+  verifyPageSessionToken,
+} from '../auth/pageSession';
 import type { AppEnv } from '../config/env';
 import { UUID_RE, withTenantTx, type DbPool } from '../db/pool';
 
@@ -147,6 +152,42 @@ export function createAuthGuards(env: AppEnv, pool: DbPool): AuthGuards {
     const routePath = req.routeOptions?.url ?? req.url.split('?')[0];
     if (user.must_change_password && !PASSWORD_CHANGE_ALLOWED_PATHS.has(routePath)) {
       throw new AppHttpError(403, 'PASSWORD_CHANGE_REQUIRED', '首次登录或密码重置后必须先修改密码');
+    }
+
+    // R4-P0-1: cookies are shared across same-origin tabs, so browser-cookie
+    // business requests must carry the page-bound session token issued for
+    // this tab and its identity must still match the current cookie account.
+    // Auth endpoints keep their existing behaviour (`/auth/me` bootstraps the
+    // page binding and `/auth/login` / `/auth/refresh` rotate it).
+    if (!routePath.startsWith('/api/v1/auth/')) {
+      const rawHeader = req.headers[PAGE_SESSION_HEADER];
+      const headerToken = Array.isArray(rawHeader) ? rawHeader[0] : rawHeader;
+      // Anchor-navigated downloads (e.g. steps.csv) cannot attach custom
+      // headers, so the same signed page token may travel in the query string.
+      const query = req.query as Record<string, unknown> | undefined;
+      const queryParam = query?.pageSession;
+      const queryToken =
+        typeof queryParam === 'string'
+          ? queryParam
+          : Array.isArray(queryParam) && typeof queryParam[0] === 'string'
+            ? queryParam[0]
+            : undefined;
+      const pageSessionToken = headerToken || queryToken;
+
+      if (cookieToken && !pageSessionToken) {
+        throw new AppHttpError(401, 'PAGE_SESSION_REQUIRED', '页面会话标识缺失，请重新登录');
+      }
+
+      if (pageSessionToken) {
+        const claims = await verifyPageSessionToken(pageSessionToken, env.JWT_SECRET);
+        if (!claims || !pageSessionIdentityMatches(claims, req.auth)) {
+          throw new AppHttpError(
+            401,
+            'SESSION_IDENTITY_MISMATCH',
+            '页面会话身份与当前登录身份不一致，请重新加载页面',
+          );
+        }
+      }
     }
   };
 

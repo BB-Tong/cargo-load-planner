@@ -6,6 +6,7 @@ import {
   setAuthCookies,
   signAccessToken,
 } from '../auth/jwt';
+import { signPageSessionToken } from '../auth/pageSession';
 import {
   hashPassword,
   hashToken,
@@ -134,7 +135,8 @@ export function registerAuthRoutes(
       );
 
       setAuthCookies(reply, env, accessToken, authResult.rawRefresh);
-      return reply.status(200).send({ user: authResult.user });
+      const pageSessionToken = await signPageSessionToken(authResult.user, env.JWT_SECRET);
+      return reply.status(200).send({ user: authResult.user, pageSessionToken });
     },
   );
 
@@ -218,7 +220,8 @@ export function registerAuthRoutes(
     );
 
     setAuthCookies(reply, env, accessToken, rotated.nextRefresh);
-    return reply.status(200).send({ user: rotated.user });
+    const pageSessionToken = await signPageSessionToken(rotated.user, env.JWT_SECRET);
+    return reply.status(200).send({ user: rotated.user, pageSessionToken });
   });
 
   app.post('/api/v1/auth/logout', async (req, reply) => {
@@ -248,7 +251,9 @@ export function registerAuthRoutes(
   });
 
   app.get('/api/v1/auth/me', { preHandler: [guards.requireAuth] }, async (req, reply) => {
-    return reply.status(200).send({ user: req.auth });
+    const auth = req.auth!;
+    const pageSessionToken = await signPageSessionToken(auth, env.JWT_SECRET);
+    return reply.status(200).send({ user: auth, pageSessionToken });
   });
 
   app.post(
@@ -316,7 +321,8 @@ export function registerAuthRoutes(
         env.JWT_SECRET,
       );
       setAuthCookies(reply, env, accessToken, updated.nextRefresh);
-      return reply.status(200).send({ ok: true, user: updated.user });
+      const pageSessionToken = await signPageSessionToken(updated.user, env.JWT_SECRET);
+      return reply.status(200).send({ ok: true, user: updated.user, pageSessionToken });
     },
   );
 }
