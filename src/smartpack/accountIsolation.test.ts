@@ -1236,7 +1236,9 @@ describe('R5-P0-3 in-flight select/save draft lock, revision guard and pending b
     mockApiState.plansSelect.mockReturnValueOnce(deferred.promise);
 
     const selectPromise = useSmartPackStore.getState().selectPlan(planA.id);
-    expect(useSmartPackStore.getState().draftEditLock).toEqual({ planId: planA.id, kind: 'select' });
+    expect(useSmartPackStore.getState().draftEditLock).toMatchObject({ planId: planA.id, kind: 'select' });
+    expect(typeof useSmartPackStore.getState().draftEditLock?.requestId).toBe('string');
+    expect(useSmartPackStore.getState().draftEditLock?.requestId.length).toBeGreaterThan(0);
 
     // Same-plan edits (drag, remove, add, container type, viewport sync, plan switch) are locked.
     const draftBefore = useSmartPackStore.getState().editorDraft!;
@@ -1295,7 +1297,8 @@ describe('R5-P0-3 in-flight select/save draft lock, revision guard and pending b
     const deferred = createDeferred<{ plan: LoadingPlanCandidate }>();
     mockApiState.plansSaveDraft.mockReturnValueOnce(deferred.promise);
     const savePromise = useSmartPackStore.getState().saveEditorDraft();
-    expect(useSmartPackStore.getState().draftEditLock).toEqual({ planId: planA.id, kind: 'save' });
+    expect(useSmartPackStore.getState().draftEditLock).toMatchObject({ planId: planA.id, kind: 'save' });
+    expect(typeof useSmartPackStore.getState().draftEditLock?.requestId).toBe('string');
     expect(useSmartPackStore.getState().savingDraft).toBe(true);
 
     // Same-plan edits during the save request are locked and must not touch draft or backup.
@@ -1450,5 +1453,267 @@ describe('R5-P0-3 in-flight select/save draft lock, revision guard and pending b
     state = useSmartPackStore.getState();
     expect(state.activePlanId).toBe(planA.id);
     expect(state.planConflictBanner).toBeNull();
+  });
+
+  it('locks edits during order repack and preserves newer draft/backup when a delayed response resolves', async () => {
+    const storage = createMemoryStorage();
+    (globalThis as { window?: unknown }).window = { sessionStorage: storage };
+    const orderA = makeOrder('ord-a', 'AION-001', 'GAC_AION');
+    const unitA = makeUnit('unit-a', orderA.id, orderA.orderNo);
+    const planA = makePlan('plan-a', 'PLAN-A-01', 'GAC_AION', orderA.id, unitA.id);
+    await loginAndHydrate(planA, orderA, unitA);
+
+    useSmartPackStore.getState().updatePlacementInDraft(planA.containers[0].id, unitA.id, {
+      x: 1000,
+      y: 676,
+      z: 0,
+    });
+    const submittedDraft = useSmartPackStore.getState().editorDraft!;
+    expect(submittedDraft.revision).toBe(1);
+
+    const deferred = createDeferred<{ plan: LoadingPlanCandidate }>();
+    mockApiState.plansRepackOrder.mockReturnValueOnce(deferred.promise);
+    const repackPromise = useSmartPackStore.getState().repackDraftOrder();
+    const lock = useSmartPackStore.getState().draftEditLock;
+    expect(lock).toMatchObject({ planId: planA.id, kind: 'repackOrder' });
+    expect(typeof lock?.requestId).toBe('string');
+    expect(lock?.requestId.length).toBeGreaterThan(0);
+    expect(useSmartPackStore.getState().savingDraft).toBe(true);
+
+    // Normal Store edit entry is locked while the order repack is in flight.
+    useSmartPackStore.getState().updatePlacementInDraft(planA.containers[0].id, unitA.id, {
+      x: 1350,
+      y: 676,
+      z: 0,
+    });
+    expect(useSmartPackStore.getState().editorDraft?.containers[0].placements[0].posXMm).toBe(1000);
+    expect(useSmartPackStore.getState().editorDraft?.revision).toBe(1);
+    expect(loadDraftFromSession(userA.userId, planA.id, storage)?.containers[0].placements[0].posXMm).toBe(1000);
+
+    // Simulate a newer edit that arrived while the request was in flight (bypassing the lock).
+    const newerContainers = JSON.parse(JSON.stringify(submittedDraft.containers)) as SolvedContainer[];
+    newerContainers[0].placements[0].posXMm = 1350;
+    const newerDraft = { ...submittedDraft, containers: newerContainers, revision: 2, dirty: true };
+    useSmartPackStore.setState({ editorDraft: newerDraft });
+    saveDraftToSession({
+      planId: planA.id,
+      userId: userA.userId,
+      baseVersion: submittedDraft.baseVersion,
+      savedAt: '2026-12-17T13:30:00.000Z',
+      containers: newerContainers,
+    });
+
+    const repackedPlan: LoadingPlanCandidate = {
+      ...planA,
+      version: 2,
+      currentVersionNo: 2,
+      containers: submittedDraft.containers,
+    };
+    hydrateMocks(repackedPlan, orderA, unitA);
+    deferred.resolve({ plan: repackedPlan });
+    await repackPromise;
+
+    const after = useSmartPackStore.getState();
+    expect(after.draftEditLock).toBeNull();
+    expect(after.savingDraft).toBe(false);
+    expect(after.editorDraft?.containers[0].placements[0].posXMm).toBe(1350);
+    expect(after.editorDraft?.revision).toBe(2);
+    expect(after.editorDraft?.baseVersion).toBe(2);
+    expect(after.editorDraft?.dirty).toBe(true);
+    expect(
+      loadDraftFromSession(userA.userId, planA.id, storage)?.containers[0].placements[0].posXMm,
+    ).toBe(1350);
+    expect(after.toast?.text).toBe(t('sp.toast.draftChangedDuringRequest'));
+    expect(after.toast?.kind).toBe('warn');
+  });
+
+  it('locks edits during single-container repack and preserves newer draft/backup when a delayed response resolves', async () => {
+    const storage = createMemoryStorage();
+    (globalThis as { window?: unknown }).window = { sessionStorage: storage };
+    const orderA = makeOrder('ord-a', 'AION-001', 'GAC_AION');
+    const unitA = makeUnit('unit-a', orderA.id, orderA.orderNo);
+    const planA = makePlan('plan-a', 'PLAN-A-01', 'GAC_AION', orderA.id, unitA.id);
+    await loginAndHydrate(planA, orderA, unitA);
+
+    useSmartPackStore.getState().updatePlacementInDraft(planA.containers[0].id, unitA.id, {
+      x: 1000,
+      y: 676,
+      z: 0,
+    });
+    const submittedDraft = useSmartPackStore.getState().editorDraft!;
+
+    const deferred = createDeferred<{ plan: LoadingPlanCandidate }>();
+    mockApiState.plansRepackContainer.mockReturnValueOnce(deferred.promise);
+    const repackPromise = useSmartPackStore
+      .getState()
+      .repackDraftSingleContainer(planA.containers[0].id);
+    const lock = useSmartPackStore.getState().draftEditLock;
+    expect(lock).toMatchObject({ planId: planA.id, kind: 'repackContainer' });
+    expect(typeof lock?.requestId).toBe('string');
+
+    useSmartPackStore.getState().updatePlacementInDraft(planA.containers[0].id, unitA.id, {
+      x: 1350,
+      y: 676,
+      z: 0,
+    });
+    expect(useSmartPackStore.getState().editorDraft?.containers[0].placements[0].posXMm).toBe(1000);
+
+    const newerContainers = JSON.parse(JSON.stringify(submittedDraft.containers)) as SolvedContainer[];
+    newerContainers[0].placements[0].posXMm = 1350;
+    const newerDraft = { ...submittedDraft, containers: newerContainers, revision: 2, dirty: true };
+    useSmartPackStore.setState({ editorDraft: newerDraft });
+    saveDraftToSession({
+      planId: planA.id,
+      userId: userA.userId,
+      baseVersion: submittedDraft.baseVersion,
+      savedAt: '2026-12-17T13:30:00.000Z',
+      containers: newerContainers,
+    });
+
+    const repackedPlan: LoadingPlanCandidate = {
+      ...planA,
+      version: 2,
+      currentVersionNo: 2,
+      containers: submittedDraft.containers,
+    };
+    hydrateMocks(repackedPlan, orderA, unitA);
+    deferred.resolve({ plan: repackedPlan });
+    await repackPromise;
+
+    const after = useSmartPackStore.getState();
+    expect(after.draftEditLock).toBeNull();
+    expect(after.savingDraft).toBe(false);
+    expect(after.editorDraft?.containers[0].placements[0].posXMm).toBe(1350);
+    expect(after.editorDraft?.revision).toBe(2);
+    expect(after.editorDraft?.dirty).toBe(true);
+    expect(
+      loadDraftFromSession(userA.userId, planA.id, storage)?.containers[0].placements[0].posXMm,
+    ).toBe(1350);
+    expect(after.toast?.text).toBe(t('sp.toast.draftChangedDuringRequest'));
+  });
+
+  it('locks edits during version rollback and preserves newer draft/backup when a delayed response resolves', async () => {
+    const storage = createMemoryStorage();
+    (globalThis as { window?: unknown }).window = { sessionStorage: storage };
+    const orderA = makeOrder('ord-a', 'AION-001', 'GAC_AION');
+    const unitA = makeUnit('unit-a', orderA.id, orderA.orderNo);
+    const planA = makePlan('plan-a', 'PLAN-A-01', 'GAC_AION', orderA.id, unitA.id);
+    await loginAndHydrate(planA, orderA, unitA);
+
+    useSmartPackStore.getState().updatePlacementInDraft(planA.containers[0].id, unitA.id, {
+      x: 1000,
+      y: 676,
+      z: 0,
+    });
+    const submittedDraft = useSmartPackStore.getState().editorDraft!;
+
+    const deferred = createDeferred<{ plan: LoadingPlanCandidate }>();
+    mockApiState.plansRollbackVersion.mockReturnValueOnce(deferred.promise);
+    mockApiState.plansListVersions.mockResolvedValue({ versions: [] });
+    const rollbackPromise = useSmartPackStore.getState().rollbackPlanVersion(planA.id, 1);
+    const lock = useSmartPackStore.getState().draftEditLock;
+    expect(lock).toMatchObject({ planId: planA.id, kind: 'rollback' });
+    expect(typeof lock?.requestId).toBe('string');
+    expect(useSmartPackStore.getState().savingDraft).toBe(true);
+
+    useSmartPackStore.getState().updatePlacementInDraft(planA.containers[0].id, unitA.id, {
+      x: 1350,
+      y: 676,
+      z: 0,
+    });
+    expect(useSmartPackStore.getState().editorDraft?.containers[0].placements[0].posXMm).toBe(1000);
+
+    const newerContainers = JSON.parse(JSON.stringify(submittedDraft.containers)) as SolvedContainer[];
+    newerContainers[0].placements[0].posXMm = 1350;
+    const newerDraft = { ...submittedDraft, containers: newerContainers, revision: 2, dirty: true };
+    useSmartPackStore.setState({ editorDraft: newerDraft });
+    saveDraftToSession({
+      planId: planA.id,
+      userId: userA.userId,
+      baseVersion: submittedDraft.baseVersion,
+      savedAt: '2026-12-17T13:30:00.000Z',
+      containers: newerContainers,
+    });
+
+    const rolledPlan: LoadingPlanCandidate = {
+      ...planA,
+      version: 3,
+      currentVersionNo: 3,
+      containers: submittedDraft.containers,
+    };
+    hydrateMocks(rolledPlan, orderA, unitA);
+    deferred.resolve({ plan: rolledPlan });
+    await rollbackPromise;
+
+    const after = useSmartPackStore.getState();
+    expect(after.draftEditLock).toBeNull();
+    expect(after.savingDraft).toBe(false);
+    expect(after.editorDraft?.containers[0].placements[0].posXMm).toBe(1350);
+    expect(after.editorDraft?.revision).toBe(2);
+    expect(after.editorDraft?.baseVersion).toBe(3);
+    expect(after.editorDraft?.dirty).toBe(true);
+    expect(
+      loadDraftFromSession(userA.userId, planA.id, storage)?.containers[0].placements[0].posXMm,
+    ).toBe(1350);
+    expect(after.toast?.text).toBe(t('sp.toast.draftChangedDuringRequest'));
+    expect(after.toast?.kind).toBe('warn');
+  });
+
+  it('carries a per-request identifier on the edit lock and clears only confirmed backups on repack success', async () => {
+    const storage = createMemoryStorage();
+    (globalThis as { window?: unknown }).window = { sessionStorage: storage };
+    const orderA = makeOrder('ord-a', 'AION-001', 'GAC_AION');
+    const unitA = makeUnit('unit-a', orderA.id, orderA.orderNo);
+    const planA = makePlan('plan-a', 'PLAN-A-01', 'GAC_AION', orderA.id, unitA.id);
+    await loginAndHydrate(planA, orderA, unitA);
+
+    useSmartPackStore.getState().updatePlacementInDraft(planA.containers[0].id, unitA.id, {
+      x: 1000,
+      y: 676,
+      z: 0,
+    });
+    const deferred = createDeferred<{ plan: LoadingPlanCandidate }>();
+    mockApiState.plansRepackOrder.mockReturnValueOnce(deferred.promise);
+    const repackPromise = useSmartPackStore.getState().repackDraftOrder();
+    const firstLock = useSmartPackStore.getState().draftEditLock;
+    expect(firstLock).toMatchObject({ planId: planA.id, kind: 'repackOrder' });
+    expect(typeof firstLock?.requestId).toBe('string');
+
+    const serverContainers = JSON.parse(JSON.stringify(planA.containers)) as SolvedContainer[];
+    serverContainers[0].placements[0].posXMm = 2520;
+    const repackedPlan: LoadingPlanCandidate = {
+      ...planA,
+      version: 2,
+      currentVersionNo: 2,
+      containers: serverContainers,
+    };
+    hydrateMocks(repackedPlan, orderA, unitA);
+    deferred.resolve({ plan: repackedPlan });
+    await repackPromise;
+
+    const after = useSmartPackStore.getState();
+    expect(after.draftEditLock).toBeNull();
+    expect(after.savingDraft).toBe(false);
+    expect(after.editorDraft?.dirty).toBe(false);
+    expect(after.editorDraft?.containers[0].placements[0].posXMm).toBe(2520);
+    expect(loadDraftFromSession(userA.userId, planA.id, storage)).toBeNull();
+    expect(after.toast?.text).toBe(
+      t('sp.toast.repackOrderOk', { version: 2, pct: repackedPlan.weightedLoadPct }),
+    );
+
+    // The next layout-replacing request acquires a fresh request identifier.
+    useSmartPackStore.getState().updatePlacementInDraft(planA.containers[0].id, unitA.id, {
+      x: 1600,
+      y: 676,
+      z: 0,
+    });
+    const secondDeferred = createDeferred<{ plan: LoadingPlanCandidate }>();
+    mockApiState.plansRepackOrder.mockReturnValueOnce(secondDeferred.promise);
+    const secondPromise = useSmartPackStore.getState().repackDraftOrder();
+    const secondLock = useSmartPackStore.getState().draftEditLock;
+    expect(secondLock).toMatchObject({ planId: planA.id, kind: 'repackOrder' });
+    expect(secondLock?.requestId).not.toBe(firstLock?.requestId);
+    secondDeferred.resolve({ plan: repackedPlan });
+    await secondPromise;
   });
 });

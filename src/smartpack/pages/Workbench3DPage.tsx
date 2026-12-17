@@ -1509,7 +1509,7 @@ export function Workbench3DPage() {
         versions={planVersions}
         loading={loadingVersions}
         canEditPlan={canEditPlan}
-        saving={savingDraft}
+        saving={savingDraft || draftEditLocked}
         onRollback={(versionNo) => void rollbackPlanVersion(currentPlan.id, versionNo)}
       />
     </div>
