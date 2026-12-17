@@ -244,3 +244,10 @@
 - **真实门禁验证**：独立只读审查完成（基准 `d3629e0...HEAD`） · Commit：`1c184e4`
 - **踩坑 / 新约束**：状态已切换为 `human_gate`，等待人工决定合入或用 `prompts/06-long-run-handoff.md` Prompt B 拆 Fix Slice。
 - **下一棒入口**：查看 `review-04.md`
+
+### [2026-12-17 08:56] 棒次 #33｜阶段：fix｜切片：R4-P0-1
+- **结果**：`blocked`
+- **本棒完成与改动文件**：`R4-P0-1` 遇到不可重试的 CLI/权限/认证错误（`error_max_budget_usd`），立即熔断停机（日志：`/tmp/long-run-logs/cargo-load-planner/20261207-smartpack-saas-backend/20261217-082950-iter-01-R4-P0-1.log`）
+- **真实门禁验证**：未执行门禁（CLI 配置/认证失败） · Commit：`cccd7ea`
+- **踩坑 / 新约束**：error_max_budget_usd
+- **下一棒入口**：修复 CLI 权限/代理/认证配置并删除 `BLOCKED.md` 后重跑
