@@ -1213,6 +1213,7 @@ export function Workbench3DPage() {
 
               <SmartPackViewport
                 mode={canEditDraft ? 'edit' : 'preview'}
+                readOnly={!canEditDraft}
                 kdMode={true}
                 plan={currentPlan}
                 containers={effectiveContainers}

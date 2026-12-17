@@ -37,7 +37,7 @@ const DROP_GHOST_COLOR = '#f59e0b';
 const toBox3 = (b: Box): Box3 => new Box3().setFromPoints([vecToThree(b.min), vecToThree(b.max)]);
 
 /** The 3D load view: vehicle, dock, cargo, annotations, interaction and simulations, plus its DOM overlay. */
-export function Viewport({ kdMode = false }: { kdMode?: boolean }) {
+export function Viewport({ kdMode = false, readOnly = false }: { kdMode?: boolean; readOnly?: boolean }) {
   const { t } = useI18n();
   const glRef = useRef<WebGLRenderer | null>(null);
   const [labels] = useState(() => new LabelStore());
@@ -59,7 +59,7 @@ export function Viewport({ kdMode = false }: { kdMode?: boolean }) {
           aria-label={t('scene.aria')}
         >
           <color attach="background" args={['#f2f1ed']} />
-          <SceneContent />
+          <SceneContent readOnly={readOnly} />
           <LabelProjector store={labels} />
         </Canvas>
         <LabelLayer store={labels} />
@@ -69,7 +69,7 @@ export function Viewport({ kdMode = false }: { kdMode?: boolean }) {
   );
 }
 
-function SceneContent() {
+function SceneContent({ readOnly = false }: { readOnly?: boolean }) {
   const locale = useLocale();
   const plan = useDisplayPlan();
   const evaluation = useEvaluation();
@@ -298,8 +298,10 @@ function SceneContent() {
     if (p && p.vehicleId !== s.ui.activeVehicleId) s.setActiveVehicle(p.vehicleId);
   }, [focus]);
 
-  const onUnitPointerDown = useDragController(vehicle, animMode === 'idle' && !diff, laneBoxOf);
-  const dropPreview = useCargoDrops(vehicle, animMode === 'idle' && !diff);
+  // R7-P0-8: read-only preview / request lock reaches drag, HTML5 drop and placement commit entries.
+  const sceneEditable = animMode === 'idle' && !diff && !readOnly;
+  const onUnitPointerDown = useDragController(vehicle, sceneEditable, laneBoxOf, readOnly);
+  const dropPreview = useCargoDrops(vehicle, sceneEditable);
   const onUnitHover = useCallback((id: Id | null) => setHover(id), [setHover]);
 
   const dragUnit = dragUnitId ? evaluation.unitById.get(dragUnitId) : undefined;
@@ -334,7 +336,7 @@ function SceneContent() {
         suspended={!!drag || animMode !== 'idle'}
         look={look}
       />
-      {dragUnit && <DragGhost spec={dragUnit.spec} color={unitColor(dragUnit, colorsStable)} />}
+      {dragUnit && !readOnly && <DragGhost spec={dragUnit.spec} color={unitColor(dragUnit, colorsStable)} />}
       <DropGhostView preview={dropPreview} color={DROP_GHOST_COLOR} />
       {vehicle.kind === 'tipper' && (
         <TipperLayer
@@ -352,7 +354,7 @@ function SceneContent() {
           speed={animation.speed}
           sequence={sequence}
           unloadFrom={unloadFrom}
-          interactive={animMode === 'idle' && !diff && !drag}
+          interactive={sceneEditable && !drag}
         />
       )}
       {vehicle.kind === 'tanker' && (
@@ -371,7 +373,7 @@ function SceneContent() {
           sequence={sequence}
           unloadFrom={unloadFrom}
           dockX={dock.wallX}
-          interactive={animMode === 'idle' && !diff && !drag}
+          interactive={sceneEditable && !drag}
         />
       )}
       {diffInfo && <DiffGhosts boxes={diffInfo.ghosts} />}

@@ -32,6 +32,35 @@ export function areContainersMatchedToPlan(
   return containers.every((c) => c.planId === planId);
 }
 
+/**
+ * R7-P0-8: preview mode and an explicit request edit lock both put the native 3D viewport into
+ * read-only mode; only an editable draft without an in-flight lock may mutate placements.
+ */
+export function resolveSmartPackViewportReadOnly(
+  mode: 'preview' | 'edit',
+  readOnly?: boolean,
+): boolean {
+  return mode !== 'edit' || readOnly === true;
+}
+
+/**
+ * R7-P0-8: a read-only viewport always re-pushes the authoritative SmartPack layout into the
+ * native store (even when the SmartPack signature is unchanged) so a request lock or preview
+ * cannot keep a diverged 3D layout instead of the frozen plan.
+ */
+export function shouldPushSmartPackPlanToNative(params: {
+  draftMatchesPlan: boolean;
+  isReadOnly: boolean;
+  sourceSignature: string;
+  lastPushedSignature: string;
+  nativePlanId: string;
+  planId: string;
+}): boolean {
+  if (!params.draftMatchesPlan) return false;
+  if (params.isReadOnly) return true;
+  return params.sourceSignature !== params.lastPushedSignature || params.nativePlanId !== params.planId;
+}
+
 export function syncSmartPackPlanToNativeStore(params: {
   mode: 'preview' | 'edit';
   plan: LoadingPlanCandidate;
@@ -123,6 +152,7 @@ export function annotatePhysicalValidation(
  */
 export function SmartPackViewport({
   mode,
+  readOnly,
   kdMode = true,
   plan,
   containers,
@@ -131,6 +161,7 @@ export function SmartPackViewport({
   heightClass = 'h-[480px]',
 }: {
   mode: 'preview' | 'edit';
+  readOnly?: boolean;
   kdMode?: boolean;
   plan: LoadingPlanCandidate;
   containers: SolvedContainer[];
@@ -138,6 +169,7 @@ export function SmartPackViewport({
   selectedUnitId?: string | null;
   heightClass?: string;
 }) {
+  const isReadOnly = resolveSmartPackViewportReadOnly(mode, readOnly);
   const {
     hydrated,
     activeScopeKey,
@@ -237,12 +269,23 @@ export function SmartPackViewport({
       lastPushedSignature.current = '';
       return;
     }
-    if (sourceSignature === lastPushedSignature.current && useStore.getState().plan.id === plan.id) return;
+    if (
+      !shouldPushSmartPackPlanToNative({
+        draftMatchesPlan,
+        isReadOnly,
+        sourceSignature,
+        lastPushedSignature: lastPushedSignature.current,
+        nativePlanId: useStore.getState().plan.id,
+        planId: plan.id,
+      })
+    ) {
+      return;
+    }
     lastPushedSignature.current = sourceSignature;
     pushingFromSmartPack.current = true;
 
     syncSmartPackPlanToNativeStore({
-      mode,
+      mode: isReadOnly ? 'preview' : mode,
       plan,
       containers: effectiveContainers,
       containerSpecs: resolvedInputs.containerSpecs,
@@ -263,6 +306,7 @@ export function SmartPackViewport({
     effectiveContainers,
     resolvedInputs,
     mode,
+    isReadOnly,
     activeContainerId,
     editorDraft?.planId,
   ]);
@@ -277,15 +321,15 @@ export function SmartPackViewport({
 
   // Sync SmartPack table selection -> native 3D selection
   useEffect(() => {
-    if (mode !== 'edit' || !draftMatchesPlan || useStore.getState().plan.id !== plan.id) return;
+    if (isReadOnly || !draftMatchesPlan || useStore.getState().plan.id !== plan.id) return;
     const expected = selectedUnitId ? [`${selectedUnitId}#0`] : [];
     const cur = useStore.getState().ui.selection;
     if (cur[0] !== expected[0]) nativeSelect(expected);
-  }, [selectedUnitId, mode, draftMatchesPlan, plan.id, nativeSelect]);
+  }, [selectedUnitId, isReadOnly, draftMatchesPlan, plan.id, nativeSelect]);
 
   // Subscribe to native store edits (3D drag, dock drop, R rotate, Delete, Undo/Redo) -> push back to SmartPack
   useEffect(() => {
-    if (mode !== 'edit' || !draftMatchesPlan) return;
+    if (isReadOnly || !draftMatchesPlan) return;
     let prevPlacements = useStore.getState().plan.placements;
     let prevSel = useStore.getState().ui.selection;
 
@@ -356,7 +400,7 @@ export function SmartPackViewport({
     });
 
     return unsub;
-  }, [mode, draftMatchesPlan, plan.id, plan.destCountry, effectiveContainers, containerSpecs, orders, units, loadingRule, repackConfig, oceanRules, syncDraftFromPlanner]);
+  }, [isReadOnly, draftMatchesPlan, plan.id, plan.destCountry, effectiveContainers, containerSpecs, orders, units, loadingRule, repackConfig, oceanRules, syncDraftFromPlanner]);
 
   const viewOptions: { value: ViewMode; label: string }[] = [
     { value: '3d', label: '3D 视图' },
@@ -392,7 +436,7 @@ export function SmartPackViewport({
           </Button>
         </div>
 
-        {mode === 'edit' && (
+        {!isReadOnly && (
           <div className="flex flex-wrap items-center gap-1.5">
             <IconButton label="撤销 (Ctrl+Z)" size="sm" variant="secondary" disabled={pastLen === 0} onClick={nativeUndo}>
               <Undo2 className="h-3.5 w-3.5" />
@@ -428,7 +472,7 @@ export function SmartPackViewport({
       <div className="flex flex-col gap-3 lg:flex-row">
         <div className={`relative w-full min-w-0 shrink-0 overflow-hidden rounded-card border border-line bg-card shadow-card lg:flex-1 ${heightClass}`}>
           {draftMatchesPlan && nativePlanId === plan.id ? (
-            nativeView === 'plan' ? <PlanView /> : <Viewport kdMode={kdMode} />
+            nativeView === 'plan' ? <PlanView /> : <Viewport kdMode={kdMode} readOnly={isReadOnly} />
           ) : (
             <div className="flex h-full items-center justify-center text-xs text-muted">
               正在同步当前方案 3D 视口…

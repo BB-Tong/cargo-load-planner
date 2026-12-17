@@ -63,6 +63,46 @@ export function pointerToCargoPlane(raycaster: Raycaster, camera: Camera, ndc: V
   return { x: threeToCargo(hit).x, y: centreY };
 }
 
+export interface NativeDragGateState {
+  readOnly: boolean;
+  draggable: boolean;
+  started: boolean;
+}
+
+export interface NativeDragGate {
+  /** Pointer movement may promote a pending press into an active drag. */
+  canStart: boolean;
+  /** Active drag frames may publish a candidate ghost into the native store. */
+  canUpdate: boolean;
+  /** Releasing the pointer may commit placements into the native store. */
+  canCommit: boolean;
+  /** Entering a locked state must cancel and clear a drag already in progress. */
+  cancelInFlight: boolean;
+}
+
+/**
+ * R7-P0-8: SmartPack preview mode and the request edit lock must reach the native 3D drag/drop
+ * lifecycle. A read-only viewport never starts, updates or commits a drag, and an in-flight drag
+ * is cancelled as soon as the lock activates so the 3D layout cannot diverge from the frozen plan.
+ */
+export function resolveNativeDragGate(state: NativeDragGateState): NativeDragGate {
+  const locked = state.readOnly;
+  return {
+    canStart: !locked && state.draggable && !state.started,
+    canUpdate: !locked && state.draggable && state.started,
+    canCommit: !locked,
+    cancelInFlight: locked && state.started,
+  };
+}
+
+/** Clears any drag ghost published to the native store (used when a read-only lock activates). */
+export function clearNativeDragGhost(): boolean {
+  const store = useStore.getState();
+  if (!store.ui.drag) return false;
+  store.setDrag(null);
+  return true;
+}
+
 /**
  * Drag & drop of placed units on the cargo floor (snap, stack, validate, R rotates, Esc cancels).
  * Returns the pointer-down handler for cargo units (HTML5 drops live in DropController).
@@ -71,7 +111,12 @@ export function pointerToCargoPlane(raycaster: Raycaster, camera: Camera, ndc: V
  * `laneBoxOf` gives the staging-lane box of a waiting (unplaced) unit: such units can be dragged from
  * their lane into the truck.
  */
-export function useDragController(vehicle: Vehicle, draggable: boolean, laneBoxOf: (unitId: Id) => Box | undefined): (unitId: Id, e: ThreeEvent<PointerEvent>) => void {
+export function useDragController(
+  vehicle: Vehicle,
+  draggable: boolean,
+  laneBoxOf: (unitId: Id) => Box | undefined,
+  readOnly = false,
+): (unitId: Id, e: ThreeEvent<PointerEvent>) => void {
   const get = useThree((s) => s.get);
   const gl = useThree((s) => s.gl);
   const connected = useThree((s) => s.events.connected) as HTMLElement | undefined;
@@ -81,6 +126,8 @@ export function useDragController(vehicle: Vehicle, draggable: boolean, laneBoxO
   vehicleRef.current = vehicle;
   const draggableRef = useRef(draggable);
   draggableRef.current = draggable;
+  const readOnlyRef = useRef(readOnly);
+  readOnlyRef.current = readOnly;
   const laneBoxRef = useRef(laneBoxOf);
   laneBoxRef.current = laneBoxOf;
 
@@ -108,6 +155,7 @@ export function useDragController(vehicle: Vehicle, draggable: boolean, laneBoxO
   const update = useCallback(() => {
     const s = session.current;
     if (!s || !s.started || !s.ctx || !s.spec || (!s.origin && !s.fromLane)) return;
+    if (!resolveNativeDragGate({ readOnly: readOnlyRef.current, draggable: s.draggable, started: s.started }).canUpdate) return;
     s.dirty = false;
     const p = pointerToCargo(s.ndc, s.centreY);
     if (!p) return;
@@ -139,9 +187,11 @@ export function useDragController(vehicle: Vehicle, draggable: boolean, laneBoxO
     const onMove = (ev: PointerEvent) => {
       const s = session.current;
       if (!s || ev.pointerId !== s.pointerId) return;
+      if (readOnlyRef.current && s.started) return;
       toNdc(ev.clientX, ev.clientY, s.ndc);
       if (!s.started) {
-        if (!s.draggable || Math.hypot(ev.clientX - s.startX, ev.clientY - s.startY) < DRAG_THRESHOLD_PX) return;
+        if (Math.hypot(ev.clientX - s.startX, ev.clientY - s.startY) < DRAG_THRESHOLD_PX) return;
+        if (!resolveNativeDragGate({ readOnly: readOnlyRef.current, draggable: s.draggable, started: false }).canStart) return;
         const { plan } = useStore.getState();
         const v = vehicleRef.current;
         const origin = plan.placements[s.unitId];
@@ -171,6 +221,16 @@ export function useDragController(vehicle: Vehicle, draggable: boolean, laneBoxO
       const store = useStore.getState();
       if (!s.started) {
         store.select([s.unitId], s.additive ? 'toggle' : 'replace');
+        end();
+        return;
+      }
+      const gate = resolveNativeDragGate({
+        readOnly: readOnlyRef.current,
+        draggable: s.draggable,
+        started: s.started,
+      });
+      if (!gate.canCommit) {
+        store.setDrag(null);
         end();
         return;
       }
@@ -207,6 +267,7 @@ export function useDragController(vehicle: Vehicle, draggable: boolean, laneBoxO
     const onKey = (ev: KeyboardEvent) => {
       const s = session.current;
       if (!s?.started) return;
+      if (!resolveNativeDragGate({ readOnly: readOnlyRef.current, draggable: s.draggable, started: s.started }).canUpdate) return;
       if (ev.key === 'Escape') {
         ev.preventDefault();
         ev.stopPropagation();
@@ -239,19 +300,33 @@ export function useDragController(vehicle: Vehicle, draggable: boolean, laneBoxO
   // Cancel a drag in progress if the scene unmounts (e.g. switching to the Plan view).
   useEffect(() => () => cancel(), [cancel]);
 
+  // R7-P0-8: entering preview / request edit lock cancels any in-flight drag and clears its ghost.
+  useEffect(() => {
+    if (!readOnly) return;
+    const gate = resolveNativeDragGate({
+      readOnly,
+      draggable: true,
+      started: Boolean(session.current?.started),
+    });
+    if (gate.cancelInFlight) cancel();
+    else if (session.current) end();
+    clearNativeDragGhost();
+  }, [readOnly, cancel, end]);
+
   useFrame(() => {
-    if (session.current?.dirty) update();
+    if (!readOnlyRef.current && session.current?.dirty) update();
   });
 
   return useCallback((unitId: Id, e: ThreeEvent<PointerEvent>) => {
     const ev = e.nativeEvent;
+    const locked = readOnlyRef.current;
     session.current = {
       unitId,
       pointerId: ev.pointerId,
       startX: ev.clientX,
       startY: ev.clientY,
       additive: ev.shiftKey || ev.ctrlKey || ev.metaKey,
-      draggable: draggableRef.current,
+      draggable: draggableRef.current && !locked,
       started: false,
       ctx: null,
       origin: null,
