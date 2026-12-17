@@ -1,11 +1,11 @@
 {
   "epic": "20261207-smartpack-saas-backend",
   "branch": "feat/smartpack-kd",
-  "currentMilestone": "R4-P0",
-  "phase": "human_gate",
+  "currentMilestone": "R5-P0",
+  "phase": "fix",
   "reviewRound": 5,
-  "maxReviewRounds": 5,
-  "currentSlice": null,
+  "maxReviewRounds": 6,
+  "currentSlice": "R5-P0-1",
   "retries": 0,
   "maxRetriesPerSlice": 2,
   "gateCommand": "npm run typecheck && npm test && npm run build && npm run build:server",
@@ -19,6 +19,12 @@
     {
       "id": "R4-P0",
       "title": "第 4 轮 P0 阻断项清零",
+      "status": "done",
+      "humanGateApproved": true
+    },
+    {
+      "id": "R5-P0",
+      "title": "第 5 轮 4 项 P0 阻断项清零",
       "status": "in_progress",
       "humanGateApproved": false
     }
@@ -128,8 +134,36 @@
       "status": "done",
       "commit": "eb10bd8",
       "lastError": null
+    },
+    {
+      "id": "R5-P0-1",
+      "milestone": "R5-P0",
+      "status": "pending",
+      "commit": null,
+      "lastError": null
+    },
+    {
+      "id": "R5-P0-2",
+      "milestone": "R5-P0",
+      "status": "pending",
+      "commit": null,
+      "lastError": null
+    },
+    {
+      "id": "R5-P0-3",
+      "milestone": "R5-P0",
+      "status": "pending",
+      "commit": null,
+      "lastError": null
+    },
+    {
+      "id": "R5-P0-4",
+      "milestone": "R5-P0",
+      "status": "pending",
+      "commit": null,
+      "lastError": null
     }
   ],
   "blockedReason": null,
-  "updatedAt": "2026-12-17T10:32:50+08:00"
+  "updatedAt": "2026-12-17T10:44:00+08:00"
 }
