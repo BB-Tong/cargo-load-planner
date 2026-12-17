@@ -141,6 +141,7 @@ function createPlansTestPool(users: MockUser[]) {
     plan_status: 'UNPLANNED',
     current_plan_id: null as string | null,
     current_container_id: null as string | null,
+    version: 1,
   }));
 
   const solveTasks: Array<{
@@ -224,19 +225,22 @@ function createPlansTestPool(users: MockUser[]) {
     }
     if (q.startsWith('SELECT spec_json FROM container_type_specs')) {
       return {
-        rows: containerSpecs.map((s) => ({ spec_json: s })) as unknown as T[],
+        rows: containerSpecs.map((s) => ({ spec_json: structuredClone(s) })) as unknown as T[],
         rowCount: containerSpecs.length,
       };
     }
     if (q.startsWith('SELECT rule_json FROM ocean_dest_rules')) {
       return {
-        rows: oceanRules.map((r) => ({ rule_json: r })) as unknown as T[],
+        rows: oceanRules.map((r) => ({ rule_json: structuredClone(r) })) as unknown as T[],
         rowCount: oceanRules.length,
       };
     }
     if (q.startsWith('SELECT loading_rule_json, repack_config_json FROM org_rule_configs')) {
       return {
-        rows: [{ loading_rule_json: loadingRule, repack_config_json: SEED_REPACK_CONFIG }] as unknown as T[],
+        rows: [{
+          loading_rule_json: structuredClone(loadingRule),
+          repack_config_json: structuredClone(SEED_REPACK_CONFIG),
+        }] as unknown as T[],
         rowCount: 1,
       };
     }
@@ -513,6 +517,7 @@ function createPlansTestPool(users: MockUser[]) {
           u.plan_status = 'PLANNED';
           u.current_plan_id = planId;
           u.current_container_id = containerId;
+          u.version += 1;
         }
       }
       return { rows: [], rowCount: 1 };
@@ -529,6 +534,7 @@ function createPlansTestPool(users: MockUser[]) {
             u.plan_status = 'UNPLANNED';
             u.current_plan_id = null;
             u.current_container_id = null;
+            u.version += 1;
           }
         }
       } else if (q.includes('current_plan_id = $3 AND id = ANY($4::text[])')) {
@@ -539,6 +545,7 @@ function createPlansTestPool(users: MockUser[]) {
             u.plan_status = 'UNPLANNED';
             u.current_plan_id = null;
             u.current_container_id = null;
+            u.version += 1;
           }
         }
       } else {
@@ -548,6 +555,7 @@ function createPlansTestPool(users: MockUser[]) {
             u.plan_status = 'UNPLANNED';
             u.current_plan_id = null;
             u.current_container_id = null;
+            u.version += 1;
           }
         }
       }
@@ -3080,7 +3088,7 @@ describe('plans solver worker, 3D revalidation, versioning, rollback & RBAC', ()
 
   it('hardens steps.csv RFC-4180 escaping, formula neutralization, and ?lang=en round-trip (R2-P1-6)', async () => {
     const env = loadEnv({ NODE_ENV: 'test' });
-    const { pool, plans, readyOrder } = createPlansTestPool(users);
+    const { pool, plans, orders: orderRows, units, readyOrder } = createPlansTestPool(users);
     const runner: PackingRunner = createWorkerPackingRunner();
     const app = await buildApp({ env, pool, logger: false, packingRunner: runner });
     try {
@@ -3100,6 +3108,7 @@ describe('plans solver worker, 3D revalidation, versioning, rollback & RBAC', ()
       const baseCtn = (storedPlan.containers_json as SolvedContainer[])[0];
 
       storedPlan.order_nos = ['ORD, "SPECIAL"\n01'];
+      const csvUnitId = baseCtn.placements[0].unitId;
       baseCtn.placements = [
         {
           ...baseCtn.placements[0],
@@ -3117,6 +3126,15 @@ describe('plans solver worker, 3D revalidation, versioning, rollback & RBAC', ()
         },
       ];
       baseCtn.unitCount = 1;
+      // Keep the current pallet row consistent with the synthetic snapshot so the
+      // R5-P0-4 freshness guard still treats this candidate as current input.
+      const csvUnit = units.find((u) => u.id === csvUnitId)!;
+      expect(csvUnit).toBeDefined();
+      csvUnit.unit_code = '+PLT-CSV-1';
+      csvUnit.gross_weight_kg = 512.25;
+      const csvOrder = orderRows.find((o) => o.id === readyOrder.id)!;
+      csvOrder.order_no = 'ORD, "SPECIAL"\n01';
+      csvUnit.order_no = 'ORD, "SPECIAL"\n01';
 
       const enCsvRes = await app.inject({
         method: 'GET',
@@ -3590,6 +3608,213 @@ describe('plans solver worker, 3D revalidation, versioning, rollback & RBAC', ()
       });
       expect(allowedSelectRes.statusCode).toBe(200);
       expect(storedPlan.plan_status).toBe('SELECTED');
+    } finally {
+      await app.close();
+    }
+  }, 20_000);
+
+  it('rejects stale solve results when participating pallet rows or route rules change during solve (R5-P0-4)', async () => {
+    for (const change of ['weight', 'dimensions', 'unitCode', 'rule'] as const) {
+      const env = loadEnv({ NODE_ENV: 'test' });
+      const { pool, units, plans, versions, solveTasks, readyOrder, loadingRule } = createPlansTestPool(users);
+      const runner = createWorkerPackingRunner();
+      const app = await buildApp({
+        env,
+        pool,
+        logger: false,
+        packingRunner: {
+          repackSingle: runner.repackSingle,
+          async solveBatch3(params, timeoutMs) {
+            const results = await runner.solveBatch3(params, timeoutMs);
+            const unit = units.find((u) => u.id === params.units[0].id)!;
+            if (change === 'weight') {
+              unit.gross_weight_kg += 120;
+              unit.version += 1;
+            } else if (change === 'dimensions') {
+              unit.length_mm += 40;
+              unit.width_mm += 20;
+              unit.version += 1;
+            } else if (change === 'unitCode') {
+              unit.unit_code = `${unit.unit_code}-X`;
+              unit.version += 1;
+            } else {
+              loadingRule.voidBraceWarnMm += 10;
+            }
+            return results;
+          },
+        },
+      });
+      try {
+        const plannerToken = await signAccessToken(
+          { sub: plannerId, orgId, role: 'LOAD_PLANNER', username: 'planner_aion' },
+          env.JWT_SECRET,
+        );
+        const res = await app.inject({
+          method: 'POST',
+          url: '/api/v1/plans/solve',
+          headers: { authorization: `Bearer ${plannerToken}` },
+          payload: { orderIds: [readyOrder.id], strategy: DEFAULT_STRATEGY },
+        });
+        expect(res.statusCode, change).toBe(409);
+        expect(res.json().error.code, change).toBe('OPTIMISTIC_LOCK_CONFLICT');
+        expect(solveTasks.at(-1)?.status, change).toBe('FAILED');
+        expect(plans, change).toHaveLength(0);
+        expect(versions, change).toHaveLength(0);
+        expect(units.every((u) => u.plan_status === 'UNPLANNED'), change).toBe(true);
+      } finally {
+        await app.close();
+      }
+    }
+  }, 40_000);
+
+  it('rejects stale repack-order results when pallet rows or route rules change during repack (R5-P0-4)', async () => {
+    for (const change of ['weight', 'rule'] as const) {
+      const env = loadEnv({ NODE_ENV: 'test' });
+      const { pool, units, plans, versions, solveTasks, readyOrder, loadingRule } = createPlansTestPool(users);
+      const runner = createWorkerPackingRunner();
+      let mutateOnNext = false;
+      const app = await buildApp({
+        env,
+        pool,
+        logger: false,
+        packingRunner: {
+          repackSingle: runner.repackSingle,
+          async solveBatch3(params, timeoutMs) {
+            const results = await runner.solveBatch3(params, timeoutMs);
+            if (mutateOnNext) {
+              mutateOnNext = false;
+              const unit = units.find((u) => u.id === params.units[0].id)!;
+              if (change === 'weight') {
+                unit.gross_weight_kg += 75;
+                unit.version += 1;
+              } else {
+                loadingRule.voidBraceWarnMm += 15;
+              }
+            }
+            return results;
+          },
+        },
+      });
+      try {
+        const plannerToken = await signAccessToken(
+          { sub: plannerId, orgId, role: 'LOAD_PLANNER', username: 'planner_aion' },
+          env.JWT_SECRET,
+        );
+        const solveRes = await app.inject({
+          method: 'POST',
+          url: '/api/v1/plans/solve',
+          headers: { authorization: `Bearer ${plannerToken}` },
+          payload: { orderIds: [readyOrder.id], strategy: DEFAULT_STRATEGY },
+        });
+        expect(solveRes.statusCode).toBe(201);
+        const plan = (solveRes.json().plans as LoadingPlanCandidate[])[0];
+        const versionsBefore = versions.length;
+        mutateOnNext = true;
+        const repackRes = await app.inject({
+          method: 'POST',
+          url: `/api/v1/plans/${plan.id}/repack-order`,
+          headers: { authorization: `Bearer ${plannerToken}` },
+          payload: { expectedVersion: plan.version },
+        });
+        expect(repackRes.statusCode, change).toBe(409);
+        expect(repackRes.json().error.code, change).toBe('OPTIMISTIC_LOCK_CONFLICT');
+        expect(solveTasks.at(-1)?.status, change).toBe('FAILED');
+        expect(plans.find((p) => p.id === plan.id)?.version, change).toBe(1);
+        expect(versions, change).toHaveLength(versionsBefore);
+      } finally {
+        await app.close();
+      }
+    }
+  }, 40_000);
+
+  it('blocks stale unselected candidate steps.csv export while selected plans export from their snapshot (R5-P0-4)', async () => {
+    const env = loadEnv({ NODE_ENV: 'test' });
+    const { pool, plans, units, oceanRules, readyOrder } = createPlansTestPool(users);
+    const runner: PackingRunner = createWorkerPackingRunner();
+    const app = await buildApp({ env, pool, logger: false, packingRunner: runner });
+    try {
+      const plannerToken = await signAccessToken(
+        { sub: plannerId, orgId, role: 'LOAD_PLANNER', username: 'planner_aion' },
+        env.JWT_SECRET,
+      );
+      const solveRes = await app.inject({
+        method: 'POST',
+        url: '/api/v1/plans/solve',
+        headers: { authorization: `Bearer ${plannerToken}` },
+        payload: { orderIds: [readyOrder.id], strategy: DEFAULT_STRATEGY },
+      });
+      expect(solveRes.statusCode).toBe(201);
+      const solvedPlans = solveRes.json().plans as LoadingPlanCandidate[];
+      const selectable =
+        solvedPlans.find((p) => p.isRecommended) ??
+        solvedPlans.find((p) => p.unplacedCount === 0 && p.containers.length > 0)!;
+      const candidate = solvedPlans.find(
+        (p) => p.id !== selectable.id && p.containers[0]?.placements.length > 0,
+      )!;
+      expect(candidate).toBeDefined();
+      const candidateCtn = candidate.containers[0];
+
+      // Select the control plan before mutating shared inputs.
+      const selectRes = await app.inject({
+        method: 'POST',
+        url: `/api/v1/plans/${selectable.id}/select`,
+        headers: { authorization: `Bearer ${plannerToken}` },
+        payload: { expectedVersion: selectable.version },
+      });
+      expect(selectRes.statusCode).toBe(200);
+      const selectedPlan = selectRes.json().plan as LoadingPlanCandidate;
+      const selectedCtn = selectedPlan.containers[0];
+
+      // 1. Pallet weight change makes the unselected candidate stale.
+      const candidateUnitId = candidateCtn.placements[0].unitId;
+      const candidateUnit = units.find((u) => u.id === candidateUnitId)!;
+      const originalWeight = candidateUnit.gross_weight_kg;
+      candidateUnit.gross_weight_kg = originalWeight + 200;
+      candidateUnit.version += 1;
+      const staleWeightRes = await app.inject({
+        method: 'GET',
+        url: `/api/v1/plans/${candidate.id}/containers/${encodeURIComponent(candidateCtn.id)}/steps.csv`,
+        headers: { authorization: `Bearer ${plannerToken}` },
+      });
+      expect(staleWeightRes.statusCode).toBe(409);
+      expect(staleWeightRes.json().error.code).toBe('STALE_PLAN_INPUTS');
+
+      // Selected plan keeps exporting from its selected snapshot (simulated external edit).
+      const selectedUnitId = selectedCtn.placements[0].unitId;
+      const selectedUnit = units.find((u) => u.id === selectedUnitId)!;
+      const selectedOriginalWeight = selectedUnit.gross_weight_kg;
+      selectedUnit.gross_weight_kg = selectedOriginalWeight + 200;
+      selectedUnit.version += 1;
+      const selectedOkRes = await app.inject({
+        method: 'GET',
+        url: `/api/v1/plans/${selectedPlan.id}/containers/${encodeURIComponent(selectedCtn.id)}/steps.csv`,
+        headers: { authorization: `Bearer ${plannerToken}` },
+      });
+      expect(selectedOkRes.statusCode).toBe(200);
+      expect(selectedOkRes.payload).toContain('SmartPack 装柜作业指导书');
+      selectedUnit.gross_weight_kg = selectedOriginalWeight;
+      selectedUnit.version -= 1;
+      candidateUnit.gross_weight_kg = originalWeight;
+      candidateUnit.version -= 1;
+
+      // 2. Route rule change also makes the unselected candidate stale.
+      for (const rule of oceanRules) {
+        rule.maxCogEccentricMm = 5;
+      }
+      const staleRuleRes = await app.inject({
+        method: 'GET',
+        url: `/api/v1/plans/${candidate.id}/containers/${encodeURIComponent(candidateCtn.id)}/steps.csv`,
+        headers: { authorization: `Bearer ${plannerToken}` },
+      });
+      expect(staleRuleRes.statusCode).toBe(409);
+      expect(staleRuleRes.json().error.code).toBe('STALE_PLAN_INPUTS');
+      const selectedStillOk = await app.inject({
+        method: 'GET',
+        url: `/api/v1/plans/${selectedPlan.id}/containers/${encodeURIComponent(selectedCtn.id)}/steps.csv`,
+        headers: { authorization: `Bearer ${plannerToken}` },
+      });
+      expect(selectedStillOk.statusCode).toBe(200);
+      expect(plans.find((p) => p.id === selectedPlan.id)?.plan_status).toBe('SELECTED');
     } finally {
       await app.close();
     }

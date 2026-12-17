@@ -3,6 +3,7 @@ import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
 import {
   buildContainerStepsCsv,
+  evaluateContainer,
   getHardConstraintFailures,
   resolveOceanDestRuleForContainer,
   runPrecheck,
@@ -258,12 +259,13 @@ async function loadUnitsForOrders(client: DbClient, organizationId: string, orde
     plan_status: 'UNPLANNED' | 'PLANNED';
     current_plan_id: string | null;
     current_container_id: string | null;
+    version: number;
   }>(
     `SELECT id, order_id, order_no, unit_code, unit_name, part_summary,
             length_mm, width_mm, height_mm, gross_weight_kg, bearing_level, bearing_source,
             max_load_on_top_kg, allow_yaw_90, allow_side_lying, load_priority,
             is_hazmat, hazmat_class, un_number, is_irregular, plan_status,
-            current_plan_id, current_container_id
+            current_plan_id, current_container_id, version
      FROM loading_units
      WHERE organization_id = $1 AND order_id = ANY($2::text[])
      ORDER BY created_at ASC`,
@@ -294,6 +296,7 @@ async function loadUnitsForOrders(client: DbClient, organizationId: string, orde
     planStatus: r.plan_status,
     ...(r.current_plan_id ? { currentPlanId: r.current_plan_id } : {}),
     ...(r.current_container_id ? { currentContainerId: r.current_container_id } : {}),
+    version: r.version,
   }));
 }
 
@@ -366,6 +369,232 @@ function resolvePlanUnitIds(plan: PlanRow, units: LoadingUnit[]): string[] {
     ]),
   );
   return ids.length > 0 ? ids : units.map((u) => u.id);
+}
+
+type MasterContext = Awaited<ReturnType<typeof loadMasterContext>>;
+
+function canonicalJson(value: unknown): string {
+  if (value === undefined) return 'null';
+  if (value === null || typeof value !== 'object') return JSON.stringify(value);
+  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(',')}]`;
+  const entries = Object.entries(value as Record<string, unknown>)
+    .filter(([, v]) => v !== undefined)
+    .sort(([a], [b]) => a.localeCompare(b));
+  return `{${entries.map(([k, v]) => `${JSON.stringify(k)}:${canonicalJson(v)}`).join(',')}}`;
+}
+
+function masterInputsFingerprint(master: Pick<MasterContext, 'containerSpecs' | 'oceanRules' | 'loadingRule' | 'repackConfig'>): string {
+  return canonicalJson({
+    containerSpecs: [...master.containerSpecs].sort((a, b) => a.code.localeCompare(b.code)),
+    oceanRules: [...master.oceanRules].sort((a, b) => String(a.id).localeCompare(String(b.id))),
+    loadingRule: master.loadingRule,
+    repackConfig: master.repackConfig,
+  });
+}
+
+function unitSolverSnapshot(unit: LoadingUnit): Record<string, unknown> {
+  return {
+    id: unit.id,
+    orderId: unit.orderId,
+    orderNo: unit.orderNo,
+    unitCode: unit.unitCode,
+    unitName: unit.unitName,
+    partSummary: unit.partSummary,
+    lengthMm: unit.lengthMm,
+    widthMm: unit.widthMm,
+    heightMm: unit.heightMm,
+    grossWeightKg: unit.grossWeightKg,
+    bearingLevel: unit.bearingLevel,
+    maxLoadOnTopKg: unit.maxLoadOnTopKg ?? null,
+    allowYaw90: unit.allowYaw90,
+    allowSideLying: unit.allowSideLying,
+    loadPriority: unit.loadPriority,
+    isHazmat: unit.isHazmat,
+    hazmatClass: unit.hazmatClass ?? null,
+    unNumber: unit.unNumber ?? null,
+    isIrregular: unit.isIrregular,
+    version: unit.version ?? null,
+  };
+}
+
+function orderSolverSnapshot(order: KdOrder): Record<string, unknown> {
+  return {
+    id: order.id,
+    orderNo: order.orderNo,
+    brandCode: order.brandCode,
+    kdMode: order.kdMode,
+    destCountry: order.destCountry,
+    shippingLine: order.shippingLine,
+    version: order.version ?? null,
+  };
+}
+
+function assertMasterInputsUnchanged(
+  original: Pick<MasterContext, 'containerSpecs' | 'oceanRules' | 'loadingRule' | 'repackConfig'>,
+  latest: Pick<MasterContext, 'containerSpecs' | 'oceanRules' | 'loadingRule' | 'repackConfig'>,
+  stage: string,
+): void {
+  if (masterInputsFingerprint(original) !== masterInputsFingerprint(latest)) {
+    throw new AppHttpError(
+      409,
+      'OPTIMISTIC_LOCK_CONFLICT',
+      `航线或装柜规则输入在${stage}期间已被修改，请重新算柜`,
+    );
+  }
+}
+
+function assertOrderSolverInputsUnchanged(
+  originalOrders: KdOrder[],
+  latestOrders: KdOrder[],
+  stage: string,
+): void {
+  const latestById = new Map(latestOrders.map((order) => [order.id, order]));
+  for (const original of originalOrders) {
+    const latest = latestById.get(original.id);
+    if (
+      !latest ||
+      canonicalJson(orderSolverSnapshot(original)) !== canonicalJson(orderSolverSnapshot(latest))
+    ) {
+      throw new AppHttpError(
+        409,
+        'OPTIMISTIC_LOCK_CONFLICT',
+        `订单信息在${stage}期间已被他人更新，请刷新后重试`,
+      );
+    }
+  }
+}
+
+function assertParticipatingUnitsUnchanged(
+  originalUnits: LoadingUnit[],
+  latestUnits: LoadingUnit[],
+  stage: string,
+): void {
+  const latestById = new Map(latestUnits.map((unit) => [unit.id, unit]));
+  for (const original of originalUnits) {
+    const latest = latestById.get(original.id);
+    if (
+      !latest ||
+      canonicalJson(unitSolverSnapshot(original)) !== canonicalJson(unitSolverSnapshot(latest))
+    ) {
+      throw new AppHttpError(
+        409,
+        'OPTIMISTIC_LOCK_CONFLICT',
+        `参与${stage}的托盘 ${original.unitCode} 已被修改，请重新算柜`,
+      );
+    }
+  }
+}
+
+function ruleSignature(checks: SolvedContainer['checks'] | undefined): string {
+  const items = Array.isArray(checks?.items) ? checks!.items : [];
+  return canonicalJson({
+    vgmLimitKg: checks?.vgmLimitKg ?? null,
+    items: items.map((item) => ({ code: item.code, thresholdText: item.thresholdText })),
+  });
+}
+
+/**
+ * R5-P0-4: block step-CSV export for an unselected candidate whose stored snapshot no
+ * longer matches current pallet rows or the applicable route / loading-rule inputs.
+ * Selected (or operational partially voided) plans keep operating from their selected
+ * snapshot and skip this guard before reaching this helper.
+ */
+function assertCandidateInputsFresh(params: {
+  plan: PlanRow;
+  units: LoadingUnit[];
+  master: Pick<MasterContext, 'containerSpecs' | 'oceanRules' | 'loadingRule' | 'repackConfig'>;
+  orders: KdOrder[];
+}): void {
+  const unitById = new Map(params.units.map((unit) => [unit.id, unit]));
+  const effectiveContainers = params.plan.containers_json.filter((c) => c.status !== 'VOIDED');
+
+  for (const ctn of effectiveContainers) {
+    const spec = params.master.containerSpecs.find((s) => s.code === ctn.containerCode);
+    if (!spec) {
+      throw new AppHttpError(
+        409,
+        'STALE_PLAN_INPUTS',
+        `方案输入已过期：第 ${ctn.containerSeq} 柜柜型 ${ctn.containerCode} 已不存在，请重新算柜`,
+        { containerId: ctn.id, containerSeq: ctn.containerSeq },
+      );
+    }
+
+    for (const placement of ctn.placements) {
+      const unit = unitById.get(placement.unitId);
+      if (!unit) {
+        throw new AppHttpError(
+          409,
+          'STALE_PLAN_INPUTS',
+          `方案输入已过期：托盘 ${placement.unitCode} 已不存在，请重新算柜后再导出作业步骤表`,
+          { containerId: ctn.id, unitId: placement.unitId },
+        );
+      }
+      const rotated = Boolean(placement.rotated90) && unit.allowYaw90;
+      const currentSnapshot = {
+        unitCode: unit.unitCode,
+        orderId: unit.orderId,
+        sizeXMm: rotated ? unit.widthMm : unit.lengthMm,
+        sizeYMm: rotated ? unit.lengthMm : unit.widthMm,
+        sizeZMm: unit.heightMm,
+        grossWeightKg: unit.grossWeightKg,
+        bearingLevel: unit.bearingLevel,
+        maxLoadOnTopKg: unit.maxLoadOnTopKg ?? null,
+        isHazmat: unit.isHazmat,
+        hazmatClass: unit.hazmatClass ?? null,
+      };
+      const storedSnapshot = {
+        unitCode: placement.unitCode,
+        orderId: placement.orderId,
+        sizeXMm: placement.sizeXMm,
+        sizeYMm: placement.sizeYMm,
+        sizeZMm: placement.sizeZMm,
+        grossWeightKg: placement.grossWeightKg,
+        bearingLevel: placement.bearingLevel,
+        maxLoadOnTopKg: placement.maxLoadOnTopKg ?? null,
+        isHazmat: placement.isHazmat,
+        hazmatClass: placement.hazmatClass ?? null,
+      };
+      if (canonicalJson(currentSnapshot) !== canonicalJson(storedSnapshot)) {
+        throw new AppHttpError(
+          409,
+          'STALE_PLAN_INPUTS',
+          `方案输入已过期：托盘 ${unit.unitCode} 的重量、尺寸或编号等属性已变更，请重新算柜后再导出作业步骤表`,
+          {
+            containerId: ctn.id,
+            containerSeq: ctn.containerSeq,
+            unitId: unit.id,
+            unitCode: unit.unitCode,
+          },
+        );
+      }
+    }
+
+    const destRule = resolveOceanDestRuleForContainer({
+      containerCode: ctn.containerCode,
+      destRules: params.master.oceanRules,
+      orders: params.orders,
+      placements: ctn.placements,
+      fallbackOrderId: ctn.orderId,
+      fallbackDestCountry: params.plan.dest_country,
+    });
+    const currentEval = evaluateContainer(
+      ctn.placements,
+      spec,
+      params.master.loadingRule,
+      params.master.repackConfig,
+      destRule,
+      params.plan.weighted_load_pct,
+      params.plan.strategy_snapshot_json,
+    );
+    if (ruleSignature(currentEval.checks) !== ruleSignature(ctn.checks)) {
+      throw new AppHttpError(
+        409,
+        'STALE_PLAN_INPUTS',
+        `方案输入已过期：第 ${ctn.containerSeq} 柜适用的航线或装柜规则已变更，请重新算柜后再导出作业步骤表`,
+        { containerId: ctn.id, containerSeq: ctn.containerSeq },
+      );
+    }
+  }
 }
 
 async function startExclusiveSolveTask(
@@ -899,12 +1128,18 @@ export function registerPlanRoutes(
           throw new AppHttpError(409, 'OPTIMISTIC_LOCK_CONFLICT', '订单信息已被他人更新，请刷新后重试');
         }
         for (const order of latestOrders) assertBrandAllowed(auth, order.brandCode);
+        assertOrderSolverInputsUnchanged(prep.orders, latestOrders, '算柜');
         await assertOrdersNotSelected(client, auth.organizationId, latestOrders);
+        const latestMaster = await loadMasterContext(client, auth.organizationId);
+        assertMasterInputsUnchanged(prep.master, latestMaster, '算柜');
         const latestUnits = await loadUnitsForOrders(client, auth.organizationId, uniqueOrderIds);
         const unitOwners = new Map(latestUnits.map((unit) => [unit.id, unit.orderId]));
         if (prep.targetUnits.some((unit) => unitOwners.get(unit.id) !== unit.orderId)) {
           throw new AppHttpError(409, 'OPTIMISTIC_LOCK_CONFLICT', '托盘归属已变更，请重新算柜');
         }
+        // R5-P0-4: re-check participating pallet row versions (and their solver inputs)
+        // under the order lock so a worker result based on stale pallet rows is discarded.
+        assertParticipatingUnitsUnchanged(prep.targetUnits, latestUnits, '算柜');
         const batchIds = new Set(uniqueOrderIds);
         const targetIds = new Set(prep.targetUnits.map((unit) => unit.id));
         for (const candidate of candidates) {
@@ -1493,11 +1728,19 @@ export function registerPlanRoutes(
         updated = await withTenantTx(pool, auth.organizationId, async (client) => {
           await acquireOrderedOrderLocks(client, auth.organizationId, prep.uniqueOrderIds);
           const latestOrders = await loadOrdersForPlan(client, auth.organizationId, prep.uniqueOrderIds);
+          assertOrderSolverInputsUnchanged(prep.orders, latestOrders, '整单重排');
           await assertOrdersNotSelected(client, auth.organizationId, latestOrders, prep.plan.id);
           await claimRunningTaskCompletion(client, {
             organizationId: auth.organizationId,
             taskId: prep.taskId,
           });
+          // R5-P0-4: re-check pallet row versions and route/rule inputs under the order
+          // lock before persisting the repacked layout; stale worker results are discarded
+          // and the task is released back to FAILED by the outer catch.
+          const latestMaster = await loadMasterContext(client, auth.organizationId);
+          assertMasterInputsUnchanged(prep.master, latestMaster, '整单重排');
+          const latestUnits = await loadUnitsForOrders(client, auth.organizationId, prep.plan.order_ids);
+          assertParticipatingUnitsUnchanged(prep.units, latestUnits, '整单重排');
 
           const rawContainers = matched.containers.map((c) => ({
             ...c,
@@ -2304,6 +2547,17 @@ export function registerPlanRoutes(
           loadOrdersForPlan(client, auth.organizationId, plan.order_ids),
           loadUnitsForOrders(client, auth.organizationId, plan.order_ids),
         ]);
+        // R5-P0-4: unselected candidates whose pallet rows or route/rule inputs changed
+        // after the snapshot was produced must not emit construction instructions. A
+        // selected / operational partially-voided plan keeps operating from its snapshot.
+        if (!operationalSelected) {
+          assertCandidateInputsFresh({
+            plan,
+            units: planUnits,
+            master,
+            orders: planOrders,
+          });
+        }
         qualifyContainerJobOutput({
           containers: plan.containers_json,
           planId: plan.id,

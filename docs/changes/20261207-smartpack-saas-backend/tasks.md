@@ -17,7 +17,7 @@
 - [x] **R5-P0-1 · 3D 回放在 20 mm 支撑边界统一消费共享施工顺序**。范围为 `src/smartpack/engine.ts`、`src/sim/sequence.ts`、`src/scene/Viewport.tsx`、`src/smartpack/plannerBridge.ts` 及施工顺序一致性测试。让 SmartPack 3D 回放直接消费共享施工顺序（统一 20 mm 高差与水平重叠面积边界），补恰好 `20 mm` 高差与最小重叠面积边界的跨服务端 CSV、本地 CSV、打印与 3D 回放回归断言。 [复审 P0 #1](review-05.md#L11)
 - [x] **R5-P0-2 · 悬空托盘与未装托盘草稿/候选禁止生成施工指令**。范围为 `src/state/store.ts`、`src/smartpack/components/SmartPackViewport.tsx`、`src/smartpack/pages/Workbench3DPage.tsx`、`server/services/packingWorker.ts`、`server/routes/plans.ts` 及对应测试。让两端作业输出（打印、本地 CSV、服务端步骤 CSV）共用完整作业资格判定，覆盖逐托盘物理校验（含移走支撑后悬空托盘）、参与托盘完整性（无未装托盘）和有效柜状态，同时保留已选定方案部分作废后剩余有效柜的作业权限。 [复审 P0 #2](review-05.md#L12)
 - [x] **R5-P0-3 · 锁定选定/保存飞行中编辑与待恢复草稿备份拦截**。范围为 `src/smartpack/store.ts`、`src/smartpack/pages/Workbench3DPage.tsx` 及草稿隔离/恢复回归测试。锁定选定与保存请求进行中的同方案编辑，按提交时的草稿修订号核对响应并仅清理已确认备份，防止覆盖等待期间的新编辑；页面存在未处理的待恢复备份时拦截直接选定（须先恢复或明确放弃）。补延迟响应与待恢复备份回归断言。 [复审 P0 #3](review-05.md#L13)
-- [ ] **R5-P0-4 · 算柜与整单重排持锁复核托盘行版本并拦截过期候选导出**。范围为 `server/routes/plans.ts`、`server/routes/orders.ts` 及路由/实库并发回归测试。初算提交与整单重排在订单锁内复核参与托盘行 `version` 及适用的航线/规则输入，发生变化即拒绝旧结果并回收任务；同时在步骤 CSV 导出拦截输入已过期的未选定候选（已选定有效作业方案仍可按选定快照正常作业）。补并发修改托盘重量/尺寸/编号的实库与导出拦截回归。 [复审 P0 #4](review-05.md#L14)
+- [x] **R5-P0-4 · 算柜与整单重排持锁复核托盘行版本并拦截过期候选导出**。范围为 `server/routes/plans.ts`、`server/routes/orders.ts` 及路由/实库并发回归测试。初算提交与整单重排在订单锁内复核参与托盘行 `version` 及适用的航线/规则输入，发生变化即拒绝旧结果并回收任务；同时在步骤 CSV 导出拦截输入已过期的未选定候选（已选定有效作业方案仍可按选定快照正常作业）。补并发修改托盘重量/尺寸/编号的实库与导出拦截回归。 [复审 P0 #4](review-05.md#L14)
 
 ## 第 4 轮复审修复任务
 
