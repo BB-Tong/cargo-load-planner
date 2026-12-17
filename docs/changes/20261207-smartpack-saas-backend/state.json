@@ -2,8 +2,8 @@
   "epic": "20261207-smartpack-saas-backend",
   "branch": "feat/smartpack-kd",
   "currentMilestone": "R5-P0",
-  "phase": "review",
-  "reviewRound": 5,
+  "phase": "human_gate",
+  "reviewRound": 6,
   "maxReviewRounds": 6,
   "currentSlice": null,
   "retries": 0,
@@ -165,5 +165,5 @@
     }
   ],
   "blockedReason": null,
-  "updatedAt": "2026-12-17T11:50:21+08:00"
+  "updatedAt": "2026-12-17T11:57:46+08:00"
 }
