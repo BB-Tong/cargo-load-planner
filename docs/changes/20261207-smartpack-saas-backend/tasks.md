@@ -18,7 +18,7 @@
 - [x] **R4-P0-2 · 统一浏览器 3D 回放与本地 CSV 施工顺序**。范围为 `src/smartpack/plannerBridge.ts`、`src/sim/sequence.ts`、`src/smartpack/pages/Workbench3DPage.tsx` 与 `src/smartpack/engine.ts`。让 SmartPack 草稿、本地 CSV、打印和 3D 回放沿用同一套支撑依赖序列（复用 `sequencePlacementsBySupport`），确保下层支撑件始终排在上层件之前。补单托悬挑与双托承托跨服务端 CSV、本地 CSV、打印与 3D 回放的回归断言。 [复审 P0 #2](review-04.md#L10)
 - [x] **R4-P0-3 · 地板载荷硬失败候选排除出推荐与作业输出**（原 `R3-P1-1` 升为 P0）。范围为 `src/smartpack/engine.ts`、`server/routes/plans.ts` 与 `src/smartpack/pages/Workbench3DPage.tsx`。保留可诊断失败原因，从推荐候选、打印和步骤 CSV 导出中排除含硬失败项（如 `FLOOR_LOAD=FAIL`）的候选，全部失败时明确无可行方案。覆盖全部硬失败（含无未装托但地板超限）及有可行候选两种结果。 [复审 P0 #3](review-04.md#L11)
 - [x] **R4-P0-4 · 存在未装托盘时禁止选定方案**。范围为 `server/routes/plans.ts` 与实库集成测试。在写入选定版本、订单/托盘占用和出站日志前，要求本次方案参与托盘全部装入有效作业柜（`unplacedCount === 0`），否则返回 `422` 拒绝。用实库断言失败后订单、方案版本、占用和出站日志均保持原值，全装入方案仍可正常选定。 [复审 P0 #4](review-04.md#L12)
-- [ ] **R4-P0-5 · 选定前保护未保存 3D 草稿，禁止静默丢弃**。范围为 `src/smartpack/pages/Workbench3DPage.tsx`、`src/smartpack/store.ts` 与 `server/routes/plans.ts`。存在未保存 3D 草稿改动时，在工作台按钮与 Store 动作入口拦截直接选定，要求先保存获得新版本后再选定；补保存失败、`409` 冲突与选定成功的草稿保留/清理回归。 [复审 P0 #5](review-04.md#L13)
+- [x] **R4-P0-5 · 选定前保护未保存 3D 草稿，禁止静默丢弃**。范围为 `src/smartpack/pages/Workbench3DPage.tsx`、`src/smartpack/store.ts` 与 `server/routes/plans.ts`。存在未保存 3D 草稿改动时，在工作台按钮与 Store 动作入口拦截直接选定，要求先保存获得新版本后再选定；补保存失败、`409` 冲突与选定成功的草稿保留/清理回归。 [复审 P0 #5](review-04.md#L13)
 - [ ] **R4-P0-6 · 有效作业方案锁定订单航线与托盘编号**。范围为 `server/routes/orders.ts`、`server/services/packingWorker.ts`、`server/routes/plans.ts` 与实库集成测试。在相同有序订单锁内，对有效作业柜占用的订单拒绝修改 `destCountry` / `shippingLine`，对被有效作业柜占用的托盘拒绝修改 `unitCode`，待受影响柜作废释放后再允许修改与复验。用实库验证正常编辑、占用期拒绝与作废释放后可编辑。 [复审 P0 #6](review-04.md#L14)
 
 ## 第 3 轮复审修复任务

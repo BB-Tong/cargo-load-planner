@@ -234,7 +234,19 @@ function persistDraftSnapshot(
   });
 }
 
-function buildDraftForPlan(plan: LoadingPlanCandidate | undefined): Editor3DDraft | null {
+/**
+ * R4-P0-5: A plan must not be selected while the current 3D draft still has
+ * unsaved edits, otherwise the server would select the last saved layout and
+ * silently discard what the planner is looking at. Save the draft first to
+ * obtain a new server version, then select.
+ */
+export function isSelectBlockedByUnsavedDraft(
+  draft: Editor3DDraft | null | undefined,
+): boolean {
+  return Boolean(draft?.dirty);
+}
+
+export function buildDraftForPlan(plan: LoadingPlanCandidate | undefined): Editor3DDraft | null {
   if (!plan) return null;
   const clonedContainers: SolvedContainer[] = getEffectiveOperationalContainers(
     JSON.parse(JSON.stringify(plan.containers)) as SolvedContainer[],
@@ -682,6 +694,11 @@ export const useSmartPackStore = create<SmartPackState>((set, get) => {
   selectPlan: async (planId) => {
     const target = get().plans.find((p) => p.id === planId);
     if (!target) return;
+    const current = get();
+    if (isSelectBlockedByUnsavedDraft(current.editorDraft)) {
+      current.showToast(t('sp.toast.selectBlockedUnsavedDraft'), 'warn');
+      return;
+    }
     const ctx = captureSessionContext();
     try {
       const res = await plansApi.select(planId, getPlanLockVersion(target));

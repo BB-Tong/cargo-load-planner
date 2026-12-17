@@ -695,7 +695,7 @@ describe('plans solver worker, 3D revalidation, versioning, rollback & RBAC', ()
 
   it('solves, validates 3D draft, manages versions/rollback, locks on select & enforces RBAC + thresholds', async () => {
     const env = loadEnv({ NODE_ENV: 'test' });
-    const { pool, thresholds, solveTasks, readyOrder } = createPlansTestPool(users);
+    const { pool, thresholds, solveTasks, plans, versions, readyOrder } = createPlansTestPool(users);
     const runner: PackingRunner = createWorkerPackingRunner();
     const app = await buildApp({ env, pool, logger: false, packingRunner: runner });
 
@@ -824,6 +824,24 @@ describe('plans solver worker, 3D revalidation, versioning, rollback & RBAC', ()
       expect(rollbackRes.json().plan.version).toBe(3);
 
       // 7. Select plan -> locks plan & exposes to OPERATOR + CSV steps download
+      // Stale select (R4-P0-5): a saved-version mismatch must be rejected with 409
+      // without changing the plan, versions or order status.
+      const versionsBeforeStaleSelect = versions.length;
+      const staleSelectRes = await app.inject({
+        method: 'POST',
+        url: `/api/v1/plans/${targetPlan.id}/select`,
+        headers: { authorization: `Bearer ${plannerToken}` },
+        payload: { expectedVersion: 2 },
+      });
+      expect(staleSelectRes.statusCode).toBe(409);
+      expect(staleSelectRes.json().error.code).toBe('OPTIMISTIC_LOCK_CONFLICT');
+      expect(versions).toHaveLength(versionsBeforeStaleSelect);
+      expect(plans.find((p) => p.id === targetPlan.id)).toMatchObject({
+        plan_status: 'CANDIDATE',
+        version: 3,
+        current_version_no: 3,
+      });
+
       const selectRes = await app.inject({
         method: 'POST',
         url: `/api/v1/plans/${targetPlan.id}/select`,

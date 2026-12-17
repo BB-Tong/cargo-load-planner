@@ -117,10 +117,11 @@ vi.mock('./api/client', () => {
   };
 });
 
+import { t } from '../i18n';
 import { ApiError } from './api/client';
 import { useAuthStore } from './authStore';
 import { loadDraftFromSession, saveDraftToSession } from './draftRecovery';
-import { buildUserScopeKey, useSmartPackStore } from './store';
+import { buildUserScopeKey, isSelectBlockedByUnsavedDraft, useSmartPackStore } from './store';
 
 function makeOrder(id: string, orderNo: string, brandCode: 'GAC_AION' | 'GAC_TRUMPCHI'): KdOrder {
   return {
@@ -939,5 +940,216 @@ describe('R3-P0-1 native 3D store, late write responses, workbench guard, and dr
     expect(restoredDraft?.dirty).toBe(true);
     expect(restoredDraft?.baseVersion).toBe(1);
     expect(restoredDraft?.containers[0].placements[0].posXMm).toBe(1234);
+  });
+});
+
+describe('R4-P0-5 select blocked while unsaved 3D draft exists', () => {
+  const userA: AuthUser = {
+    userId: 'user-a',
+    organizationId: 'org-1',
+    username: 'planner_aion',
+    displayName: 'AION Plan',
+    role: 'LOAD_PLANNER',
+    allowedBrands: ['GAC_AION'],
+    mustChangePassword: false,
+  };
+
+  const masterPayload = {
+    containers: SEED_CONTAINERS,
+    parts: [],
+    oceanRules: SEED_OCEAN_RULES,
+    loadingRule: SEED_LOADING_RULE,
+    repackConfig: SEED_REPACK_CONFIG,
+    ruleConfigVersion: 1,
+    thresholds: null,
+  };
+
+  const origWindow = (globalThis as { window?: unknown }).window;
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    useSmartPackStore.getState().clearAuthScope();
+    useAuthStore.setState({
+      status: 'unauthenticated',
+      user: null,
+      error: null,
+      sessionExpiredNotice: null,
+    });
+    mockApiState.masterGetAll.mockResolvedValue(masterPayload);
+    mockApiState.integrationOverview.mockResolvedValue({
+      inboundLogs: [],
+      outboundLogs: [],
+      actualRecords: [],
+    });
+  });
+
+  afterEach(() => {
+    if (origWindow === undefined) {
+      delete (globalThis as { window?: unknown }).window;
+    } else {
+      (globalThis as { window?: unknown }).window = origWindow;
+    }
+  });
+
+  async function loginAndHydrate(
+    plan: LoadingPlanCandidate,
+    order: KdOrder,
+    unit: LoadingUnit,
+  ) {
+    mockApiState.authLogin.mockResolvedValueOnce({ user: userA });
+    await useAuthStore.getState().login('planner_aion', 'pass');
+    mockApiState.ordersList.mockResolvedValueOnce({ orders: [order], items: [], units: [unit] });
+    mockApiState.plansList.mockResolvedValueOnce({ plans: [plan] });
+    await useSmartPackStore.getState().hydrateAll();
+  }
+
+  it('blocks direct selectPlan while the draft is dirty and keeps the edited layout plus session backup', async () => {
+    const storage = createMemoryStorage();
+    (globalThis as { window?: unknown }).window = { sessionStorage: storage };
+    const orderA = makeOrder('ord-a', 'AION-001', 'GAC_AION');
+    const unitA = makeUnit('unit-a', orderA.id, orderA.orderNo);
+    const planA = makePlan('plan-a', 'PLAN-A-01', 'GAC_AION', orderA.id, unitA.id);
+
+    await loginAndHydrate(planA, orderA, unitA);
+    useSmartPackStore.getState().updatePlacementInDraft(planA.containers[0].id, unitA.id, {
+      x: 1234,
+      y: 345,
+      z: 0,
+    });
+
+    expect(isSelectBlockedByUnsavedDraft(useSmartPackStore.getState().editorDraft)).toBe(true);
+    expect(loadDraftFromSession(userA.userId, planA.id, storage)?.containers[0].placements[0].posXMm).toBe(1234);
+
+    await useSmartPackStore.getState().selectPlan(planA.id);
+
+    expect(mockApiState.plansSelect).not.toHaveBeenCalled();
+    const after = useSmartPackStore.getState();
+    expect(after.activePlanId).toBe(planA.id);
+    expect(after.editorDraft?.dirty).toBe(true);
+    expect(after.editorDraft?.containers[0].placements[0].posXMm).toBe(1234);
+    expect(after.planConflictBanner).toBeNull();
+    expect(after.toast?.kind).toBe('warn');
+    expect(after.toast?.text).toBe(t('sp.toast.selectBlockedUnsavedDraft'));
+    expect(loadDraftFromSession(userA.userId, planA.id, storage)?.containers[0].placements[0].posXMm).toBe(1234);
+  });
+
+  it('keeps the dirty draft when saving fails or hits 409 and still blocks select', async () => {
+    const storage = createMemoryStorage();
+    (globalThis as { window?: unknown }).window = { sessionStorage: storage };
+    const orderA = makeOrder('ord-a', 'AION-001', 'GAC_AION');
+    const unitA = makeUnit('unit-a', orderA.id, orderA.orderNo);
+    const planA = makePlan('plan-a', 'PLAN-A-01', 'GAC_AION', orderA.id, unitA.id);
+
+    await loginAndHydrate(planA, orderA, unitA);
+    useSmartPackStore.getState().updatePlacementInDraft(planA.containers[0].id, unitA.id, {
+      x: 1234,
+      y: 345,
+      z: 0,
+    });
+
+    // Network / server failure while saving: draft and backup stay intact
+    mockApiState.plansSaveDraft.mockRejectedValueOnce(new Error('offline'));
+    await useSmartPackStore.getState().saveEditorDraft();
+    let state = useSmartPackStore.getState();
+    expect(state.savingDraft).toBe(false);
+    expect(state.editorDraft?.dirty).toBe(true);
+    expect(state.editorDraft?.containers[0].placements[0].posXMm).toBe(1234);
+    expect(state.planConflictBanner).toBeNull();
+    expect(state.toast?.kind).toBe('err');
+    expect(loadDraftFromSession(userA.userId, planA.id, storage)?.containers[0].placements[0].posXMm).toBe(1234);
+    await state.selectPlan(planA.id);
+    expect(mockApiState.plansSelect).not.toHaveBeenCalled();
+
+    // 409 optimistic-lock conflict while saving: banner is shown, draft and backup stay intact
+    mockApiState.plansSaveDraft.mockRejectedValueOnce(
+      new ApiError(409, 'OPTIMISTIC_LOCK_CONFLICT', 'stale save'),
+    );
+    await useSmartPackStore.getState().saveEditorDraft();
+    state = useSmartPackStore.getState();
+    expect(state.savingDraft).toBe(false);
+    expect(state.planConflictBanner?.planId).toBe(planA.id);
+    expect(state.editorDraft?.dirty).toBe(true);
+    expect(state.editorDraft?.containers[0].placements[0].posXMm).toBe(1234);
+    expect(state.toast?.kind).toBe('warn');
+    expect(loadDraftFromSession(userA.userId, planA.id, storage)?.containers[0].placements[0].posXMm).toBe(1234);
+    await state.selectPlan(planA.id);
+    expect(mockApiState.plansSelect).not.toHaveBeenCalled();
+    expect(useSmartPackStore.getState().editorDraft?.dirty).toBe(true);
+  });
+
+  it('requires saving first; save then select succeeds, clears the session draft and uses the new server version', async () => {
+    const storage = createMemoryStorage();
+    (globalThis as { window?: unknown }).window = { sessionStorage: storage };
+    const orderA = makeOrder('ord-a', 'AION-001', 'GAC_AION');
+    const unitA = makeUnit('unit-a', orderA.id, orderA.orderNo);
+    const planA = makePlan('plan-a', 'PLAN-A-01', 'GAC_AION', orderA.id, unitA.id);
+
+    await loginAndHydrate(planA, orderA, unitA);
+    useSmartPackStore.getState().updatePlacementInDraft(planA.containers[0].id, unitA.id, {
+      x: 1234,
+      y: 345,
+      z: 0,
+    });
+    const editedContainers = JSON.parse(
+      JSON.stringify(useSmartPackStore.getState().editorDraft!.containers),
+    ) as LoadingPlanCandidate['containers'];
+    const savedPlan: LoadingPlanCandidate = {
+      ...planA,
+      version: 2,
+      currentVersionNo: 2,
+      containers: editedContainers,
+    };
+    const selectedPlan: LoadingPlanCandidate = {
+      ...savedPlan,
+      planStatus: 'SELECTED',
+      version: 3,
+      currentVersionNo: 3,
+    };
+
+    // Save succeeds -> dirty cleared, baseVersion advances, session backup cleared
+    mockApiState.plansSaveDraft.mockResolvedValueOnce({ plan: savedPlan });
+    mockApiState.ordersList.mockResolvedValue({ orders: [orderA], items: [], units: [unitA] });
+    mockApiState.plansList.mockResolvedValueOnce({ plans: [savedPlan] });
+    await useSmartPackStore.getState().saveEditorDraft();
+
+    let state = useSmartPackStore.getState();
+    expect(state.savingDraft).toBe(false);
+    expect(state.editorDraft?.dirty).toBe(false);
+    expect(state.editorDraft?.baseVersion).toBe(2);
+    expect(state.editorDraft?.containers[0].placements[0].posXMm).toBe(1234);
+    expect(isSelectBlockedByUnsavedDraft(state.editorDraft)).toBe(false);
+    expect(loadDraftFromSession(userA.userId, planA.id, storage)).toBeNull();
+
+    // Select 409 conflict: banner is set but the clean draft based on v2 is not wiped
+    mockApiState.plansSelect.mockRejectedValueOnce(
+      new ApiError(409, 'OPTIMISTIC_LOCK_CONFLICT', 'stale select'),
+    );
+    await useSmartPackStore.getState().selectPlan(planA.id);
+    expect(mockApiState.plansSelect).toHaveBeenLastCalledWith(planA.id, 2);
+    state = useSmartPackStore.getState();
+    expect(state.planConflictBanner?.planId).toBe(planA.id);
+    expect(state.editorDraft?.planId).toBe(planA.id);
+    expect(state.editorDraft?.dirty).toBe(false);
+    expect(state.editorDraft?.containers[0].placements[0].posXMm).toBe(1234);
+    expect(state.toast?.kind).toBe('warn');
+    expect(loadDraftFromSession(userA.userId, planA.id, storage)).toBeNull();
+
+    // Select success: uses the saved version, resets the draft from the returned plan
+    mockApiState.plansSelect.mockResolvedValueOnce({ plan: selectedPlan });
+    mockApiState.plansList.mockResolvedValueOnce({ plans: [selectedPlan] });
+    await useSmartPackStore.getState().selectPlan(planA.id);
+
+    expect(mockApiState.plansSaveDraft.mock.invocationCallOrder[0]).toBeLessThan(
+      mockApiState.plansSelect.mock.invocationCallOrder[0],
+    );
+    state = useSmartPackStore.getState();
+    expect(state.planConflictBanner).toBeNull();
+    expect(state.activePlanId).toBe(planA.id);
+    expect(state.editorDraft?.planId).toBe(planA.id);
+    expect(state.editorDraft?.dirty).toBe(false);
+    expect(state.editorDraft?.baseVersion).toBe(3);
+    expect(state.editorDraft?.containers[0].placements[0].posXMm).toBe(1234);
+    expect(loadDraftFromSession(userA.userId, planA.id, storage)).toBeNull();
+    expect(state.toast?.kind).toBe('ok');
   });
 });

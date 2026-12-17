@@ -33,7 +33,7 @@ import {
   isEffectiveOperationalContainer,
   resolveEffectiveActiveContainer,
 } from '../operationalContainers';
-import { useSmartPackStore, type Editor3DDraft } from '../store';
+import { isSelectBlockedByUnsavedDraft, useSmartPackStore, type Editor3DDraft } from '../store';
 import type { LoadingPlanCandidate, SolvedContainer } from '../types';
 
 export function selectMatchedWorkbenchDraft(params: {
@@ -392,15 +392,27 @@ export function Workbench3DPage() {
             历史版本
           </Button>
           {canEditPlan && currentPlan.planStatus === 'CANDIDATE' && (
-            <Button
-              size="sm"
-              variant="primary"
-              icon={<CheckCircle2 className="h-3.5 w-3.5" />}
-              disabled={savingDraft}
-              onClick={() => selectPlan(currentPlan.id)}
-            >
-              选定此方案
-            </Button>
+            <>
+              {isSelectBlockedByUnsavedDraft(matchedDraft) && (
+                <span className="text-[11px] font-medium text-warn">
+                  {t('sp.workbench.saveBeforeSelect')}
+                </span>
+              )}
+              <Button
+                size="sm"
+                variant="primary"
+                icon={<CheckCircle2 className="h-3.5 w-3.5" />}
+                disabled={savingDraft || isSelectBlockedByUnsavedDraft(matchedDraft)}
+                title={
+                  isSelectBlockedByUnsavedDraft(matchedDraft)
+                    ? t('sp.toast.selectBlockedUnsavedDraft')
+                    : undefined
+                }
+                onClick={() => selectPlan(currentPlan.id)}
+              >
+                选定此方案
+              </Button>
+            </>
           )}
           {activeCtn && (
             <>
@@ -946,6 +958,12 @@ export function Workbench3DPage() {
                       <Button
                         size="sm"
                         variant="primary"
+                        disabled={savingDraft || isSelectBlockedByUnsavedDraft(matchedDraft)}
+                        title={
+                          isSelectBlockedByUnsavedDraft(matchedDraft)
+                            ? t('sp.toast.selectBlockedUnsavedDraft')
+                            : undefined
+                        }
                         onClick={() => {
                           selectPlan(p.id);
                           setCompareModalOpen(false);
