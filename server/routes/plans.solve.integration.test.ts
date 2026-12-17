@@ -6,7 +6,7 @@ import { buildApp } from '../app';
 import { signAccessToken } from '../auth/jwt';
 import { loadEnv } from '../config/env';
 import { runMigrations } from '../db/migrate';
-import { createPool, withTenantTx, withTx, type DbPool } from '../db/pool';
+import { createPool, withTenantTx, withTx, type DbClient, type DbPool } from '../db/pool';
 import { createWorkerPackingRunner, type PackingRunner } from '../services/packingWorker';
 
 const hasLivePg = Boolean(
@@ -160,6 +160,40 @@ describe.skipIf(!hasLivePg)(
           [orgId, targetOrderIds],
         );
       });
+    }
+
+    async function deleteAddedUnits(unitIds: string[]) {
+      if (unitIds.length === 0) return;
+      await withTenantTx(adminPool, orgId, async (client) => {
+        await client.query('DELETE FROM kd_order_items WHERE loading_unit_id = ANY($1::text[])', [
+          unitIds,
+        ]);
+        await client.query('DELETE FROM loading_units WHERE id = ANY($1::text[])', [unitIds]);
+      });
+    }
+
+    async function addPalletViaApi(
+      app: Awaited<ReturnType<typeof buildApp>>,
+      headers: { authorization: string },
+      orderId: string,
+      unitCode: string,
+    ): Promise<string> {
+      const res = await app.inject({
+        method: 'POST',
+        url: `/api/v1/orders/${encodeURIComponent(orderId)}/units`,
+        headers,
+        payload: {
+          unitCode,
+          unitName: '运行期新增托盘',
+          lengthMm: 1200,
+          widthMm: 1000,
+          heightMm: 900,
+          grossWeightKg: 500,
+          bearingLevel: 'A',
+        },
+      });
+      expect(res.statusCode).toBe(201);
+      return res.json().unit.id as string;
     }
 
     it('enforces overlapping-batch lock, stale task superseding, and solve vs repack-order mutual exclusion in PostgreSQL', async () => {
@@ -926,6 +960,396 @@ describe.skipIf(!hasLivePg)(
             );
           }
         });
+      }
+    }, 60_000);
+
+    it('rejects a full-batch solve commit when a pallet is added during worker execution (R6-P0-5)', async () => {
+      await resetOrderState(orderIds);
+      const realRunner = createWorkerPackingRunner();
+      const addedUnitIds: string[] = [];
+      let gate = false;
+      const paused = createDeferred();
+      const resume = createDeferred();
+      const app = await buildApp({
+        env,
+        pool: appPool,
+        logger: false,
+        packingRunner: {
+          repackSingle: realRunner.repackSingle,
+          async solveBatch3(params, timeoutMs) {
+            const result = await realRunner.solveBatch3(params, timeoutMs);
+            if (gate) {
+              gate = false;
+              paused.resolve();
+              await resume.promise;
+            }
+            return result;
+          },
+        },
+      });
+      try {
+        const headers = { authorization: `Bearer ${plannerToken}` };
+        gate = true;
+        const pendingSolve = app.inject({
+          method: 'POST',
+          url: '/api/v1/plans/solve',
+          headers,
+          payload: { orderIds: [orderIds[0]], strategy: DEFAULT_STRATEGY },
+        });
+        await paused.promise;
+
+        // Full-batch solve omits unitIds, so a new pallet inserted while the worker is
+        // running must invalidate the worker result at commit time.
+        addedUnitIds.push(
+          await addPalletViaApi(
+            app,
+            headers,
+            orderIds[0],
+            `PLT-ADD-FULL-${crypto.randomBytes(3).toString('hex')}`,
+          ),
+        );
+
+        resume.resolve();
+        const staleRes = await pendingSolve;
+        expect(staleRes.statusCode).toBe(409);
+        expect(staleRes.json().error.code).toBe('OPTIMISTIC_LOCK_CONFLICT');
+
+        const pgState = await withTenantTx(appPool, orgId, async (client) => ({
+          tasks: (
+            await client.query<{ status: string }>(
+              'SELECT status FROM solve_tasks WHERE organization_id = $1 ORDER BY started_at ASC',
+              [orgId],
+            )
+          ).rows.map((r) => r.status),
+          plans: (
+            await client.query('SELECT id FROM loading_plans WHERE organization_id = $1', [orgId])
+          ).rows.length,
+          versions: (
+            await client.query('SELECT id FROM loading_plan_versions WHERE organization_id = $1', [orgId])
+          ).rows.length,
+        }));
+        expect(pgState.tasks.at(-1)).toBe('FAILED');
+        expect(pgState.plans).toBe(0);
+        expect(pgState.versions).toBe(0);
+      } finally {
+        resume.resolve();
+        await app.close();
+        await deleteAddedUnits(addedUnitIds);
+        await resetOrderState(orderIds);
+      }
+    }, 60_000);
+
+    it('keeps explicit unitIds selection scope valid when an unselected pallet is added during the worker run (R6-P0-5)', async () => {
+      await resetOrderState(orderIds);
+      const realRunner = createWorkerPackingRunner();
+      const addedUnitIds: string[] = [];
+      const parsedSelection = await withTenantTx(appPool, orgId, async (client) => {
+        const res = await client.query<{ id: string }>(
+          `SELECT id FROM loading_units
+           WHERE organization_id = $1 AND order_id = $2
+           ORDER BY id ASC LIMIT 1`,
+          [orgId, orderIds[0]],
+        );
+        return res.rows[0];
+      });
+      let gate = false;
+      const paused = createDeferred();
+      const resume = createDeferred();
+      const app = await buildApp({
+        env,
+        pool: appPool,
+        logger: false,
+        packingRunner: {
+          repackSingle: realRunner.repackSingle,
+          async solveBatch3(params, timeoutMs) {
+            const result = await realRunner.solveBatch3(params, timeoutMs);
+            if (gate) {
+              gate = false;
+              paused.resolve();
+              await resume.promise;
+            }
+            return result;
+          },
+        },
+      });
+      try {
+        const headers = { authorization: `Bearer ${plannerToken}` };
+        gate = true;
+        const pendingSolve = app.inject({
+          method: 'POST',
+          url: '/api/v1/plans/solve',
+          headers,
+          payload: {
+            orderIds: [orderIds[0]],
+            unitIds: [parsedSelection.id],
+            strategy: DEFAULT_STRATEGY,
+          },
+        });
+        await paused.promise;
+
+        addedUnitIds.push(
+          await addPalletViaApi(
+            app,
+            headers,
+            orderIds[0],
+            `PLT-ADD-EXPLICIT-${crypto.randomBytes(3).toString('hex')}`,
+          ),
+        );
+
+        resume.resolve();
+        const solveRes = await pendingSolve;
+        expect(solveRes.statusCode).toBe(201);
+        const plans = solveRes.json().plans as LoadingPlanCandidate[];
+        expect(plans.length).toBeGreaterThan(0);
+        for (const plan of plans) {
+          const resultIds = new Set([
+            ...plan.containers.flatMap((c) => c.placements.map((p) => p.unitId)),
+            ...plan.unplacedUnitIds,
+          ]);
+          expect([...resultIds]).toEqual([parsedSelection.id]);
+        }
+      } finally {
+        resume.resolve();
+        await app.close();
+        await deleteAddedUnits(addedUnitIds);
+        await resetOrderState(orderIds);
+      }
+    }, 60_000);
+
+    it('rejects a repack-order commit when a pallet is added during worker execution (R6-P0-5)', async () => {
+      await resetOrderState(orderIds);
+      const realRunner = createWorkerPackingRunner();
+      const addedUnitIds: string[] = [];
+      let gate = false;
+      const paused = createDeferred();
+      const resume = createDeferred();
+      const app = await buildApp({
+        env,
+        pool: appPool,
+        logger: false,
+        packingRunner: {
+          repackSingle: realRunner.repackSingle,
+          async solveBatch3(params, timeoutMs) {
+            const result = await realRunner.solveBatch3(params, timeoutMs);
+            if (gate) {
+              gate = false;
+              paused.resolve();
+              await resume.promise;
+            }
+            return result;
+          },
+        },
+      });
+      try {
+        const headers = { authorization: `Bearer ${plannerToken}` };
+        const solveRes = await app.inject({
+          method: 'POST',
+          url: '/api/v1/plans/solve',
+          headers,
+          payload: { orderIds: [orderIds[0]], strategy: DEFAULT_STRATEGY },
+        });
+        expect(solveRes.statusCode).toBe(201);
+        const plan = (solveRes.json().plans as LoadingPlanCandidate[])[0];
+        expect(plan.version).toBe(1);
+        const versionsBefore = await withTenantTx(appPool, orgId, async (client) =>
+          (
+            await client.query('SELECT id FROM loading_plan_versions WHERE organization_id = $1', [orgId])
+          ).rows.length,
+        );
+
+        gate = true;
+        const pendingRepack = app.inject({
+          method: 'POST',
+          url: `/api/v1/plans/${encodeURIComponent(plan.id)}/repack-order`,
+          headers,
+          payload: { expectedVersion: plan.version },
+        });
+        await paused.promise;
+
+        addedUnitIds.push(
+          await addPalletViaApi(
+            app,
+            headers,
+            orderIds[0],
+            `PLT-ADD-REPACK-${crypto.randomBytes(3).toString('hex')}`,
+          ),
+        );
+
+        resume.resolve();
+        const staleRepack = await pendingRepack;
+        expect(staleRepack.statusCode).toBe(409);
+        expect(staleRepack.json().error.code).toBe('OPTIMISTIC_LOCK_CONFLICT');
+
+        const pgState = await withTenantTx(appPool, orgId, async (client) => ({
+          plan: (
+            await client.query<{ version: number; current_version_no: number }>(
+              'SELECT version, current_version_no FROM loading_plans WHERE id = $1 AND organization_id = $2',
+              [plan.id, orgId],
+            )
+          ).rows[0],
+          versions: (
+            await client.query('SELECT id FROM loading_plan_versions WHERE organization_id = $1', [orgId])
+          ).rows.length,
+          lastTask: (
+            await client.query<{ status: string }>(
+              'SELECT status FROM solve_tasks WHERE organization_id = $1 ORDER BY started_at DESC LIMIT 1',
+              [orgId],
+            )
+          ).rows[0]?.status,
+        }));
+        expect(pgState.plan).toEqual({ version: 1, current_version_no: 1 });
+        expect(pgState.versions).toBe(versionsBefore);
+        expect(pgState.lastTask).toBe('FAILED');
+      } finally {
+        resume.resolve();
+        await app.close();
+        await deleteAddedUnits(addedUnitIds);
+        await resetOrderState(orderIds);
+      }
+    }, 60_000);
+
+    it('serializes rule updates with plan commits via the shared master-data commit lock (R6-P0-5)', async () => {
+      await resetOrderState(orderIds);
+      const suffix = crypto.randomBytes(3).toString('hex');
+      const masterUsername = `pack_eng_r6_${suffix}`;
+      let masterUserId = '';
+      const ruleBefore = await withTenantTx(adminPool, orgId, async (client) => {
+        const res = await client.query<{
+          loading_rule_json: Record<string, unknown>;
+          repack_config_json: Record<string, unknown>;
+          version: number;
+        }>(
+          'SELECT loading_rule_json, repack_config_json, version FROM org_rule_configs WHERE organization_id = $1',
+          [orgId],
+        );
+        return res.rows[0];
+      });
+
+      let pauseInsertArmed = false;
+      let probeRuleLockArmed = false;
+      const insertPaused = createDeferred();
+      const insertRelease = createDeferred();
+      const ruleLockAttempted = createDeferred();
+      const guardedPool: DbPool = {
+        query: async <T = Record<string, unknown>>(text: string, values?: unknown[]) =>
+          (await appPool.query(text, values)) as unknown as Promise<{
+            rows: T[];
+            rowCount: number | null;
+          }>,
+        connect: async () => {
+          const client = (await appPool.connect()) as unknown as DbClient;
+          return {
+            query: async <T = Record<string, unknown>>(text: string, values?: unknown[]) => {
+              if (pauseInsertArmed && text.includes('INSERT INTO loading_plans')) {
+                pauseInsertArmed = false;
+                insertPaused.resolve();
+                await insertRelease.promise;
+              }
+              if (probeRuleLockArmed && text.includes('pg_advisory_xact_lock')) {
+                probeRuleLockArmed = false;
+                ruleLockAttempted.resolve();
+              }
+              return client.query<T>(text, values);
+            },
+            release: () => client.release(),
+          };
+        },
+      };
+      const app = await buildApp({
+        env,
+        pool: guardedPool,
+        logger: false,
+        packingRunner: createWorkerPackingRunner(),
+      });
+      try {
+        masterUserId = await withTenantTx(adminPool, orgId, async (client) => {
+          const res = await client.query<{ id: string }>(
+            `INSERT INTO users (
+               organization_id, username, display_name, password_hash,
+               role_code, allowed_brands, status, must_change_password
+             ) VALUES ($1, $2, '规则联调工程师', 'scrypt$test$00', 'PACK_ENG', ARRAY['GAC_AION']::TEXT[], 'ACTIVE', FALSE)
+             RETURNING id`,
+            [orgId, masterUsername],
+          );
+          return res.rows[0].id;
+        });
+        const masterToken = await signAccessToken(
+          { sub: masterUserId, orgId, role: 'PACK_ENG', username: masterUsername },
+          env.JWT_SECRET,
+        );
+        const headers = { authorization: `Bearer ${plannerToken}` };
+
+        pauseInsertArmed = true;
+        const solvePromise = app.inject({
+          method: 'POST',
+          url: '/api/v1/plans/solve',
+          headers,
+          payload: { orderIds: [orderIds[0]], strategy: DEFAULT_STRATEGY },
+        });
+        await insertPaused.promise;
+
+        // The solve commit transaction is paused after its final master-data recheck
+        // and before the plan write, while holding the shared master-data commit lock.
+        const nextVoidBrace =
+          (ruleBefore.loading_rule_json.voidBraceWarnMm as number | undefined) === 777 ? 778 : 777;
+        probeRuleLockArmed = true;
+        const rulesPromise = app.inject({
+          method: 'PUT',
+          url: '/api/v1/master-data/rules',
+          headers: { authorization: `Bearer ${masterToken}` },
+          payload: {
+            expectedVersion: ruleBefore.version,
+            loadingRule: { voidBraceWarnMm: nextVoidBrace },
+          },
+        });
+        await ruleLockAttempted.promise;
+        const beforeRelease = await Promise.race([
+          rulesPromise.then(() => 'settled' as const),
+          new Promise<'blocked'>((resolve) => setTimeout(() => resolve('blocked'), 300)),
+        ]);
+        expect(beforeRelease).toBe('blocked');
+
+        insertRelease.resolve();
+        const [solveRes, rulesRes] = await Promise.all([solvePromise, rulesPromise]);
+        expect(solveRes.statusCode).toBe(201);
+        expect(rulesRes.statusCode).toBe(200);
+        expect(rulesRes.json().ruleConfigVersion).toBe(ruleBefore.version + 1);
+
+        const pgState = await withTenantTx(appPool, orgId, async (client) => ({
+          plans: (
+            await client.query('SELECT id FROM loading_plans WHERE organization_id = $1', [orgId])
+          ).rows.length,
+          ruleVersion: (
+            await client.query<{ version: number }>(
+              'SELECT version FROM org_rule_configs WHERE organization_id = $1',
+              [orgId],
+            )
+          ).rows[0]?.version,
+        }));
+        expect(pgState.plans).toBeGreaterThan(0);
+        expect(pgState.ruleVersion).toBe(ruleBefore.version + 1);
+      } finally {
+        insertRelease.resolve();
+        await app.close();
+        await withTenantTx(adminPool, orgId, async (client) => {
+          await client.query(
+            `UPDATE org_rule_configs
+             SET loading_rule_json = $1::jsonb, repack_config_json = $2::jsonb, version = version + 1
+             WHERE organization_id = $3`,
+            [
+              JSON.stringify(ruleBefore.loading_rule_json),
+              JSON.stringify(ruleBefore.repack_config_json),
+              orgId,
+            ],
+          );
+          if (masterUserId) {
+            await client.query('DELETE FROM users WHERE organization_id = $1 AND id = $2', [
+              orgId,
+              masterUserId,
+            ]);
+          }
+        });
+        await resetOrderState(orderIds);
       }
     }, 60_000);
   },

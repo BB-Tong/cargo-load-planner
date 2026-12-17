@@ -52,6 +52,7 @@ import {
   type PackingRunner,
 } from '../services/packingWorker';
 import { acquireOrderedOrderLocks } from './orders';
+import { acquireMasterDataCommitLock } from './masterData';
 
 const solveSchema = z.object({
   orderIds: z.array(z.string().min(1)).min(1, '请至少选择一个订单'),
@@ -471,6 +472,7 @@ function assertParticipatingUnitsUnchanged(
   originalUnits: LoadingUnit[],
   latestUnits: LoadingUnit[],
   stage: string,
+  options: { requireSameSet?: boolean } = {},
 ): void {
   const latestById = new Map(latestUnits.map((unit) => [unit.id, unit]));
   for (const original of originalUnits) {
@@ -483,6 +485,28 @@ function assertParticipatingUnitsUnchanged(
         409,
         'OPTIMISTIC_LOCK_CONFLICT',
         `参与${stage}的托盘 ${original.unitCode} 已被修改，请重新算柜`,
+      );
+    }
+  }
+  // R6-P0-5: for full-batch operations (no explicit unitIds scope), the participating
+  // set must still be identical to the one the worker solved. Check the latest rows
+  // rebuilt inside the commit transaction so a pallet added or removed while the worker
+  // was running can never be silently omitted from the committed candidate.
+  if (options.requireSameSet) {
+    const originalIds = new Set(originalUnits.map((unit) => unit.id));
+    const latestIds = new Set(latestUnits.map((unit) => unit.id));
+    const added = latestUnits.filter((unit) => !originalIds.has(unit.id));
+    const removed = originalUnits.filter((unit) => !latestIds.has(unit.id));
+    if (
+      added.length > 0 ||
+      removed.length > 0 ||
+      latestIds.size !== originalIds.size ||
+      latestUnits.length !== originalUnits.length
+    ) {
+      throw new AppHttpError(
+        409,
+        'OPTIMISTIC_LOCK_CONFLICT',
+        `参与${stage}的托盘集合已变更（新增或移除托盘），请重新算柜`,
       );
     }
   }
@@ -1020,6 +1044,7 @@ export function registerPlanRoutes(
         body.unitIds && body.unitIds.length > 0
           ? allUnits.filter((u) => body.unitIds!.includes(u.id))
           : allUnits;
+      const hasExplicitUnitScope = Boolean(body.unitIds && body.unitIds.length > 0);
 
       assertOrderParticipation(uniqueOrderIds, targetUnits);
 
@@ -1102,6 +1127,7 @@ export function registerPlanRoutes(
         batchBrand,
         orders,
         targetUnits,
+        hasExplicitUnitScope,
         master,
       };
     });
@@ -1124,6 +1150,9 @@ export function registerPlanRoutes(
 
       savedPlans = await withTenantTx(pool, auth.organizationId, async (client) => {
         await acquireOrderedOrderLocks(client, auth.organizationId, uniqueOrderIds);
+        // R6-P0-5: hold the shared master-data commit lock across the final rule /
+        // container-spec recheck and the plan writes so rule updates cannot interleave.
+        await acquireMasterDataCommitLock(client, auth.organizationId);
         // 先确认任务仍有写入权。后续任何冲突都会回滚 COMPLETED，再由外层标记 FAILED。
         await claimRunningTaskCompletion(client, {
           organizationId: auth.organizationId,
@@ -1149,9 +1178,13 @@ export function registerPlanRoutes(
         if (prep.targetUnits.some((unit) => unitOwners.get(unit.id) !== unit.orderId)) {
           throw new AppHttpError(409, 'OPTIMISTIC_LOCK_CONFLICT', '托盘归属已变更，请重新算柜');
         }
-        // R5-P0-4: re-check participating pallet row versions (and their solver inputs)
-        // under the order lock so a worker result based on stale pallet rows is discarded.
-        assertParticipatingUnitsUnchanged(prep.targetUnits, latestUnits, '算柜');
+        // R5-P0-4 / R6-P0-5: re-check participating pallet row versions and the complete
+        // participating set under the order lock so a worker result based on stale rows
+        // or missing newly added pallets is discarded. Explicit unitIds keep their
+        // original selection-scope validation.
+        assertParticipatingUnitsUnchanged(prep.targetUnits, latestUnits, '算柜', {
+          requireSameSet: !prep.hasExplicitUnitScope,
+        });
         const batchIds = new Set(uniqueOrderIds);
         const targetIds = new Set(prep.targetUnits.map((unit) => unit.id));
         for (const candidate of candidates) {
@@ -1739,20 +1772,29 @@ export function registerPlanRoutes(
 
         updated = await withTenantTx(pool, auth.organizationId, async (client) => {
           await acquireOrderedOrderLocks(client, auth.organizationId, prep.uniqueOrderIds);
-          const latestOrders = await loadOrdersForPlan(client, auth.organizationId, prep.uniqueOrderIds);
+          await acquireMasterDataCommitLock(client, auth.organizationId);
+          const latestOrders = await loadOrdersForPlan(
+            client,
+            auth.organizationId,
+            prep.uniqueOrderIds,
+            true,
+          );
           assertOrderSolverInputsUnchanged(prep.orders, latestOrders, '整单重排');
           await assertOrdersNotSelected(client, auth.organizationId, latestOrders, prep.plan.id);
           await claimRunningTaskCompletion(client, {
             organizationId: auth.organizationId,
             taskId: prep.taskId,
           });
-          // R5-P0-4: re-check pallet row versions and route/rule inputs under the order
-          // lock before persisting the repacked layout; stale worker results are discarded
-          // and the task is released back to FAILED by the outer catch.
+          // R5-P0-4 / R6-P0-5: re-check pallet row versions, the complete participating
+          // set and route/rule inputs under the order + master-data commit locks before
+          // persisting the repacked layout; stale worker results are discarded and the
+          // task is released back to FAILED by the outer catch.
           const latestMaster = await loadMasterContext(client, auth.organizationId);
           assertMasterInputsUnchanged(prep.master, latestMaster, '整单重排');
           const latestUnits = await loadUnitsForOrders(client, auth.organizationId, prep.plan.order_ids);
-          assertParticipatingUnitsUnchanged(prep.units, latestUnits, '整单重排');
+          assertParticipatingUnitsUnchanged(prep.units, latestUnits, '整单重排', {
+            requireSameSet: true,
+          });
 
           const rawContainers = matched.containers.map((c) => ({
             ...c,

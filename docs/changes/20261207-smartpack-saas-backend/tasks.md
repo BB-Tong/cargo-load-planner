@@ -18,7 +18,7 @@
 - [x] **R6-P0-2 · 统一 3D 回放与服务端施工单的托盘层号算法**。范围为 `src/sim/sequence.ts`、`server/services/packingWorker.ts`、`src/smartpack/engine.ts`、`src/smartpack/pages/Workbench3DPage.tsx` 及施工顺序/层号测试。用同一支撑图同时计算步序与层号（消除服务端按 `20/1150 mm` 底面高度分档与 3D 回放按支撑链深度的分歧），覆盖高底托（如 `1,300 mm` 下层托盘承托上层托盘）与矮托多层两类用例的跨 3D 回放、服务端 CSV 与打印一致性回归断言。 [复审 P0 #2](review-06.md#L13)
 - [x] **R6-P0-3 · 已选定作业方案固化快照并隔离主数据更新**。范围为 `server/routes/masterData.ts`、`server/routes/plans.ts`、`server/services/packingWorker.ts`、`src/smartpack/pages/Workbench3DPage.tsx` 及对应实库/工作台测试。让已选定方案（含仍有有效占用的部分作废方案）按选定时固化的柜型规格、摆放与检查结果生成施工单与浏览器打印；若需让规则变更影响既有作业，通过显式停用或复验流程处理。补同代码柜型门高下调（如降至 `1,200 mm`）后已选定 `1,300 mm` 托盘仍可正常导出与打印的回归断言。 [复审 P0 #3](review-06.md#L17)
 - [x] **R6-P0-4 · 统一整单重排/单柜重排/回滚的请求期编辑锁与备份清理守卫**。范围为 `src/smartpack/pages/Workbench3DPage.tsx`、`src/smartpack/store.ts` 及草稿隔离/延迟响应回归测试。让所有会替换布局的请求（整单重排、单柜重排、版本回滚及保存/选定）共用带请求标识的编辑锁，在处理响应和清理会话备份前复核方案、基础版本与草稿修订号，防止覆盖或清除请求等待期间的编辑与备份。补延迟重排与回滚响应并发草稿修改的回归断言。 [复审 P0 #4](review-06.md#L21)
-- [ ] **R6-P0-5 · 全量算柜提交重核全量托盘集合并锁定规则版本边界**。范围为 `src/smartpack/pages/OrdersPage.tsx`、`server/routes/orders.ts`、`server/routes/plans.ts`、`server/routes/masterData.ts` 及实库并发集成测试。在初算提交与整单重排提交事务中重建并比较全量参与托盘集合（同时保留显式选托 `unitIds` 的原范围校验），并让规则/主数据版本复核与方案写入共享提交锁或乐观提交边界。补实库集成断言覆盖 Worker 运行期间新增托盘导致全量提交拒绝，以及最终复核后规则更新的并发拦截。 [复审 P0 #5](review-06.md#L25)
+- [x] **R6-P0-5 · 全量算柜提交重核全量托盘集合并锁定规则版本边界**。范围为 `src/smartpack/pages/OrdersPage.tsx`、`server/routes/orders.ts`、`server/routes/plans.ts`、`server/routes/masterData.ts` 及实库并发集成测试。在初算提交与整单重排提交事务中重建并比较全量参与托盘集合（同时保留显式选托 `unitIds` 的原范围校验），并让规则/主数据版本复核与方案写入共享提交锁或乐观提交边界。补实库集成断言覆盖 Worker 运行期间新增托盘导致全量提交拒绝，以及最终复核后规则更新的并发拦截。 [复审 P0 #5](review-06.md#L25)
 
 ## 第 5 轮复审修复任务
 

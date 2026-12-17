@@ -9,9 +9,24 @@ import type {
   RepackConfig,
 } from '../../src/smartpack/types';
 import type { AppEnv } from '../config/env';
-import { withTenantTx, type DbPool } from '../db/pool';
+import { withTenantTx, type DbClient, type DbPool } from '../db/pool';
 import { AppHttpError, type AuthGuards } from '../middleware/auth';
 import { recordAuditLog } from '../services/audit';
+
+/**
+ * R6-P0-5: share a transaction-scoped advisory lock between master-data writes that
+ * feed the solver inputs and plan commit transactions (solve / repack-order), so a
+ * rule or container-spec update can never commit between the final fingerprint check
+ * and the plan write.
+ */
+export async function acquireMasterDataCommitLock(
+  client: DbClient,
+  organizationId: string,
+): Promise<void> {
+  await client.query('SELECT pg_advisory_xact_lock(hashtext($1))', [
+    `${organizationId}:master-data`,
+  ]);
+}
 
 const containerPatchSchema = z.object({
   name: z.string().trim().min(1).max(64).optional(),
@@ -188,6 +203,7 @@ export function registerMasterDataRoutes(
       const { expectedVersion, ...patch } = body;
 
       const updated = await withTenantTx(pool, auth.organizationId, async (client) => {
+        await acquireMasterDataCommitLock(client, auth.organizationId);
         const curRes = await client.query<{ spec_json: ContainerTypeSpec; version: number }>(
           'SELECT spec_json, version FROM container_type_specs WHERE organization_id = $1 AND code = $2',
           [auth.organizationId, req.params.code],
@@ -318,6 +334,7 @@ export function registerMasterDataRoutes(
     const body = rulesUpdateSchema.parse(req.body);
 
     const updated = await withTenantTx(pool, auth.organizationId, async (client) => {
+      await acquireMasterDataCommitLock(client, auth.organizationId);
       const curRes = await client.query<{
         loading_rule_json: LoadingRuleConfig;
         repack_config_json: RepackConfig;
@@ -392,6 +409,7 @@ export function registerMasterDataRoutes(
     const rule: OceanDestRule = { id, ...body };
 
     const created = await withTenantTx(pool, auth.organizationId, async (client) => {
+      await acquireMasterDataCommitLock(client, auth.organizationId);
       const res = await client.query<{ rule_json: OceanDestRule; version: number }>(
         `INSERT INTO ocean_dest_rules (
            id, organization_id, dest_country, shipping_line, container_code, rule_json, updated_by
@@ -431,6 +449,7 @@ export function registerMasterDataRoutes(
       const { expectedVersion, ...patch } = body;
 
       const updated = await withTenantTx(pool, auth.organizationId, async (client) => {
+        await acquireMasterDataCommitLock(client, auth.organizationId);
         const curRes = await client.query<{ rule_json: OceanDestRule; version: number }>(
           'SELECT rule_json, version FROM ocean_dest_rules WHERE organization_id = $1 AND id = $2',
           [auth.organizationId, req.params.id],
