@@ -1825,6 +1825,20 @@ export function registerPlanRoutes(
             '存在未装入任何托盘的活动集装箱，请先移除空柜或重新算柜后再选定',
           );
         }
+        if (
+          validated.metrics.unplacedCount > 0 ||
+          validated.metrics.unplacedUnitIds.length > 0
+        ) {
+          throw new AppHttpError(
+            422,
+            'UNPLACED_UNITS_REMAIN',
+            `方案仍有 ${validated.metrics.unplacedUnitIds.length} 个托盘未装入有效作业柜，请全部装入或重新算柜后再选定`,
+            {
+              unplacedCount: validated.metrics.unplacedUnitIds.length,
+              unplacedUnitIds: validated.metrics.unplacedUnitIds,
+            },
+          );
+        }
 
         const stampedContainers = validated.containers.map((c, idx) => ({
           ...c,

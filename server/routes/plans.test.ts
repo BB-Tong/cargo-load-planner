@@ -1414,6 +1414,11 @@ describe('plans solver worker, 3D revalidation, versioning, rollback & RBAC', ()
 
       // Raw 100% boundary under HARD succeeds and stays TOLERATE with display rounded to 100%
       loadingRule.highwayAxleMode = 'HARD';
+      // Narrow the plan's participating pallet set to the six pallets under test so the
+      // layout is fully placed (unplacedCount === 0) and selectable.
+      storedPlan.containers_json = [buildAxleContainer(4266.035246093702)];
+      storedPlan.unplaced_unit_ids = [];
+      storedPlan.unplaced_count = 0;
       const saveBoundaryRes = await app.inject({
         method: 'PUT',
         url: `/api/v1/plans/${plan.id}/draft`,
@@ -1565,6 +1570,11 @@ describe('plans solver worker, 3D revalidation, versioning, rollback & RBAC', ()
           placements,
         };
       };
+
+      // Narrow the plan's participating pallet set to the two stacked pallets under test.
+      storedPlan.containers_json = [buildStackContainer(600, 0)];
+      storedPlan.unplaced_unit_ids = [];
+      storedPlan.unplaced_count = 0;
 
       const beforeReject = {
         version: storedPlan.version,
@@ -1984,7 +1994,7 @@ describe('plans solver worker, 3D revalidation, versioning, rollback & RBAC', ()
 
   it('blocks off-grid 1m floor-load peak and maxPayloadKg violations on draft save and select while allowing exact boundary layouts (R2-P0-2)', async () => {
     const env = loadEnv({ NODE_ENV: 'test' });
-    const { pool, containerSpecs, units, readyOrder } = createPlansTestPool(users);
+    const { pool, containerSpecs, units, plans, readyOrder } = createPlansTestPool(users);
     const runner: PackingRunner = createWorkerPackingRunner();
     const app = await buildApp({ env, pool, logger: false, packingRunner: runner });
 
@@ -2002,6 +2012,7 @@ describe('plans solver worker, 3D revalidation, versioning, rollback & RBAC', ()
       });
       expect(solveRes.statusCode).toBe(201);
       const plan = (solveRes.json().plans as LoadingPlanCandidate[])[0];
+      const storedPlan = plans.find((p) => p.id === plan.id)!;
 
       const basePlacement = plan.containers.flatMap((c) => c.placements)[0];
       expect(basePlacement).toBeDefined();
@@ -2036,6 +2047,12 @@ describe('plans solver worker, 3D revalidation, versioning, rollback & RBAC', ()
           ],
         },
       ];
+
+      // Narrow the plan's participating pallet set to the single target pallet so the
+      // layout is fully placed (unplacedCount === 0) and selectable.
+      storedPlan.containers_json = build20gpDraft();
+      storedPlan.unplaced_unit_ids = [];
+      storedPlan.unplaced_count = 0;
 
       // 1. Off-grid 20GP floor-load regression: 4800 kg over 1000 mm starting at 100 mm (> 4500 kg/m) -> draft 422
       targetUnit.gross_weight_kg = 4800;
@@ -2133,7 +2150,7 @@ describe('plans solver worker, 3D revalidation, versioning, rollback & RBAC', ()
 
   it('blocks allowCoLoad and maxCogEccentricMm violations on draft save and select while allowing compliant layouts (R2-P0-3)', async () => {
     const env = loadEnv({ NODE_ENV: 'test' });
-    const { pool, oceanRules, units, readyOrder, aionItOrder } = createPlansTestPool(users);
+    const { pool, oceanRules, units, plans, readyOrder, aionItOrder } = createPlansTestPool(users);
     const runner: PackingRunner = createWorkerPackingRunner();
     const app = await buildApp({ env, pool, logger: false, packingRunner: runner });
 
@@ -2152,6 +2169,7 @@ describe('plans solver worker, 3D revalidation, versioning, rollback & RBAC', ()
       });
       expect(solveRes.statusCode).toBe(201);
       const plan = (solveRes.json().plans as LoadingPlanCandidate[])[0];
+      const storedPlan = plans.find((p) => p.id === plan.id)!;
       expect(plan.containers.length).toBeGreaterThanOrEqual(2);
       for (const c of plan.containers) {
         expect(new Set(c.placements.map((p) => p.orderId)).size).toBe(1);
@@ -2236,6 +2254,9 @@ describe('plans solver worker, 3D revalidation, versioning, rollback & RBAC', ()
       ).toEqual(['COG_ECCENTRIC']);
 
       // 4. Exact 500 mm eccentricity passes draft save (200), then tightening IT rule to 400 mm blocks select (422)
+      storedPlan.containers_json = buildSeparate(2949);
+      storedPlan.unplaced_unit_ids = [];
+      storedPlan.unplaced_count = 0;
       const exactEccDraft = await app.inject({
         method: 'PUT',
         url: `/api/v1/plans/${plan.id}/draft`,

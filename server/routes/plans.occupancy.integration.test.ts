@@ -561,5 +561,152 @@ describe.skipIf(!hasLivePg)(
         await app.close();
       }
     }, 90_000);
+
+    it('rejects selecting a candidate with unplaced units without mutating orders, plan versions, occupancy or outbound logs (R4-P0-4)', async () => {
+      await resetState();
+      const runner = createWorkerPackingRunner();
+      const app = await buildApp({ env, pool: appPool, logger: false, packingRunner: runner });
+
+      try {
+        const solveRes = await app.inject({
+          method: 'POST',
+          url: '/api/v1/plans/solve',
+          headers: { authorization: `Bearer ${plannerToken}` },
+          payload: { orderIds: [order1Id, order2Id], strategy: DEFAULT_STRATEGY },
+        });
+        expect(solveRes.statusCode).toBe(201);
+        const plans = solveRes.json().plans as LoadingPlanCandidate[];
+        const partialCandidate = plans.find(
+          (p) =>
+            p.unplacedCount === 0 &&
+            p.containers.length >= 2 &&
+            p.containers.every((c) => c.status !== 'VOIDED' && c.placements.length > 0),
+        );
+        expect(partialCandidate).toBeDefined();
+        const fullCandidate = plans.find(
+          (p) => p.id !== partialCandidate!.id && p.unplacedCount === 0,
+        );
+        expect(fullCandidate).toBeDefined();
+
+        // Turn the stored candidate into one whose last container has been voided:
+        // its pallets are no longer loaded into any effective container, so the plan
+        // carries unplaced units and must not be selectable.
+        type StoredContainer = {
+          status?: string;
+          placements: Array<{ unitId: string; [key: string]: unknown }>;
+          [key: string]: unknown;
+        };
+        const stored = await withTenantTx(adminPool, orgId, async (client) => {
+          const r = await client.query<{ containers_json: StoredContainer[] }>(
+            'SELECT containers_json FROM loading_plans WHERE organization_id = $1 AND id = $2',
+            [orgId, partialCandidate!.id],
+          );
+          return r.rows[0];
+        });
+        const containers = structuredClone(stored.containers_json);
+        const voidedContainer = containers[containers.length - 1];
+        voidedContainer.status = 'VOIDED';
+        const removedUnitIds = voidedContainer.placements.map((p) => p.unitId);
+        expect(removedUnitIds.length).toBeGreaterThan(0);
+        await withTenantTx(adminPool, orgId, async (client) => {
+          await client.query(
+            `UPDATE loading_plans
+             SET containers_json = $1::jsonb,
+                 unplaced_count = $2,
+                 unplaced_unit_ids = $3::text[]
+             WHERE organization_id = $4 AND id = $5`,
+            [JSON.stringify(containers), removedUnitIds.length, removedUnitIds, orgId, partialCandidate!.id],
+          );
+        });
+
+        const snapshot = () =>
+          withTenantTx(adminPool, orgId, async (client) => {
+            const orders = await client.query(
+              'SELECT id, plan_status, version FROM kd_orders WHERE organization_id = $1 ORDER BY id',
+              [orgId],
+            );
+            const plan = await client.query(
+              `SELECT plan_status, version, current_version_no, unplaced_count,
+                      unplaced_unit_ids, containers_json
+               FROM loading_plans WHERE organization_id = $1 AND id = $2`,
+              [orgId, partialCandidate!.id],
+            );
+            const versions = await client.query(
+              `SELECT version_no, change_type, metrics_json, containers_json, unplaced_unit_ids
+               FROM loading_plan_versions
+               WHERE organization_id = $1 AND plan_id = $2 ORDER BY version_no`,
+              [orgId, partialCandidate!.id],
+            );
+            const units = await client.query(
+              `SELECT id, plan_status, current_plan_id, current_container_id, version
+               FROM loading_units WHERE organization_id = $1 ORDER BY id`,
+              [orgId],
+            );
+            const outbound = await client.query(
+              `SELECT id, biz_type, biz_ref_no, send_status
+               FROM esb_outbound_logs WHERE organization_id = $1 ORDER BY id`,
+              [orgId],
+            );
+            const audits = await client.query(
+              `SELECT id, action, resource_type, resource_id
+               FROM audit_logs WHERE organization_id = $1 ORDER BY id`,
+              [orgId],
+            );
+            return {
+              orders: orders.rows,
+              plan: plan.rows[0],
+              versions: versions.rows,
+              units: units.rows,
+              outbound: outbound.rows,
+              audits: audits.rows,
+            };
+          });
+
+        const before = await snapshot();
+        const rejectRes = await app.inject({
+          method: 'POST',
+          url: `/api/v1/plans/${partialCandidate!.id}/select`,
+          headers: { authorization: `Bearer ${plannerToken}` },
+          payload: { expectedVersion: partialCandidate!.version },
+        });
+        expect(rejectRes.statusCode).toBe(422);
+        expect(rejectRes.json().error.code).toBe('UNPLACED_UNITS_REMAIN');
+        expect(rejectRes.json().error.details).toEqual({
+          unplacedCount: removedUnitIds.length,
+          unplacedUnitIds: removedUnitIds,
+        });
+        const after = await snapshot();
+        expect(after).toEqual(before);
+
+        // A fully placed candidate can still be selected normally.
+        const okRes = await app.inject({
+          method: 'POST',
+          url: `/api/v1/plans/${fullCandidate!.id}/select`,
+          headers: { authorization: `Bearer ${plannerToken}` },
+          payload: { expectedVersion: fullCandidate!.version },
+        });
+        expect(okRes.statusCode).toBe(200);
+        const selected = okRes.json().plan as LoadingPlanCandidate;
+        expect(selected.planStatus).toBe('SELECTED');
+        expect(selected.unplacedCount).toBe(0);
+
+        const states = await fetchOrderStates();
+        expect(states.orders.every((o) => o.plan_status === 'SELECTED')).toBe(true);
+        const placedUnitIds = new Set(
+          selected.containers.flatMap((c) => c.placements.map((p) => p.unitId)),
+        );
+        expect(placedUnitIds.size).toBe(order1Units.length + order2Units.length);
+        expect(
+          states.units.every(
+            (u) =>
+              placedUnitIds.has(u.id) &&
+              u.plan_status === 'PLANNED' &&
+              u.current_plan_id === selected.id,
+          ),
+        ).toBe(true);
+      } finally {
+        await app.close();
+      }
+    }, 90_000);
   },
 );
