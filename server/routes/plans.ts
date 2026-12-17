@@ -633,6 +633,186 @@ function assertCandidateInputsFresh(params: {
   }
 }
 
+export interface PlanOutputEligibilityBlocker {
+  statusCode: number;
+  code: string;
+  message: string;
+  details?: unknown;
+}
+
+export interface ContainerJobOutputEligibility {
+  eligible: boolean;
+  planId: string;
+  planNo: string;
+  planStatus: PlanStatus;
+  containerId: string;
+  containerCode: string | null;
+  planVersion: number;
+  currentVersionNo: number;
+  requestedVersion: number | null;
+  versionMatch: boolean;
+  operationalSelected: boolean;
+  blockers: PlanOutputEligibilityBlocker[];
+}
+
+function toEligibilityBlocker(error: AppHttpError): PlanOutputEligibilityBlocker {
+  return {
+    statusCode: error.statusCode,
+    code: error.code,
+    message: error.message,
+    ...(error.details !== undefined ? { details: error.details } : {}),
+  };
+}
+
+/**
+ * R7-P0-1: single server-side qualification for a plan version's formal job output,
+ * shared by the step CSV export route and the browser formal-print gate. It covers the
+ * current pallet rows (existence, dimensions, weight, attributes), current container
+ * types and current route / loading rule inputs, plus hard constraints, per-pallet
+ * physical validation and participating-pallet completeness. Selected operational
+ * plans are qualified from their frozen selection snapshot instead of current masters.
+ */
+async function evaluateContainerJobOutput(params: {
+  client: DbClient;
+  auth: AuthContext;
+  plan: PlanRow;
+  containerId: string;
+  requestedVersion?: number | null;
+}): Promise<{ eligibility: ContainerJobOutputEligibility; container: SolvedContainer | null }> {
+  const { client, auth, plan, containerId } = params;
+  const requestedVersion = params.requestedVersion ?? null;
+  const container = plan.containers_json.find((c) => c.id === containerId) ?? null;
+  const eligibility: ContainerJobOutputEligibility = {
+    eligible: false,
+    planId: plan.id,
+    planNo: plan.plan_no,
+    planStatus: plan.plan_status,
+    containerId,
+    containerCode: container?.containerCode ?? null,
+    planVersion: plan.version,
+    currentVersionNo: plan.current_version_no,
+    requestedVersion,
+    versionMatch: requestedVersion === null ? true : requestedVersion === plan.version,
+    operationalSelected: false,
+    blockers: [],
+  };
+
+  if (
+    auth.role === 'OPERATOR' &&
+    !(await isOperationalPlanForOperator(client, auth.organizationId, plan))
+  ) {
+    throw new AppHttpError(403, 'FORBIDDEN', '现场作业仅可导出已选定方案的有效集装箱作业步骤表');
+  }
+
+  if (requestedVersion !== null && requestedVersion !== plan.version) {
+    eligibility.blockers = [
+      {
+        statusCode: 409,
+        code: 'PLAN_VERSION_CONFLICT',
+        message: '方案版本已更新，请刷新后再输出正式施工指令',
+        details: { expectedVersion: requestedVersion, currentVersion: plan.version },
+      },
+    ];
+    return { eligibility, container };
+  }
+
+  try {
+    if (!container) throw new AppHttpError(404, 'CONTAINER_NOT_FOUND', '未找到目标集装箱');
+    if (!isEffectiveOperationalContainer(container)) {
+      throw new AppHttpError(409, 'CONTAINER_VOIDED', '已作废集装箱禁止导出装柜作业步骤表');
+    }
+    if (container.placements.length === 0) {
+      throw new AppHttpError(422, 'EMPTY_CONTAINER', '空集装箱无装载托盘，无法导出装柜作业步骤表');
+    }
+    // R4-P0-3: exclude candidates with hard-constraint failures from job output.
+    // Diagnostics stay on the stored plan; only effective (non-voided) containers gate export.
+    const failingContainers = getEffectiveOperationalContainers(plan.containers_json)
+      .map((effectiveContainer) => ({
+        container: effectiveContainer,
+        failures: getHardConstraintFailures(effectiveContainer.checks),
+      }))
+      .filter((entry) => entry.failures.length > 0);
+    if (failingContainers.length > 0) {
+      const primary =
+        failingContainers.find((entry) => entry.container.id === container.id) ?? failingContainers[0];
+      const detail = primary.failures
+        .map((f) => `${f.label}(${f.actualText}，要求 ${f.thresholdText})`)
+        .join('；');
+      throw new AppHttpError(
+        422,
+        'HARD_CONSTRAINT_FAILED',
+        `第 ${primary.container.containerSeq} 柜（${primary.container.containerCode}）未通过硬约束校验：${detail}`,
+        {
+          containerId: primary.container.id,
+          containerSeq: primary.container.containerSeq,
+          containerCode: primary.container.containerCode,
+          failures: primary.failures,
+        },
+      );
+    }
+    // R5-P0-2: complete job-output qualification shared with browser print/local CSV.
+    // Per-pallet physical validation runs over effective containers (catching dangling
+    // pallets after a support is removed) and participating-pallet completeness blocks
+    // unplaced candidates, while an operational selected/partially-voided plan keeps
+    // permission for its remaining effective containers.
+    const operationalSelected =
+      plan.plan_status === 'SELECTED' ||
+      (plan.plan_status === 'PARTIAL_VOID' &&
+        (await planHasOperationalOccupancy(client, auth.organizationId, plan.id)));
+    eligibility.operationalSelected = operationalSelected;
+    // R6-P0-3: a selected/partially-voided operational plan must build its
+    // construction guidance from the inputs frozen at selection, not from the
+    // current master data. Explicit disable/revalidate flows are the only way to
+    // bring an existing job under new rules.
+    const operationalSnapshot = operationalSelected
+      ? readOperationalSnapshot(plan.strategy_snapshot_json)
+      : null;
+    const [master, planOrders, planUnits] = await Promise.all([
+      loadMasterContext(client, auth.organizationId),
+      loadOrdersForPlan(client, auth.organizationId, plan.order_ids),
+      loadUnitsForOrders(client, auth.organizationId, plan.order_ids),
+    ]);
+    // R5-P0-2: per-pallet physical validation and participating-pallet completeness.
+    // Run before the candidate freshness guard so a dangling pallet or unplaced unit
+    // keeps its dedicated physical/unplaced error code.
+    qualifyContainerJobOutput({
+      containers: plan.containers_json,
+      planId: plan.id,
+      operationalSelected,
+      planUnplacedCount: plan.unplaced_count,
+      planUnplacedUnitIds: plan.unplaced_unit_ids,
+      units: operationalSnapshot?.units ?? planUnits,
+      containerSpecs: operationalSnapshot?.containerSpecs ?? master.containerSpecs,
+      rule: operationalSnapshot?.loadingRule ?? master.loadingRule,
+      repack: operationalSnapshot?.repackConfig ?? master.repackConfig,
+      strategySnapshot: plan.strategy_snapshot_json,
+      oceanRules: operationalSnapshot?.oceanRules ?? master.oceanRules,
+      orders: operationalSnapshot?.orders ?? planOrders,
+      fallbackDestCountry: plan.dest_country,
+    });
+    // R5-P0-4 / R6-P0-1: unselected candidates whose pallet rows or route/rule inputs
+    // changed after the snapshot was produced must not emit construction instructions.
+    // A selected / operational partially-voided plan keeps operating from its snapshot.
+    if (!operationalSelected) {
+      assertCandidateInputsFresh({
+        plan,
+        units: planUnits,
+        master,
+        orders: planOrders,
+      });
+    }
+    eligibility.eligible = true;
+    return { eligibility, container };
+  } catch (error) {
+    if (error instanceof AppHttpError) {
+      if (error.statusCode === 403 || error.statusCode === 404) throw error;
+      eligibility.blockers = [toEligibilityBlocker(error)];
+      return { eligibility, container };
+    }
+    throw error;
+  }
+}
+
 async function startExclusiveSolveTask(
   client: DbClient,
   params: {
@@ -2555,6 +2735,36 @@ export function registerPlanRoutes(
     },
   );
 
+  app.get<{ Params: { id: string; containerId: string }; Querystring: { version?: string } }>(
+    '/api/v1/plans/:id/containers/:containerId/job-output-qualification',
+    { preHandler: [guards.requireAuth] },
+    async (req, reply) => {
+      const auth = req.auth!;
+      const expectedVersion = Number(req.query?.version);
+      if (!Number.isInteger(expectedVersion) || expectedVersion < 1) {
+        throw new AppHttpError(400, 'VALIDATION_ERROR', '缺少有效的方案版本号 version');
+      }
+      const eligibility = await withTenantTx(pool, auth.organizationId, async (client) => {
+        const pRes = await client.query<PlanRow>(
+          `SELECT ${PLAN_SELECT_COLS} FROM loading_plans WHERE id = $1 AND organization_id = $2`,
+          [req.params.id, auth.organizationId],
+        );
+        const plan = pRes.rows[0];
+        if (!plan) throw new AppHttpError(404, 'PLAN_NOT_FOUND', '未找到目标装柜方案');
+        assertBrandAllowed(auth, plan.brand_code);
+        const result = await evaluateContainerJobOutput({
+          client,
+          auth,
+          plan,
+          containerId: req.params.containerId,
+          requestedVersion: expectedVersion,
+        });
+        return result.eligibility;
+      });
+      return reply.status(200).send({ eligibility });
+    },
+  );
+
   app.get<{ Params: { id: string; containerId: string }; Querystring: { lang?: string } }>(
     '/api/v1/plans/:id/containers/:containerId/steps.csv',
     { preHandler: [guards.requireAuth] },
@@ -2569,97 +2779,24 @@ export function registerPlanRoutes(
         const plan = pRes.rows[0];
         if (!plan) throw new AppHttpError(404, 'PLAN_NOT_FOUND', '未找到目标装柜方案');
         assertBrandAllowed(auth, plan.brand_code);
-        if (
-          auth.role === 'OPERATOR' &&
-          !(await isOperationalPlanForOperator(client, auth.organizationId, plan))
-        ) {
-          throw new AppHttpError(403, 'FORBIDDEN', '现场作业仅可导出已选定方案的有效集装箱作业步骤表');
-        }
-        const ctn = plan.containers_json.find((c) => c.id === req.params.containerId);
-        if (!ctn) throw new AppHttpError(404, 'CONTAINER_NOT_FOUND', '未找到目标集装箱');
-        if (!isEffectiveOperationalContainer(ctn)) {
-          throw new AppHttpError(409, 'CONTAINER_VOIDED', '已作废集装箱禁止导出装柜作业步骤表');
-        }
-        if (ctn.placements.length === 0) {
-          throw new AppHttpError(422, 'EMPTY_CONTAINER', '空集装箱无装载托盘，无法导出装柜作业步骤表');
-        }
-        // R4-P0-3: exclude candidates with hard-constraint failures from job output.
-        // Diagnostics stay on the stored plan; only effective (non-voided) containers gate export.
-        const failingContainers = getEffectiveOperationalContainers(plan.containers_json)
-          .map((container) => ({
-            container,
-            failures: getHardConstraintFailures(container.checks),
-          }))
-          .filter((entry) => entry.failures.length > 0);
-        if (failingContainers.length > 0) {
-          const primary =
-            failingContainers.find((entry) => entry.container.id === ctn.id) ?? failingContainers[0];
-          const detail = primary.failures
-            .map((f) => `${f.label}(${f.actualText}，要求 ${f.thresholdText})`)
-            .join('；');
-          throw new AppHttpError(
-            422,
-            'HARD_CONSTRAINT_FAILED',
-            `第 ${primary.container.containerSeq} 柜（${primary.container.containerCode}）未通过硬约束校验：${detail}`,
-            {
-              containerId: primary.container.id,
-              containerSeq: primary.container.containerSeq,
-              containerCode: primary.container.containerCode,
-              failures: primary.failures,
-            },
-          );
-        }
-        // R5-P0-2: complete job-output qualification shared with browser print/local CSV.
-        // Per-pallet physical validation runs over effective containers (catching dangling
-        // pallets after a support is removed) and participating-pallet completeness blocks
-        // unplaced candidates, while an operational selected/partially-voided plan keeps
-        // permission for its remaining effective containers.
-        const operationalSelected =
-          plan.plan_status === 'SELECTED' ||
-          (plan.plan_status === 'PARTIAL_VOID' &&
-            (await planHasOperationalOccupancy(client, auth.organizationId, plan.id)));
-        // R6-P0-3: a selected/partially-voided operational plan must build its
-        // construction guidance from the inputs frozen at selection, not from the
-        // current master data. Explicit disable/revalidate flows are the only way to
-        // bring an existing job under new rules.
-        const operationalSnapshot = operationalSelected
-          ? readOperationalSnapshot(plan.strategy_snapshot_json)
-          : null;
-        const [master, planOrders, planUnits] = await Promise.all([
-          loadMasterContext(client, auth.organizationId),
-          loadOrdersForPlan(client, auth.organizationId, plan.order_ids),
-          loadUnitsForOrders(client, auth.organizationId, plan.order_ids),
-        ]);
-        // R5-P0-2: per-pallet physical validation and participating-pallet completeness.
-        // Run before the candidate freshness guard so a dangling pallet or unplaced unit
-        // keeps its dedicated physical/unplaced error code.
-        qualifyContainerJobOutput({
-          containers: plan.containers_json,
-          planId: plan.id,
-          operationalSelected,
-          planUnplacedCount: plan.unplaced_count,
-          planUnplacedUnitIds: plan.unplaced_unit_ids,
-          units: operationalSnapshot?.units ?? planUnits,
-          containerSpecs: operationalSnapshot?.containerSpecs ?? master.containerSpecs,
-          rule: operationalSnapshot?.loadingRule ?? master.loadingRule,
-          repack: operationalSnapshot?.repackConfig ?? master.repackConfig,
-          strategySnapshot: plan.strategy_snapshot_json,
-          oceanRules: operationalSnapshot?.oceanRules ?? master.oceanRules,
-          orders: operationalSnapshot?.orders ?? planOrders,
-          fallbackDestCountry: plan.dest_country,
+        // R7-P0-1 / R5-P0-2 / R6-P0-1: formal step CSV and browser formal print consume the
+        // same server eligibility verdict for this plan version.
+        const { eligibility, container } = await evaluateContainerJobOutput({
+          client,
+          auth,
+          plan,
+          containerId: req.params.containerId,
         });
-        // R5-P0-4 / R6-P0-1: unselected candidates whose pallet rows or route/rule inputs
-        // changed after the snapshot was produced must not emit construction instructions.
-        // A selected / operational partially-voided plan keeps operating from its snapshot.
-        if (!operationalSelected) {
-          assertCandidateInputsFresh({
-            plan,
-            units: planUnits,
-            master,
-            orders: planOrders,
-          });
+        if (!eligibility.eligible || !container) {
+          const blocker = eligibility.blockers[0] ?? {
+            statusCode: 422,
+            code: 'JOB_OUTPUT_NOT_ELIGIBLE',
+            message: '当前方案未通过作业资格校验，禁止导出作业步骤表',
+            details: undefined,
+          };
+          throw new AppHttpError(blocker.statusCode, blocker.code, blocker.message, blocker.details);
         }
-        return buildContainerStepsCsv(ctn, plan.order_nos, lang);
+        return buildContainerStepsCsv(container, plan.order_nos, lang);
       });
 
       return reply

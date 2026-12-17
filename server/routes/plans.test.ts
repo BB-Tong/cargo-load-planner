@@ -3929,6 +3929,148 @@ describe('plans solver worker, 3D revalidation, versioning, rollback & RBAC', ()
     }
   }, 20_000);
 
+  it('shares server job-output eligibility between browser formal print and steps.csv after pallet weight, rule or container type changes (R7-P0-1)', async () => {
+    const env = loadEnv({ NODE_ENV: 'test' });
+    const {
+      pool,
+      plans,
+      units,
+      containerSpecs,
+      oceanRules,
+      readyOrder,
+    } = createPlansTestPool(users);
+    const app = await buildApp({
+      env,
+      pool,
+      logger: false,
+      packingRunner: createWorkerPackingRunner(),
+    });
+    const originalCogLimits = oceanRules.map((rule) => rule.maxCogEccentricMm);
+    try {
+      const plannerToken = await signAccessToken(
+        { sub: plannerId, orgId, role: 'LOAD_PLANNER', username: 'planner_aion' },
+        env.JWT_SECRET,
+      );
+      // Mirror the review scenario: 1,000 kg/m floor limit with a 300 kg pallet recorded in
+      // the candidate snapshot, then the pallet row is raised to 1,200 kg (1,200 kg/m).
+      for (const spec of containerSpecs) spec.unitLengthLoadKgPerM = 1000;
+      // Other route tests may have tightened shared seed rules; keep a COG limit that lets
+      // the solver produce a clean candidate for this qualification scenario.
+      for (const rule of oceanRules) rule.maxCogEccentricMm = 600;
+      for (const unit of units.filter((u) => u.order_id === readyOrder.id)) {
+        unit.gross_weight_kg = 300;
+      }
+      const solveRes = await app.inject({
+        method: 'POST',
+        url: '/api/v1/plans/solve',
+        headers: { authorization: `Bearer ${plannerToken}` },
+        payload: { orderIds: [readyOrder.id], strategy: DEFAULT_STRATEGY },
+      });
+      expect(solveRes.statusCode).toBe(201);
+      const solvedPlans = solveRes.json().plans as LoadingPlanCandidate[];
+      const candidate =
+        solvedPlans.find((p) => p.containers[0]?.placements.length && p.unplacedCount === 0) ??
+        solvedPlans.find((p) => p.containers[0]?.placements.length)!;
+      expect(candidate).toBeDefined();
+      const storedPlan = plans.find((p) => p.id === candidate.id)!;
+      const ctn = (storedPlan.containers_json as SolvedContainer[])[0];
+      const placement = ctn.placements[0];
+      const headers = { authorization: `Bearer ${plannerToken}` };
+      const stepsUrl = `/api/v1/plans/${candidate.id}/containers/${encodeURIComponent(ctn.id)}/steps.csv`;
+      const version = candidate.version ?? 1;
+      const qualUrl = `/api/v1/plans/${candidate.id}/containers/${encodeURIComponent(
+        ctn.id,
+      )}/job-output-qualification?version=${version}`;
+
+      // Control: unchanged inputs are eligible for both browser formal print and CSV.
+      const okCsv = await app.inject({ method: 'GET', url: stepsUrl, headers });
+      expect(okCsv.statusCode).toBe(200);
+      const okVerdictRes = await app.inject({ method: 'GET', url: qualUrl, headers });
+      expect(okVerdictRes.statusCode).toBe(200);
+      const okEligibility = okVerdictRes.json().eligibility;
+      expect(okEligibility.eligible).toBe(true);
+      expect(okEligibility.planVersion).toBe(version);
+      expect(okEligibility.versionMatch).toBe(true);
+
+      // A malformed / missing plan version is rejected rather than silently qualifying another version.
+      const badVersion = await app.inject({
+        method: 'GET',
+        url: `/api/v1/plans/${candidate.id}/containers/${encodeURIComponent(ctn.id)}/job-output-qualification`,
+        headers,
+      });
+      expect(badVersion.statusCode).toBe(400);
+
+      // 1) Pallet weight changed 300 kg -> 1,200 kg (over the 1,000 kg/m floor limit).
+      const placedUnit = units.find((u) => u.id === placement.unitId)!;
+      placedUnit.gross_weight_kg = 1200;
+      const weightCsv = await app.inject({ method: 'GET', url: stepsUrl, headers });
+      expect(weightCsv.statusCode).toBe(409);
+      expect(weightCsv.json().error.code).toBe('STALE_PLAN_INPUTS');
+      const weightVerdictRes = await app.inject({ method: 'GET', url: qualUrl, headers });
+      expect(weightVerdictRes.statusCode).toBe(200);
+      const weightEligibility = weightVerdictRes.json().eligibility;
+      expect(weightEligibility.eligible).toBe(false);
+      expect(weightEligibility.blockers[0].code).toBe(weightCsv.json().error.code);
+      expect(weightEligibility.blockers[0].message).toBe(weightCsv.json().error.message);
+      expect(weightEligibility.blockers[0].details.unitId).toBe(placedUnit.id);
+      placedUnit.gross_weight_kg = 300;
+
+      // 2) Rule input change (route wood-packaging notices) blocks both outputs with the same verdict.
+      const originalNotices = oceanRules.map((rule) => rule.ippcWoodNotice);
+      for (const rule of oceanRules) rule.ippcWoodNotice = `${rule.ippcWoodNotice}（更新木质包装提示）`;
+      const ruleCsv = await app.inject({ method: 'GET', url: stepsUrl, headers });
+      expect(ruleCsv.statusCode).toBe(409);
+      expect(ruleCsv.json().error.code).toBe('STALE_PLAN_INPUTS');
+      const ruleVerdict = (await app.inject({ method: 'GET', url: qualUrl, headers })).json().eligibility;
+      expect(ruleVerdict.eligible).toBe(false);
+      expect(ruleVerdict.blockers[0].code).toBe('STALE_PLAN_INPUTS');
+      expect(ruleVerdict.blockers[0].message).toBe(ruleCsv.json().error.message);
+      oceanRules.forEach((rule, idx) => {
+        rule.ippcWoodNotice = originalNotices[idx];
+      });
+
+      // 3) Container type removed from current master data blocks both outputs instead of
+      // falling back to the candidate snapshot.
+      const specIdx = containerSpecs.findIndex((spec) => spec.code === ctn.containerCode);
+      expect(specIdx).toBeGreaterThanOrEqual(0);
+      const [removedSpec] = containerSpecs.splice(specIdx, 1);
+      const typeCsv = await app.inject({ method: 'GET', url: stepsUrl, headers });
+      expect(typeCsv.statusCode).toBe(400);
+      expect(typeCsv.json().error.code).toBe('INVALID_CONTAINER_CODE');
+      const typeVerdict = (await app.inject({ method: 'GET', url: qualUrl, headers })).json().eligibility;
+      expect(typeVerdict.eligible).toBe(false);
+      expect(typeVerdict.blockers[0].code).toBe('INVALID_CONTAINER_CODE');
+      expect(typeVerdict.blockers[0].message).toBe(typeCsv.json().error.message);
+      containerSpecs.splice(specIdx, 0, removedSpec);
+
+      // 4) A stale browser plan version is refused with PLAN_VERSION_CONFLICT before any
+      // master-input evaluation, so print can never claim eligibility for a different version.
+      const staleVersionRes = await app.inject({
+        method: 'GET',
+        url: `/api/v1/plans/${candidate.id}/containers/${encodeURIComponent(
+          ctn.id,
+        )}/job-output-qualification?version=${version + 1}`,
+        headers,
+      });
+      expect(staleVersionRes.statusCode).toBe(200);
+      const staleEligibility = staleVersionRes.json().eligibility;
+      expect(staleEligibility.eligible).toBe(false);
+      expect(staleEligibility.versionMatch).toBe(false);
+      expect(staleEligibility.blockers[0].code).toBe('PLAN_VERSION_CONFLICT');
+
+      // Inputs restored: both formal print and CSV become eligible again.
+      const restoredCsv = await app.inject({ method: 'GET', url: stepsUrl, headers });
+      expect(restoredCsv.statusCode).toBe(200);
+      const restoredVerdict = (await app.inject({ method: 'GET', url: qualUrl, headers })).json().eligibility;
+      expect(restoredVerdict.eligible).toBe(true);
+    } finally {
+      oceanRules.forEach((rule, idx) => {
+        rule.maxCogEccentricMm = originalCogLimits[idx];
+      });
+      await app.close();
+    }
+  }, 20_000);
+
   it('keeps selected and partially-voided operational plans exportable after lowering the same-code container door height (R6-P0-3)', async () => {
     const env = loadEnv({ NODE_ENV: 'test' });
     const { pool, plans, units, containerSpecs, readyOrder } = createPlansTestPool(users);

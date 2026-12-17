@@ -22,7 +22,7 @@ import { t, useI18n, type MessageKey } from '../../i18n';
 import { Button } from '../../ui/common/Button';
 import { Card } from '../../ui/common/Card';
 import { SegmentedControl } from '../../ui/common/fields';
-import { plansApi } from '../api/client';
+import { ApiError, plansApi, requestJson } from '../api/client';
 import { PlanVersionsModal } from '../components/PlanVersionsModal';
 import { SmartPackViewport } from '../components/SmartPackViewport';
 import { loadDraftFromSession } from '../draftRecovery';
@@ -361,6 +361,119 @@ export function getPlanJobOutputQualification(params: {
   };
 }
 
+export interface PlanOutputServerBlocker {
+  statusCode?: number;
+  code: string;
+  message: string;
+  details?: unknown;
+}
+
+export interface PlanOutputServerEligibility {
+  eligible: boolean;
+  planId: string;
+  planNo?: string;
+  planStatus?: string;
+  containerId?: string;
+  containerCode?: string | null;
+  planVersion: number;
+  currentVersionNo?: number;
+  requestedVersion?: number | null;
+  versionMatch?: boolean;
+  operationalSelected?: boolean;
+  blockers: PlanOutputServerBlocker[];
+}
+
+export interface PlanPrintGateResult {
+  allowed: boolean;
+  draftPreview: boolean;
+  requiresServerQualification: boolean;
+  reasons: string;
+}
+
+/**
+ * R7-P0-1: browser formal print gate backed by the server eligibility verdict for the
+ * same plan version. Unsaved 3D drafts stay an offline preview with an explicit draft
+ * marker, while clean candidate/selected plans require an eligible server verdict whose
+ * plan identity and version match the plan currently shown in the workbench.
+ */
+export function evaluatePlanPrintGate(params: {
+  planId: string;
+  containerId: string;
+  expectedVersion: number;
+  draftDirty: boolean;
+  localBlocked: boolean;
+  localBlockedReasons?: string;
+  serverEligibility?: PlanOutputServerEligibility | null;
+}): PlanPrintGateResult {
+  if (params.localBlocked) {
+    return {
+      allowed: false,
+      draftPreview: false,
+      requiresServerQualification: false,
+      reasons: params.localBlockedReasons ?? '',
+    };
+  }
+  if (params.draftDirty) {
+    return {
+      allowed: true,
+      draftPreview: true,
+      requiresServerQualification: false,
+      reasons: '',
+    };
+  }
+  const eligibility = params.serverEligibility ?? null;
+  if (!eligibility) {
+    return {
+      allowed: false,
+      draftPreview: false,
+      requiresServerQualification: true,
+      reasons: '尚未取得服务端作业资格判定，禁止正式打印',
+    };
+  }
+  const versionMismatch =
+    eligibility.versionMatch === false || eligibility.planVersion !== params.expectedVersion;
+  const identityMismatch =
+    eligibility.planId !== params.planId ||
+    (eligibility.containerId !== undefined && eligibility.containerId !== params.containerId);
+  const reasons = eligibility.blockers
+    .map((blocker) => blocker.message)
+    .filter(Boolean)
+    .join('；');
+  if (!eligibility.eligible || versionMismatch || identityMismatch) {
+    return {
+      allowed: false,
+      draftPreview: false,
+      requiresServerQualification: true,
+      reasons:
+        reasons ||
+        (versionMismatch
+          ? '方案版本已更新，请刷新后再输出正式施工指令'
+          : '当前方案未通过服务端作业资格校验，禁止正式打印'),
+    };
+  }
+  return {
+    allowed: true,
+    draftPreview: false,
+    requiresServerQualification: true,
+    reasons: '',
+  };
+}
+
+export async function fetchPlanOutputEligibility(params: {
+  planId: string;
+  containerId: string;
+  expectedVersion: number;
+  requester?: typeof requestJson;
+}): Promise<PlanOutputServerEligibility> {
+  const requester = params.requester ?? requestJson;
+  const res = await requester<{ eligibility: PlanOutputServerEligibility }>(
+    `/plans/${encodeURIComponent(params.planId)}/containers/${encodeURIComponent(
+      params.containerId,
+    )}/job-output-qualification?version=${encodeURIComponent(String(params.expectedVersion))}`,
+  );
+  return res.eligibility;
+}
+
 const HARD_CHECK_LABEL_KEYS: Record<string, MessageKey> = {
   [PHYSICAL_VALIDATION_CODE]: 'sp.check.PHYSICAL_VALIDATION',
   VGM: 'sp.check.VGM',
@@ -423,6 +536,7 @@ export function Workbench3DPage() {
   const [summaryModalOpen, setSummaryModalOpen] = useState(false);
   const [versionsModalOpen, setVersionsModalOpen] = useState(false);
   const [printCtn, setPrintCtn] = useState<SolvedContainer | null>(null);
+  const [printCheckPending, setPrintCheckPending] = useState(false);
   const [voidSelectionIds, setVoidSelectionIds] = useState<string[]>([]);
   const [dismissedDraftPlanIds, setDismissedDraftPlanIds] = useState<string[]>([]);
 
@@ -556,6 +670,7 @@ export function Workbench3DPage() {
     .filter((h) => h.stepNo === 10 && h.action.startsWith('无可行方案：'))
     .map((h) => h.action);
   const currentVersionNo = currentPlan.currentVersionNo ?? 1;
+  const plannedVersion = currentPlan.version ?? currentVersionNo;
   const activeConflict =
     planConflictBanner && planConflictBanner.planId === currentPlan.id ? planConflictBanner : null;
   const recoveredDraft =
@@ -616,6 +731,55 @@ export function Workbench3DPage() {
     document.body.appendChild(link);
     link.click();
     link.remove();
+  };
+
+  const handleOpenPrint = async (ctn: SolvedContainer) => {
+    if (jobOutputBlocked) {
+      showToast(t('sp.toast.jobOutputBlocked', { reasons: blockerReasons }), 'err');
+      return;
+    }
+    const baseGateParams = {
+      planId: currentPlan.id,
+      containerId: ctn.id,
+      expectedVersion: plannedVersion,
+      localBlocked: false,
+    };
+    // R7-P0-1: unsaved 3D drafts remain an offline preview with an explicit draft marker.
+    if (matchedDraft.dirty) {
+      const draftGate = evaluatePlanPrintGate({ ...baseGateParams, draftDirty: true });
+      if (draftGate.allowed) setPrintCtn(ctn);
+      return;
+    }
+    if (printCheckPending) return;
+    setPrintCheckPending(true);
+    try {
+      // R7-P0-1: formal printing consumes the same server eligibility verdict as the
+      // step CSV export for this plan version (current pallets, rules and container types).
+      const eligibility = await fetchPlanOutputEligibility({
+        planId: currentPlan.id,
+        containerId: ctn.id,
+        expectedVersion: plannedVersion,
+      });
+      const gate = evaluatePlanPrintGate({
+        ...baseGateParams,
+        draftDirty: false,
+        serverEligibility: eligibility,
+      });
+      if (!gate.allowed) {
+        showToast(t('sp.toast.jobOutputBlocked', { reasons: gate.reasons }), 'err');
+        return;
+      }
+      setPrintCtn(ctn);
+    } catch (err) {
+      showToast(
+        err instanceof ApiError
+          ? err.message
+          : '无法取得服务端作业资格判定，已禁止正式打印',
+        'err',
+      );
+    } finally {
+      setPrintCheckPending(false);
+    }
   };
 
   const handleRotateSelected = () => {
@@ -769,15 +933,9 @@ export function Workbench3DPage() {
                 size="sm"
                 variant="secondary"
                 icon={<Printer className="h-3.5 w-3.5" />}
-                disabled={jobOutputBlocked}
+                disabled={jobOutputBlocked || printCheckPending}
                 title={jobOutputBlocked ? blockerReasons : undefined}
-                onClick={() => {
-                  if (jobOutputBlocked) {
-                    showToast(t('sp.toast.jobOutputBlocked', { reasons: blockerReasons }), 'err');
-                    return;
-                  }
-                  setPrintCtn(activeCtn);
-                }}
+                onClick={() => void handleOpenPrint(activeCtn)}
               >
                 打印施工图
               </Button>

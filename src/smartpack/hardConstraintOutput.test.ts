@@ -5,6 +5,8 @@ import {
   getHardConstraintFailures as getHardConstraintFailuresForTest,
 } from './engine';
 import {
+  evaluatePlanPrintGate,
+  fetchPlanOutputEligibility,
   getPlanHardConstraintBlockers,
   getPlanJobOutputQualification,
   isOperationalSelectedPlan,
@@ -529,5 +531,192 @@ describe('selected operational plans keep exporting from their frozen snapshot (
     const localCsv = buildContainerStepsCsv(container, ['ORD-FLOOR'], 'zh');
     expect(localCsv.content).toContain('SmartPack 装柜作业指导书');
     expect(localCsv.content).toContain('PLT-TALL-1300');
+  });
+});
+
+describe('formal print consumes the server job-output eligibility for the same plan version (R7-P0-1)', () => {
+  const baseGate = {
+    planId: 'plan-1',
+    containerId: 'ctn-1',
+    expectedVersion: 3,
+    draftDirty: false,
+    localBlocked: false,
+  };
+
+  it('blocks formal printing without a server verdict and when the server verdict is ineligible', () => {
+    // Fail closed: local qualification alone can no longer authorize formal printing.
+    const noVerdict = evaluatePlanPrintGate(baseGate);
+    expect(noVerdict.allowed).toBe(false);
+    expect(noVerdict.requiresServerQualification).toBe(true);
+    expect(noVerdict.draftPreview).toBe(false);
+
+    const eligible = evaluatePlanPrintGate({
+      ...baseGate,
+      serverEligibility: {
+        eligible: true,
+        planId: 'plan-1',
+        containerId: 'ctn-1',
+        planVersion: 3,
+        versionMatch: true,
+        blockers: [],
+      },
+    });
+    expect(eligible.allowed).toBe(true);
+    expect(eligible.draftPreview).toBe(false);
+
+    // Pallet weight changed 300 kg -> 1,200 kg over a 1,000 kg/m limit: the server marks the
+    // plan version ineligible and the browser print gate blocks with the same server reason.
+    const weightChanged = evaluatePlanPrintGate({
+      ...baseGate,
+      serverEligibility: {
+        eligible: false,
+        planId: 'plan-1',
+        containerId: 'ctn-1',
+        planVersion: 3,
+        versionMatch: true,
+        blockers: [
+          {
+            statusCode: 409,
+            code: 'STALE_PLAN_INPUTS',
+            message: '方案输入已过期：托盘 PLT-300 的重量、尺寸或编号等属性已变更，请重新算柜后再导出作业步骤表',
+          },
+        ],
+      },
+    });
+    expect(weightChanged.allowed).toBe(false);
+    expect(weightChanged.reasons).toContain('托盘 PLT-300 的重量、尺寸或编号等属性已变更');
+
+    const ruleChanged = evaluatePlanPrintGate({
+      ...baseGate,
+      serverEligibility: {
+        eligible: false,
+        planId: 'plan-1',
+        containerId: 'ctn-1',
+        planVersion: 3,
+        versionMatch: true,
+        blockers: [
+          {
+            statusCode: 409,
+            code: 'STALE_PLAN_INPUTS',
+            message: '方案输入已过期：第 1 柜适用的航线或装柜规则已变更（FLOOR_LOAD(1200 kg/m，要求 1000 kg/m)）',
+          },
+        ],
+      },
+    });
+    expect(ruleChanged.allowed).toBe(false);
+    expect(ruleChanged.reasons).toContain('FLOOR_LOAD');
+
+    const containerTypeChanged = evaluatePlanPrintGate({
+      ...baseGate,
+      serverEligibility: {
+        eligible: false,
+        planId: 'plan-1',
+        containerId: 'ctn-1',
+        planVersion: 3,
+        versionMatch: true,
+        blockers: [
+          {
+            statusCode: 409,
+            code: 'STALE_PLAN_INPUTS',
+            message: '方案输入已过期：第 1 柜柜型 20GP 已不存在，请重新算柜',
+          },
+        ],
+      },
+    });
+    expect(containerTypeChanged.allowed).toBe(false);
+    expect(containerTypeChanged.reasons).toContain('柜型 20GP 已不存在');
+  });
+
+  it('blocks formal printing when the server verdict is for another plan version, plan or container', () => {
+    const otherVersion = evaluatePlanPrintGate({
+      ...baseGate,
+      serverEligibility: {
+        eligible: true,
+        planId: 'plan-1',
+        containerId: 'ctn-1',
+        planVersion: 4,
+        versionMatch: false,
+        blockers: [],
+      },
+    });
+    expect(otherVersion.allowed).toBe(false);
+    expect(otherVersion.reasons).toContain('方案版本已更新');
+
+    const otherPlan = evaluatePlanPrintGate({
+      ...baseGate,
+      serverEligibility: {
+        eligible: true,
+        planId: 'plan-2',
+        containerId: 'ctn-1',
+        planVersion: 3,
+        versionMatch: true,
+        blockers: [],
+      },
+    });
+    expect(otherPlan.allowed).toBe(false);
+
+    const otherContainer = evaluatePlanPrintGate({
+      ...baseGate,
+      serverEligibility: {
+        eligible: true,
+        planId: 'plan-1',
+        containerId: 'ctn-2',
+        planVersion: 3,
+        versionMatch: true,
+        blockers: [],
+      },
+    });
+    expect(otherContainer.allowed).toBe(false);
+  });
+
+  it('keeps unsaved 3D drafts as an explicitly marked offline preview', () => {
+    const gate = evaluatePlanPrintGate({ ...baseGate, draftDirty: true, serverEligibility: null });
+    expect(gate.allowed).toBe(true);
+    expect(gate.draftPreview).toBe(true);
+    expect(gate.requiresServerQualification).toBe(false);
+
+    const locallyBlocked = evaluatePlanPrintGate({
+      ...baseGate,
+      draftDirty: true,
+      localBlocked: true,
+      localBlockedReasons: '当前候选方案存在作业资格阻断项',
+    });
+    expect(locallyBlocked.allowed).toBe(false);
+    expect(locallyBlocked.draftPreview).toBe(false);
+
+    // Draft step-card previews keep the explicit draft marker in the exported content.
+    const draftCsv = buildContainerStepsCsv(
+      makeContainerWithPlacements('ctn-draft', [makePlacement('u-draft', 300)]),
+      ['ORD-FLOOR'],
+      'zh',
+      { draftPreview: true },
+    );
+    expect(draftCsv.content).toContain('草稿预览');
+  });
+
+  it('requests the server qualification endpoint with the plan version', async () => {
+    const calls: string[] = [];
+    const eligibility = await fetchPlanOutputEligibility({
+      planId: 'plan/1',
+      containerId: 'ctn 1',
+      expectedVersion: 7,
+      requester: async <T>(path: string) => {
+        calls.push(path);
+        return {
+          eligibility: {
+            eligible: false,
+            planId: 'plan/1',
+            planVersion: 7,
+            versionMatch: true,
+            blockers: [{ code: 'STALE_PLAN_INPUTS', message: 'stale' }],
+          },
+        } as unknown as T;
+      },
+    });
+    expect(calls).toEqual([
+      '/plans/plan%2F1/containers/ctn%201/job-output-qualification?version=7',
+    ]);
+    expect(eligibility.eligible).toBe(false);
+    expect(eligibility.blockers[0].code).toBe('STALE_PLAN_INPUTS');
   });
 });
