@@ -264,7 +264,13 @@ describe.skipIf(!hasLivePg)(
         }
       };
       hooks.beforeQuery = async ({ pid, sql }) => {
-        if (appendPid !== null && pid !== appendPid && sql.includes('order_batch_no') && sql.includes('FROM kd_orders WHERE id = $1 AND organization_id = $2')) {
+        if (
+          appendPid !== null &&
+          pid !== appendPid &&
+          (sql.startsWith('SELECT pg_advisory_xact_lock') ||
+            (sql.includes('order_batch_no') &&
+              sql.includes('FROM kd_orders WHERE id = $1 AND organization_id = $2')))
+        ) {
           brandPid = pid;
         }
         if (appendPid !== null && pid !== appendPid && sql.startsWith('UPDATE kd_orders SET')) {
@@ -344,7 +350,12 @@ describe.skipIf(!hasLivePg)(
         }
       };
       hooks.beforeQuery = async ({ pid, sql }) => {
-        if (brandPid !== null && pid !== brandPid && sql.startsWith('SELECT id, order_no, brand_code FROM kd_orders WHERE id = $1 AND organization_id = $2')) {
+        if (
+          brandPid !== null &&
+          pid !== brandPid &&
+          (sql.startsWith('SELECT pg_advisory_xact_lock') ||
+            sql.startsWith('SELECT id, order_no, brand_code FROM kd_orders WHERE id = $1 AND organization_id = $2'))
+        ) {
           appendPid = pid;
         }
         if (brandPid !== null && pid !== brandPid && sql.startsWith('INSERT INTO loading_units')) {

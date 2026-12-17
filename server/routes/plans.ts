@@ -375,6 +375,83 @@ function resolvePlanUnitIds(plan: PlanRow, units: LoadingUnit[]): string[] {
   return ids.length > 0 ? ids : units.map((u) => u.id);
 }
 
+/**
+ * R7-P0-2: the participating pallet scope used by the solve request is persisted
+ * alongside the strategy switches inside `strategy_snapshot_json` (same additive
+ * JSON payload pattern as `operationalSnapshot`, schema unchanged). Full-batch
+ * candidates must keep matching the complete current pallet set of their orders,
+ * while explicit `unitIds` candidates are checked against their original set so
+ * later additions outside that scope stay valid.
+ */
+const PARTICIPATION_SCOPE_KEY = 'participationScope';
+
+interface PlanParticipationScope {
+  mode: 'FULL_ORDER' | 'EXPLICIT';
+  unitIds: string[];
+}
+
+function attachParticipationScope(
+  strategySnapshot: LoadingStrategy,
+  scope: PlanParticipationScope,
+): LoadingStrategy {
+  return {
+    ...strategySnapshot,
+    [PARTICIPATION_SCOPE_KEY]: scope,
+  } as unknown as LoadingStrategy;
+}
+
+function readParticipationScope(strategySnapshot: unknown): PlanParticipationScope | null {
+  if (!strategySnapshot || typeof strategySnapshot !== 'object') return null;
+  const raw = (strategySnapshot as Record<string, unknown>)[PARTICIPATION_SCOPE_KEY];
+  if (!raw || typeof raw !== 'object') return null;
+  const candidate = raw as Partial<PlanParticipationScope>;
+  if (
+    (candidate.mode !== 'FULL_ORDER' && candidate.mode !== 'EXPLICIT') ||
+    !Array.isArray(candidate.unitIds) ||
+    !candidate.unitIds.every((id) => typeof id === 'string')
+  ) {
+    return null;
+  }
+  return { mode: candidate.mode, unitIds: Array.from(new Set(candidate.unitIds)) };
+}
+
+function assertParticipationScopeFresh(
+  plan: PlanRow,
+  units: LoadingUnit[],
+  stage: '选定' | '导出作业步骤表',
+): void {
+  const scope = readParticipationScope(plan.strategy_snapshot_json);
+  if (!scope) return;
+  const currentById = new Map(units.map((unit) => [unit.id, unit]));
+  const scopedIds = new Set(scope.unitIds);
+  const missingUnitIds = scope.unitIds.filter((id) => !currentById.has(id));
+  if (scope.mode === 'EXPLICIT') {
+    if (missingUnitIds.length > 0) {
+      throw new AppHttpError(
+        409,
+        'STALE_PLAN_INPUTS',
+        `方案输入已过期：显式选托中的 ${missingUnitIds.length} 个托盘已不存在或已移出关联订单，请重新算柜后再${stage}`,
+        { mode: scope.mode, missingUnitIds },
+      );
+    }
+    return;
+  }
+  const addedUnits = units.filter((unit) => !scopedIds.has(unit.id));
+  if (missingUnitIds.length > 0 || addedUnits.length > 0) {
+    throw new AppHttpError(
+      409,
+      'STALE_PLAN_INPUTS',
+      `方案输入已过期：订单托盘全集已变更（新增 ${addedUnits.length} 托、移除 ${missingUnitIds.length} 托），请重新算柜后再${stage}`,
+      {
+        mode: scope.mode,
+        addedUnitIds: addedUnits.map((unit) => unit.id),
+        addedUnitCodes: addedUnits.map((unit) => unit.unitCode),
+        missingUnitIds,
+      },
+    );
+  }
+}
+
 type MasterContext = Awaited<ReturnType<typeof loadMasterContext>>;
 
 function canonicalJson(value: unknown): string {
@@ -590,6 +667,10 @@ function assertCandidateInputsFresh(params: {
       }
     }
   }
+
+  // R7-P0-2: full-batch candidates must still cover the complete current pallet set
+  // of their orders. A pallet added after the solve makes the stored layout stale.
+  assertParticipationScopeFresh(params.plan, params.units, '导出作业步骤表');
 
   // R6-P0-1: consume the same pure qualification used by browser print / local step-card
   // output. It re-evaluates each effective container with current master inputs and flags
@@ -1302,12 +1383,18 @@ export function registerPlanRoutes(
         solveTimeoutSec: master.thresholds.solve_timeout_sec,
       });
 
+      const participationScope: PlanParticipationScope = {
+        mode: hasExplicitUnitScope ? 'EXPLICIT' : 'FULL_ORDER',
+        unitIds: Array.from(new Set(targetUnits.map((unit) => unit.id))).sort(),
+      };
+
       return {
         taskId,
         batchBrand,
         orders,
         targetUnits,
         hasExplicitUnitScope,
+        participationScope,
         master,
       };
     });
@@ -1391,6 +1478,10 @@ export function registerPlanRoutes(
             planId: scopedPlanId,
           }));
 
+          const strategySnapshot = attachParticipationScope(
+            rawPlan.strategySnapshot,
+            prep.participationScope,
+          );
           const pRes = await client.query<PlanRow>(
             `INSERT INTO loading_plans (
                id, organization_id, plan_no, task_no, brand_code, kd_mode, dest_country,
@@ -1426,7 +1517,7 @@ export function registerPlanRoutes(
               rawPlan.unplacedUnitIds,
               JSON.stringify(scopedContainers),
               JSON.stringify(rawPlan.ruleHits),
-              JSON.stringify(rawPlan.strategySnapshot),
+              JSON.stringify(strategySnapshot),
               auth.userId,
             ],
           );
@@ -2273,6 +2364,9 @@ export function registerPlanRoutes(
         }
         await assertOrdersNotSelected(client, auth.organizationId, orders, plan.id);
         const units = await loadUnitsForOrders(client, auth.organizationId, plan.order_ids);
+        // R7-P0-2: re-check the persisted participation scope under the order locks so a
+        // full-batch candidate can never be selected after a pallet was added/removed.
+        assertParticipationScopeFresh(plan, units, '选定');
         const planUnitIds = resolvePlanUnitIds(plan, units);
         const participatingIds = new Set(planUnitIds);
         assertOrderParticipation(plan.order_ids, units.filter((u) => participatingIds.has(u.id)));

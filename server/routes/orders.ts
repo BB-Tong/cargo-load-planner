@@ -759,6 +759,10 @@ export function registerOrderRoutes(
       const body = unitInputSchema.parse(req.body);
 
       const created = await withTenantTx(pool, auth.organizationId, async (client) => {
+        // Same ordered order-lock protocol as brand change, solve, select and void so a
+        // pallet added after a candidate generation is serialized with selection/output
+        // scope checks that re-read the current pallet set under the same lock.
+        await acquireOrderedOrderLocks(client, auth.organizationId, [req.params.id]);
         const orderRes = await client.query<OrderRow>(
           `SELECT id, order_no, brand_code FROM kd_orders WHERE id = $1 AND organization_id = $2 FOR UPDATE`,
           [req.params.id, auth.organizationId],

@@ -15,7 +15,7 @@
 ### P0 · 阻断上线
 
 - [x] **R7-P0-1 · 候选方案浏览器打印与 CSV 共享服务端当前托盘/规则/柜型资格判定**。范围为 `src/smartpack/pages/Workbench3DPage.tsx`、`server/routes/plans.ts` 及对应测试。让正式打印和 CSV 共同消费服务端对同一方案版本的资格判定，覆盖当前托盘、规则和柜型，离线预览保留明确的草稿标识；覆盖托盘重量变更为超限（如 `300 kg` 改为 `1,200 kg` 超出 `1,000 kg/m`）后浏览器打印与 CSV 一致拦截的回归断言。 [复审 P0 #1](review-07.md#L9)
-- [ ] **R7-P0-2 · 持久化全量/显式选托参与范围并在选定与候选导出复核当前托盘全集**。范围为 `server/routes/plans.ts`、`server/routes/orders.ts` 及实库/路由测试。随候选持久化参与范围，在订单锁内对全量候选核对当前托盘全集，并复用该判定拦截选定与候选步骤 CSV 过期输出，显式选托继续按原集合验收；覆盖全量候选生成后新增托盘在选定与导出环节均被拒绝的回归断言。 [复审 P0 #2](review-07.md#L13)
+- [x] **R7-P0-2 · 持久化全量/显式选托参与范围并在选定与候选导出复核当前托盘全集**。范围为 `server/routes/plans.ts`、`server/routes/orders.ts` 及实库/路由测试。随候选持久化参与范围，在订单锁内对全量候选核对当前托盘全集，并复用该判定拦截选定与候选步骤 CSV 过期输出，显式选托继续按原集合验收；覆盖全量候选生成后新增托盘在选定与导出环节均被拒绝的回归断言。 [复审 P0 #2](review-07.md#L13)
 - [ ] **R7-P0-3 · 补齐旧选定记录快照兼容并统一已选定方案视口/回放/打印/CSV 冻结输入**。范围为 `server/routes/plans.ts`、`src/smartpack/pages/Workbench3DPage.tsx`、`src/smartpack/components/SmartPackViewport.tsx`、`src/smartpack/plannerBridge.ts`、`src/sim/sequence.ts` 及对应测试。为缺少 `operationalSnapshot` 的既有选定记录提供可验证的快照兼容/迁移或显式复验，并让已选定方案的视口、回放、打印和 CSV 共用同一份冻结柜型规格与托盘尺寸输入。 [复审 P0 #3](review-07.md#L17)
 - [ ] **R7-P0-4 · 单柜重排保留或先保存其他未重排货柜的未提交编辑与备份**。范围为 `src/smartpack/store.ts`、`server/routes/plans.ts` 及双柜草稿回归测试。单柜重排不得静默覆盖其他未重排货柜上已存在的未提交编辑或清除其会话备份，应要求先保存未涵盖的编辑或将其合并到重排结果并保留备份；补重排 A 柜时 B 柜未提交编辑（如 `2,400 mm` 移至 `2,500 mm`）不被还原与清删的双柜测试。 [复审 P0 #4](review-07.md#L21)
 - [ ] **R7-P0-5 · 单柜重排与最终选定复用主数据提交锁并在写前复核安全输入**。范围为 `server/routes/plans.ts`、`server/routes/masterData.ts` 及双连接实库集成测试。让单柜重排和最终选定复用主数据提交锁，在写入布局或冻结快照前持锁复核当前托盘、柜型与规则输入；补双连接实库测试验证并发修改托盘重量或柜型/规则时版本、占用和出站记录保持一致。 [复审 P0 #5](review-07.md#L25)

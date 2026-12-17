@@ -1352,5 +1352,175 @@ describe.skipIf(!hasLivePg)(
         await resetOrderState(orderIds);
       }
     }, 60_000);
+
+    it('rejects selecting or exporting a full-batch candidate after a pallet is added post-solve, while explicit unitIds scope keeps its original set (R7-P0-2)', async () => {
+      await resetOrderState(orderIds);
+      const suffix = crypto.randomBytes(3).toString('hex');
+      const addedUnitIds: string[] = [];
+      const app = await buildApp({
+        env,
+        pool: appPool,
+        logger: false,
+        packingRunner: createWorkerPackingRunner(),
+      });
+      try {
+        const headers = { authorization: `Bearer ${plannerToken}` };
+
+        // Full-batch solve persists the participating scope with each candidate.
+        const solveRes = await app.inject({
+          method: 'POST',
+          url: '/api/v1/plans/solve',
+          headers,
+          payload: { orderIds: [orderIds[0]], strategy: DEFAULT_STRATEGY },
+        });
+        expect(solveRes.statusCode).toBe(201);
+        const fullPlans = solveRes.json().plans as LoadingPlanCandidate[];
+        const fullCandidate =
+          fullPlans.find((p) => p.unplacedCount === 0 && p.containers[0]?.placements.length) ??
+          fullPlans.find((p) => p.containers[0]?.placements.length)!;
+        expect(fullCandidate).toBeDefined();
+        const fullCtn = fullCandidate.containers[0];
+        const persistedScope = await withTenantTx(appPool, orgId, async (client) => {
+          const res = await client.query<{ strategy_snapshot_json: Record<string, unknown> }>(
+            'SELECT strategy_snapshot_json FROM loading_plans WHERE id = $1 AND organization_id = $2',
+            [fullCandidate.id, orgId],
+          );
+          return res.rows[0]?.strategy_snapshot_json.participationScope as
+            | { mode?: string; unitIds?: string[] }
+            | undefined;
+        });
+        expect(persistedScope?.mode).toBe('FULL_ORDER');
+        expect(persistedScope?.unitIds).toHaveLength(1);
+
+        // Control: unchanged inputs export normally.
+        const okCsv = await app.inject({
+          method: 'GET',
+          url: `/api/v1/plans/${encodeURIComponent(fullCandidate.id)}/containers/${encodeURIComponent(fullCtn.id)}/steps.csv`,
+          headers,
+        });
+        expect(okCsv.statusCode).toBe(200);
+
+        addedUnitIds.push(
+          await addPalletViaApi(app, headers, orderIds[0], `PLT-ADD-FULL-POST-${suffix}`),
+        );
+
+        const fullSelect = await app.inject({
+          method: 'POST',
+          url: `/api/v1/plans/${encodeURIComponent(fullCandidate.id)}/select`,
+          headers,
+          payload: { expectedVersion: fullCandidate.version },
+        });
+        expect(fullSelect.statusCode).toBe(409);
+        expect(fullSelect.json().error.code).toBe('STALE_PLAN_INPUTS');
+
+        const fullCsv = await app.inject({
+          method: 'GET',
+          url: `/api/v1/plans/${encodeURIComponent(fullCandidate.id)}/containers/${encodeURIComponent(fullCtn.id)}/steps.csv`,
+          headers,
+        });
+        expect(fullCsv.statusCode).toBe(409);
+        expect(fullCsv.json().error.code).toBe('STALE_PLAN_INPUTS');
+
+        const qualRes = await app.inject({
+          method: 'GET',
+          url: `/api/v1/plans/${encodeURIComponent(fullCandidate.id)}/containers/${encodeURIComponent(
+            fullCtn.id,
+          )}/job-output-qualification?version=${fullCandidate.version ?? 1}`,
+          headers,
+        });
+        expect(qualRes.statusCode).toBe(200);
+        expect(qualRes.json().eligibility.eligible).toBe(false);
+        expect(qualRes.json().eligibility.blockers[0].code).toBe('STALE_PLAN_INPUTS');
+
+        const pgState = await withTenantTx(appPool, orgId, async (client) => {
+          const planRow = (
+            await client.query<{ plan_status: string; version: number; current_version_no: number }>(
+              'SELECT plan_status, version, current_version_no FROM loading_plans WHERE id = $1 AND organization_id = $2',
+              [fullCandidate.id, orgId],
+            )
+          ).rows[0];
+          const orderRow = (
+            await client.query<{ plan_status: string }>(
+              'SELECT plan_status FROM kd_orders WHERE id = $1 AND organization_id = $2',
+              [orderIds[0], orgId],
+            )
+          ).rows[0];
+          const selectedLogs = (
+            await client.query<{ cnt: string }>(
+              `SELECT COUNT(*)::text AS cnt FROM esb_outbound_logs
+               WHERE organization_id = $1 AND biz_type = 'PLAN_SELECTED' AND biz_ref_no = $2`,
+              [orgId, fullCandidate.planNo],
+            )
+          ).rows[0];
+          return {
+            planRow,
+            orderStatus: orderRow?.plan_status,
+            selectedLogs: Number(selectedLogs?.cnt ?? 0),
+          };
+        });
+        expect(pgState.planRow).toEqual({
+          plan_status: 'CANDIDATE',
+          version: 1,
+          current_version_no: 1,
+        });
+        expect(pgState.orderStatus).not.toBe('SELECTED');
+        expect(pgState.selectedLogs).toBe(0);
+
+        // Explicit unitIds scope: solve one original pallet, then add an unselected pallet.
+        await deleteAddedUnits(addedUnitIds);
+        addedUnitIds.length = 0;
+        await resetOrderState(orderIds);
+        const originalUnitId = await withTenantTx(appPool, orgId, async (client) => {
+          const res = await client.query<{ id: string }>(
+            `SELECT id FROM loading_units
+             WHERE organization_id = $1 AND order_id = $2
+             ORDER BY id ASC LIMIT 1`,
+            [orgId, orderIds[0]],
+          );
+          return res.rows[0].id;
+        });
+        const explicitSolve = await app.inject({
+          method: 'POST',
+          url: '/api/v1/plans/solve',
+          headers,
+          payload: {
+            orderIds: [orderIds[0]],
+            unitIds: [originalUnitId],
+            strategy: DEFAULT_STRATEGY,
+          },
+        });
+        expect(explicitSolve.statusCode).toBe(201);
+        const explicitPlans = explicitSolve.json().plans as LoadingPlanCandidate[];
+        const explicitCandidate =
+          explicitPlans.find((p) => p.unplacedCount === 0 && p.containers[0]?.placements.length) ??
+          explicitPlans.find((p) => p.containers[0]?.placements.length)!;
+        expect(explicitCandidate).toBeDefined();
+        const explicitCtn = explicitCandidate.containers[0];
+
+        addedUnitIds.push(
+          await addPalletViaApi(app, headers, orderIds[0], `PLT-ADD-EXPL-POST-${suffix}`),
+        );
+
+        const explicitCsv = await app.inject({
+          method: 'GET',
+          url: `/api/v1/plans/${encodeURIComponent(explicitCandidate.id)}/containers/${encodeURIComponent(explicitCtn.id)}/steps.csv`,
+          headers,
+        });
+        expect(explicitCsv.statusCode).toBe(200);
+
+        const explicitSelect = await app.inject({
+          method: 'POST',
+          url: `/api/v1/plans/${encodeURIComponent(explicitCandidate.id)}/select`,
+          headers,
+          payload: { expectedVersion: explicitCandidate.version },
+        });
+        expect(explicitSelect.statusCode).toBe(200);
+        expect(explicitSelect.json().plan.planStatus).toBe('SELECTED');
+      } finally {
+        await app.close();
+        await deleteAddedUnits(addedUnitIds);
+        await resetOrderState(orderIds);
+      }
+    }, 60_000);
   },
 );

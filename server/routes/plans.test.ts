@@ -4071,6 +4071,210 @@ describe('plans solver worker, 3D revalidation, versioning, rollback & RBAC', ()
     }
   }, 20_000);
 
+  it('rejects selecting or exporting a full-batch candidate after a pallet is added post-solve (R7-P0-2)', async () => {
+    const env = loadEnv({ NODE_ENV: 'test' });
+    const { pool, plans, orders, units, readyOrder } = createPlansTestPool(users);
+    const app = await buildApp({
+      env,
+      pool,
+      logger: false,
+      packingRunner: createWorkerPackingRunner(),
+    });
+    try {
+      const plannerToken = await signAccessToken(
+        { sub: plannerId, orgId, role: 'LOAD_PLANNER', username: 'planner_aion' },
+        env.JWT_SECRET,
+      );
+      const headers = { authorization: `Bearer ${plannerToken}` };
+      const solveRes = await app.inject({
+        method: 'POST',
+        url: '/api/v1/plans/solve',
+        headers,
+        payload: { orderIds: [readyOrder.id], strategy: DEFAULT_STRATEGY },
+      });
+      expect(solveRes.statusCode).toBe(201);
+      const solvedPlans = solveRes.json().plans as LoadingPlanCandidate[];
+      const candidate =
+        solvedPlans.find((p) => p.containers[0]?.placements.length && p.unplacedCount === 0) ??
+        solvedPlans.find((p) => p.containers[0]?.placements.length)!;
+      expect(candidate).toBeDefined();
+      const storedPlan = plans.find((p) => p.id === candidate.id)!;
+      const scope = (storedPlan.strategy_snapshot_json as Record<string, unknown>)
+        .participationScope as { mode?: string; unitIds?: string[] } | undefined;
+      expect(scope?.mode).toBe('FULL_ORDER');
+      expect(scope?.unitIds).toEqual(
+        units
+          .filter((u) => u.order_id === readyOrder.id)
+          .map((u) => u.id)
+          .sort(),
+      );
+      const ctn = (storedPlan.containers_json as SolvedContainer[])[0];
+
+      // Control: before the pallet addition the full-batch candidate is selectable
+      // and exportable; the rejection below is caused solely by the new pallet.
+      const okCsv = await app.inject({
+        method: 'GET',
+        url: `/api/v1/plans/${candidate.id}/containers/${encodeURIComponent(ctn.id)}/steps.csv`,
+        headers,
+      });
+      expect(okCsv.statusCode).toBe(200);
+
+      // A new pallet is added to the order after the candidate was persisted.
+      units.push({
+        id: `${orgId}:unit-added-r7p02`,
+        order_id: readyOrder.id,
+        order_no: readyOrder.orderNo,
+        unit_code: 'PLT-ADD-R7P02',
+        unit_name: '运行期新增托盘',
+        part_summary: '运行期新增托盘',
+        length_mm: 1200,
+        width_mm: 1000,
+        height_mm: 900,
+        gross_weight_kg: 500,
+        bearing_level: 'A',
+        bearing_source: 'MANUAL',
+        max_load_on_top_kg: null,
+        allow_yaw_90: true,
+        allow_side_lying: false,
+        load_priority: 1,
+        is_hazmat: false,
+        hazmat_class: null,
+        un_number: null,
+        is_irregular: false,
+        plan_status: 'UNPLANNED',
+        current_plan_id: null,
+        current_container_id: null,
+        version: 1,
+      });
+
+      const selectRes = await app.inject({
+        method: 'POST',
+        url: `/api/v1/plans/${candidate.id}/select`,
+        headers,
+        payload: { expectedVersion: candidate.version },
+      });
+      expect(selectRes.statusCode).toBe(409);
+      expect(selectRes.json().error.code).toBe('STALE_PLAN_INPUTS');
+      expect(plans.find((p) => p.id === candidate.id)).toMatchObject({
+        plan_status: 'CANDIDATE',
+        version: candidate.version,
+      });
+      expect(orders.find((o) => o.id === readyOrder.id)?.plan_status).not.toBe('SELECTED');
+
+      const staleCsv = await app.inject({
+        method: 'GET',
+        url: `/api/v1/plans/${candidate.id}/containers/${encodeURIComponent(ctn.id)}/steps.csv`,
+        headers,
+      });
+      expect(staleCsv.statusCode).toBe(409);
+      expect(staleCsv.json().error.code).toBe('STALE_PLAN_INPUTS');
+
+      const eligibilityRes = await app.inject({
+        method: 'GET',
+        url: `/api/v1/plans/${candidate.id}/containers/${encodeURIComponent(
+          ctn.id,
+        )}/job-output-qualification?version=${candidate.version}`,
+        headers,
+      });
+      expect(eligibilityRes.statusCode).toBe(200);
+      const eligibility = eligibilityRes.json().eligibility;
+      expect(eligibility.eligible).toBe(false);
+      expect(eligibility.blockers[0].code).toBe('STALE_PLAN_INPUTS');
+      expect(eligibility.blockers[0].message).toBe(staleCsv.json().error.message);
+    } finally {
+      await app.close();
+    }
+  }, 20_000);
+
+  it('keeps an explicit unitIds candidate selectable and exportable when an unselected pallet is added (R7-P0-2)', async () => {
+    const env = loadEnv({ NODE_ENV: 'test' });
+    const { pool, plans, units, readyOrder } = createPlansTestPool(users);
+    const app = await buildApp({
+      env,
+      pool,
+      logger: false,
+      packingRunner: createWorkerPackingRunner(),
+    });
+    try {
+      const plannerToken = await signAccessToken(
+        { sub: plannerId, orgId, role: 'LOAD_PLANNER', username: 'planner_aion' },
+        env.JWT_SECRET,
+      );
+      const headers = { authorization: `Bearer ${plannerToken}` };
+      const explicitUnit = units.find((u) => u.order_id === readyOrder.id)!;
+      const solveRes = await app.inject({
+        method: 'POST',
+        url: '/api/v1/plans/solve',
+        headers,
+        payload: {
+          orderIds: [readyOrder.id],
+          unitIds: [explicitUnit.id],
+          strategy: DEFAULT_STRATEGY,
+        },
+      });
+      expect(solveRes.statusCode).toBe(201);
+      const solvedPlans = solveRes.json().plans as LoadingPlanCandidate[];
+      for (const plan of solvedPlans) {
+        const stored = plans.find((p) => p.id === plan.id)!;
+        const scope = (stored.strategy_snapshot_json as Record<string, unknown>)
+          .participationScope as { mode?: string; unitIds?: string[] } | undefined;
+        expect(scope).toEqual({ mode: 'EXPLICIT', unitIds: [explicitUnit.id] });
+      }
+      const candidate =
+        solvedPlans.find((p) => p.containers[0]?.placements.length && p.unplacedCount === 0) ??
+        solvedPlans.find((p) => p.containers[0]?.placements.length)!;
+      expect(candidate).toBeDefined();
+      const storedPlan = plans.find((p) => p.id === candidate.id)!;
+      const ctn = (storedPlan.containers_json as SolvedContainer[])[0];
+
+      // An extra pallet outside the explicit scope is added after solve.
+      units.push({
+        id: `${orgId}:unit-added-explicit-r7p02`,
+        order_id: readyOrder.id,
+        order_no: readyOrder.orderNo,
+        unit_code: 'PLT-ADD-EXPLICIT-R7P02',
+        unit_name: '显式范围外新增托盘',
+        part_summary: '显式范围外新增托盘',
+        length_mm: 1200,
+        width_mm: 1000,
+        height_mm: 900,
+        gross_weight_kg: 500,
+        bearing_level: 'A',
+        bearing_source: 'MANUAL',
+        max_load_on_top_kg: null,
+        allow_yaw_90: true,
+        allow_side_lying: false,
+        load_priority: 1,
+        is_hazmat: false,
+        hazmat_class: null,
+        un_number: null,
+        is_irregular: false,
+        plan_status: 'UNPLANNED',
+        current_plan_id: null,
+        current_container_id: null,
+        version: 1,
+      } as (typeof units)[number]);
+
+      const csvRes = await app.inject({
+        method: 'GET',
+        url: `/api/v1/plans/${candidate.id}/containers/${encodeURIComponent(ctn.id)}/steps.csv`,
+        headers,
+      });
+      expect(csvRes.statusCode).toBe(200);
+
+      const selectRes = await app.inject({
+        method: 'POST',
+        url: `/api/v1/plans/${candidate.id}/select`,
+        headers,
+        payload: { expectedVersion: candidate.version },
+      });
+      expect(selectRes.statusCode).toBe(200);
+      expect(selectRes.json().plan.planStatus).toBe('SELECTED');
+    } finally {
+      await app.close();
+    }
+  }, 20_000);
+
   it('keeps selected and partially-voided operational plans exportable after lowering the same-code container door height (R6-P0-3)', async () => {
     const env = loadEnv({ NODE_ENV: 'test' });
     const { pool, plans, units, containerSpecs, readyOrder } = createPlansTestPool(users);
