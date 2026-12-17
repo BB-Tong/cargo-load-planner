@@ -295,6 +295,91 @@ async function findActivePlanOccupancy(
   };
 }
 
+interface ActiveOrderOccupancy {
+  planId: string;
+  planNo: string;
+  containerId: string;
+}
+
+/**
+ * An order is actively occupied while it belongs to a SELECTED plan or still
+ * has a unit sitting in a non-voided container of a PARTIAL_VOID plan. Once the
+ * affected container is voided, the order is released and its route inputs may
+ * be edited again and revalidated.
+ */
+async function findActiveOrderOccupancy(
+  client: DbClient,
+  organizationId: string,
+  orderId: string,
+): Promise<ActiveOrderOccupancy | null> {
+  const planRes = await client.query<{
+    id: string;
+    plan_no: string;
+    plan_status: string;
+    containers_json: UnitOccupancyContainer[];
+  }>(
+    `SELECT id, plan_no, plan_status, containers_json
+     FROM loading_plans
+     WHERE organization_id = $1
+       AND $2 = ANY(order_ids)
+       AND plan_status IN ('SELECTED', 'PARTIAL_VOID')
+     ORDER BY id`,
+    [organizationId, orderId],
+  );
+  if (planRes.rows.length === 0) return null;
+
+  for (const plan of planRes.rows) {
+    const containers = Array.isArray(plan.containers_json) ? plan.containers_json : [];
+    if (plan.plan_status === 'SELECTED') {
+      const activeContainer = containers.find(
+        (container) =>
+          container &&
+          container.status !== 'VOIDED' &&
+          Array.isArray(container.placements) &&
+          container.placements.length > 0,
+      );
+      if (activeContainer?.id) {
+        return {
+          planId: plan.id,
+          planNo: plan.plan_no,
+          containerId: activeContainer.id,
+        };
+      }
+      continue;
+    }
+
+    const unitRes = await client.query<{ id: string; current_plan_id: string | null }>(
+      `SELECT id, current_plan_id FROM loading_units
+       WHERE organization_id = $1 AND order_id = $2`,
+      [organizationId, orderId],
+    );
+    const activeUnitIds = new Set(
+      unitRes.rows
+        .filter((unit) => unit.current_plan_id === plan.id)
+        .map((unit) => unit.id),
+    );
+    for (const container of containers) {
+      if (!container || container.status === 'VOIDED' || !Array.isArray(container.placements)) {
+        continue;
+      }
+      if (
+        container.placements.some(
+          (placement) => placement?.unitId !== undefined && activeUnitIds.has(placement.unitId),
+        )
+      ) {
+        if (container.id) {
+          return {
+            planId: plan.id,
+            planNo: plan.plan_no,
+            containerId: container.id,
+          };
+        }
+      }
+    }
+  }
+  return null;
+}
+
 function unitSafetyAttributesChanged(cur: UnitRow, next: UnitSafetyAttributes): boolean {
   const curHazmatClass = cur.is_hazmat ? (cur.hazmat_class ?? '9') : null;
   const nextHazmatClass = next.is_hazmat ? (next.hazmat_class ?? '9') : null;
@@ -550,9 +635,10 @@ export function registerOrderRoutes(
       const { expectedVersion, ...patch } = body;
 
       const updated = await withTenantTx(pool, auth.organizationId, async (client) => {
-        if (patch.brandCode) {
-          await acquireOrderedOrderLocks(client, auth.organizationId, [req.params.id]);
-        }
+        // Order edits (including route inputs used by plan revalidation) follow
+        // the same ordered order-lock protocol as brand change, solve, select
+        // and void.
+        await acquireOrderedOrderLocks(client, auth.organizationId, [req.params.id]);
         const curRes = await client.query<OrderRow>(
           `SELECT id, order_no, order_batch_no, prod_batch_no, ship_batch_no,
                   brand_code, kd_mode, dest_country, dest_country_name, shipping_line,
@@ -600,6 +686,22 @@ export function registerOrderRoutes(
         }
 
         const nextBrand = patch.brandCode ?? cur.brand_code;
+        const nextDestCountry = patch.destCountry ?? cur.dest_country;
+        const nextShippingLine = patch.shippingLine ?? cur.shipping_line;
+        if (
+          nextDestCountry !== cur.dest_country ||
+          nextShippingLine !== cur.shipping_line
+        ) {
+          const occupancy = await findActiveOrderOccupancy(client, auth.organizationId, cur.id);
+          if (occupancy) {
+            throw new AppHttpError(
+              409,
+              'ORDER_ROUTE_LOCKED',
+              `订单 ${cur.order_no} 已被有效作业方案 ${occupancy.planNo} 的集装箱占用，禁止修改目的国或船司；请先作废受影响集装箱并重新核验后再修改`,
+            );
+          }
+        }
+
         const updRes = await client.query<OrderRow>(
           `UPDATE kd_orders
            SET order_batch_no = $1, prod_batch_no = $2, ship_batch_no = $3,
@@ -616,9 +718,9 @@ export function registerOrderRoutes(
             patch.shipBatchNo ?? cur.ship_batch_no,
             nextBrand,
             patch.kdMode ?? cur.kd_mode,
-            patch.destCountry ?? cur.dest_country,
+            nextDestCountry,
             patch.destCountryName ?? cur.dest_country_name,
-            patch.shippingLine ?? cur.shipping_line,
+            nextShippingLine,
             patch.vehicleModel ?? cur.vehicle_model,
             patch.setQty ?? cur.set_qty,
             patch.etdDate ?? cur.etd_date,
@@ -821,13 +923,23 @@ export function registerOrderRoutes(
           is_irregular: patch.isIrregular ?? cur.is_irregular,
         };
 
-        if (unitSafetyAttributesChanged(cur, nextSafety)) {
+        const nextUnitCode = patch.unitCode ?? cur.unit_code;
+        const unitCodeChanged = nextUnitCode !== cur.unit_code;
+        const safetyChanged = unitSafetyAttributesChanged(cur, nextSafety);
+        if (safetyChanged || unitCodeChanged) {
           const occupancy = await findActivePlanOccupancy(client, auth.organizationId, cur);
           if (occupancy) {
+            if (safetyChanged) {
+              throw new AppHttpError(
+                409,
+                'UNIT_SAFETY_LOCKED',
+                `托盘 ${cur.unit_code} 已被有效作业方案 ${occupancy.planNo} 的集装箱占用，禁止修改尺寸、重量、承重或危品等安全属性；请先作废受影响集装箱并重新核验后再修改`,
+              );
+            }
             throw new AppHttpError(
               409,
-              'UNIT_SAFETY_LOCKED',
-              `托盘 ${cur.unit_code} 已被有效作业方案 ${occupancy.planNo} 的集装箱占用，禁止修改尺寸、重量、承重或危品等安全属性；请先作废受影响集装箱并重新核验后再修改`,
+              'UNIT_CODE_LOCKED',
+              `托盘 ${cur.unit_code} 已被有效作业方案 ${occupancy.planNo} 的集装箱占用，禁止修改托盘编号；请先作废受影响集装箱并重新核验后再修改`,
             );
           }
         }
@@ -851,7 +963,7 @@ export function registerOrderRoutes(
                      is_hazmat, hazmat_class, un_number, is_irregular, plan_status,
                      current_plan_id, current_container_id, version`,
           [
-            patch.unitCode ?? cur.unit_code,
+            nextUnitCode,
             patch.unitName ?? cur.unit_name,
             patch.partSummary ?? cur.part_summary,
             nextSafety.length_mm,
