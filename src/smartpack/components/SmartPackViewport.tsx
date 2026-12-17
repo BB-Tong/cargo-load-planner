@@ -233,6 +233,7 @@ export function SmartPackViewport({
           allUnits: units,
           loadingRule,
           repackConfig,
+          strategySnapshot: plan.strategySnapshot,
         });
         const reevaluatedContainers = reevaluateContainersWithOceanRules({
           containers: extracted.containers,
@@ -242,6 +243,7 @@ export function SmartPackViewport({
           loadingRule,
           repackConfig,
           fallbackDestCountry: plan.destCountry,
+          strategySnapshot: plan.strategySnapshot,
         });
         // Update signature so our own write doesn't trigger a redundant replacePlan loop
         lastPushedSignature.current = JSON.stringify({

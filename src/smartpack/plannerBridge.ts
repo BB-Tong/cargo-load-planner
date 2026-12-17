@@ -2,7 +2,7 @@ import { lineIdOfUnit, unitIdOf } from '../domain/geometry';
 import { createVehicle } from '../domain/presets';
 import { defaultSettings } from '../domain/settings';
 import type { CargoLine, Customer, ItemSpec, Orientation, PackagingKind, Placement, Plan, Stop, Vehicle } from '../domain/types';
-import { evaluateContainer } from './engine';
+import { evaluateContainer, type StrategyPolicySnapshot } from './engine';
 import type {
   BearingLevel,
   ContainerTypeSpec,
@@ -210,11 +210,12 @@ export function extractDraftFromPlannerPlan(params: {
   loadingRule: LoadingRuleConfig;
   repackConfig: RepackConfig;
   destRule?: OceanDestRule;
+  strategySnapshot?: StrategyPolicySnapshot | null;
 }): {
   containers: SolvedContainer[];
   removedUnits: LoadingUnit[];
 } {
-  const { plannerPlan, prevContainers, containerSpecs, allUnits, loadingRule, repackConfig, destRule } = params;
+  const { plannerPlan, prevContainers, containerSpecs, allUnits, loadingRule, repackConfig, destRule, strategySnapshot } = params;
   const unitMap = new Map(allUnits.map((u) => [u.id, u]));
   const placedUnitIds = new Set<string>();
 
@@ -267,7 +268,15 @@ export function extractDraftFromPlannerPlan(params: {
       if (p.isHazmat) p.braceNote = '危险品靠门区隔离，严禁上方压货';
     });
 
-    const evalRes = evaluateContainer(nextPlacements, spec, loadingRule, repackConfig, destRule);
+    const evalRes = evaluateContainer(
+      nextPlacements,
+      spec,
+      loadingRule,
+      repackConfig,
+      destRule,
+      undefined,
+      strategySnapshot,
+    );
     return {
       ...c,
       placements: nextPlacements,

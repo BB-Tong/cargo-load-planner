@@ -340,7 +340,15 @@ export function revalidateDraftContainers(params: {
       : destRule;
     resolvedRuleByCtnId.set(ctn.id, containerDestRule);
 
-    const evalRes = evaluateContainer(sequencedPlacements, spec, rule, repack, containerDestRule);
+    const evalRes = evaluateContainer(
+      sequencedPlacements,
+      spec,
+      rule,
+      repack,
+      containerDestRule,
+      undefined,
+      strategySnapshot,
+    );
     const hardFailures = getHardConstraintFailures(evalRes.checks);
     if (hardFailures.length > 0) {
       throw new AppHttpError(
@@ -395,6 +403,7 @@ export function revalidateDraftContainers(params: {
       repack,
       cRule,
       metrics.weightedLoadPct,
+      strategySnapshot,
     );
     return {
       ...c,

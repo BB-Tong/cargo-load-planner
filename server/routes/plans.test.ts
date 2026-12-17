@@ -3121,4 +3121,212 @@ describe('plans solver worker, 3D revalidation, versioning, rollback & RBAC', ()
       await app.close();
     }
   }, 20_000);
+
+  it('enforces plan hazmat isolation and no-merge strategy on repack, draft save and select (R3-P0-8)', async () => {
+    const env = loadEnv({ NODE_ENV: 'test' });
+    const { pool, orders, units, plans, readyOrder, aionItOrder } = createPlansTestPool(users);
+    const runner: PackingRunner = createWorkerPackingRunner();
+    const app = await buildApp({ env, pool, logger: false, packingRunner: runner });
+
+    try {
+      const plannerToken = await signAccessToken(
+        { sub: plannerId, orgId, role: 'LOAD_PLANNER', username: 'planner_aion' },
+        env.JWT_SECRET,
+      );
+
+      // Use a co-load-permitted destination so any CO_LOAD failure comes from the plan strategy itself.
+      const order1Row = orders.find((o) => o.id === readyOrder.id)!;
+      const order2Row = orders.find((o) => o.id === aionItOrder.id)!;
+      order1Row.dest_country = 'KH';
+      order2Row.dest_country = 'KH';
+      order1Row.shipping_line = 'COSCO';
+      order2Row.shipping_line = 'COSCO';
+
+      const unit1 = units.find((u) => u.order_id === readyOrder.id)!;
+      const unit2 = units.find((u) => u.order_id === aionItOrder.id)!;
+      for (const [u, isHazmat] of [
+        [unit1, false],
+        [unit2, true],
+      ] as const) {
+        u.length_mm = 1000;
+        u.width_mm = 1000;
+        u.height_mm = 900;
+        u.gross_weight_kg = 1000;
+        u.bearing_level = 'A';
+        u.allow_yaw_90 = false;
+        u.is_hazmat = isHazmat;
+        u.hazmat_class = isHazmat ? '9' : null;
+      }
+
+      const strictStrategy = {
+        ...DEFAULT_STRATEGY,
+        hazmatMixMode: 'FORBID' as const,
+        allowOrderMerge: false,
+      };
+      const solveRes = await app.inject({
+        method: 'POST',
+        url: '/api/v1/plans/solve',
+        headers: { authorization: `Bearer ${plannerToken}` },
+        payload: {
+          orderIds: [readyOrder.id, aionItOrder.id],
+          unitIds: [unit1.id, unit2.id],
+          strategy: strictStrategy,
+        },
+      });
+      expect(solveRes.statusCode).toBe(201);
+      const plan = (solveRes.json().plans as LoadingPlanCandidate[])[0];
+      expect(plan.containers.length).toBeGreaterThanOrEqual(1);
+      for (const ctn of plan.containers) {
+        expect(new Set(ctn.placements.map((p) => p.orderId)).size).toBe(1);
+        expect(ctn.placements.some((p) => p.isHazmat) && ctn.placements.some((p) => !p.isHazmat)).toBe(false);
+      }
+      const storedPlan = plans.find((p) => p.id === plan.id)!;
+      const baseVersion = storedPlan.version as number;
+
+      const buildUnitPlacement = (
+        u: typeof unit1,
+        posXMm: number,
+        isHazmat: boolean,
+        loadStepNo: number,
+      ) => ({
+        unitId: u.id,
+        unitCode: u.unit_code,
+        unitName: u.unit_name,
+        partSummary: u.part_summary,
+        orderId: u.order_id,
+        orderNo: u.order_no,
+        posXMm,
+        posYMm: 676,
+        posZMm: 0,
+        sizeXMm: 1000,
+        sizeYMm: 1000,
+        sizeZMm: 900,
+        grossWeightKg: 1000,
+        bearingLevel: 'A' as const,
+        isHazmat,
+        ...(isHazmat ? { hazmatClass: '9' } : {}),
+        rotated90: false,
+        layerNo: 1,
+        loadStepNo,
+      });
+      const mixedPlacements = [
+        buildUnitPlacement(unit1, 1000, false, 1),
+        buildUnitPlacement(unit2, 4000, true, 2),
+      ];
+      const mixedContainers = [
+        {
+          id: plan.containers[0].id,
+          containerCode: '20GP',
+          status: 'WAIT_OP' as const,
+          orderId: null,
+          orderNo: `${readyOrder.orderNo}+${aionItOrder.orderNo}`,
+          placements: mixedPlacements,
+        },
+      ];
+
+      const snapshotBeforeReject = {
+        version: storedPlan.version,
+        currentVersionNo: storedPlan.current_version_no,
+        containers: JSON.stringify(storedPlan.containers_json),
+      };
+
+      // 1. Draft save under FORBID + allowOrderMerge=false rejects mixed hazmat / mixed order layout.
+      const rejectSaveRes = await app.inject({
+        method: 'PUT',
+        url: `/api/v1/plans/${plan.id}/draft`,
+        headers: { authorization: `Bearer ${plannerToken}` },
+        payload: { containers: mixedContainers, expectedVersion: baseVersion },
+      });
+      expect(rejectSaveRes.statusCode).toBe(422);
+      expect(rejectSaveRes.json().error.code).toBe('HARD_CONSTRAINT_FAILED');
+      expect(
+        (rejectSaveRes.json().error.details.failures as Array<{ code: string }>).map((f) => f.code).sort(),
+      ).toEqual(['CO_LOAD', 'HAZMAT']);
+      expect(storedPlan.version).toBe(snapshotBeforeReject.version);
+      expect(storedPlan.current_version_no).toBe(snapshotBeforeReject.currentVersionNo);
+      expect(JSON.stringify(storedPlan.containers_json)).toBe(snapshotBeforeReject.containers);
+
+      // 2. Repack combining both orders/hazmat into one container is rejected under the same strategy.
+      const rejectRepackRes = await app.inject({
+        method: 'POST',
+        url: `/api/v1/plans/${plan.id}/repack-container`,
+        headers: { authorization: `Bearer ${plannerToken}` },
+        payload: {
+          containerId: plan.containers[0].id,
+          containerCode: '20GP',
+          unitIds: [unit1.id, unit2.id],
+          expectedVersion: baseVersion,
+        },
+      });
+      expect(rejectRepackRes.statusCode).toBe(422);
+      expect(rejectRepackRes.json().error.code).toBe('HARD_CONSTRAINT_FAILED');
+      expect(
+        (rejectRepackRes.json().error.details.failures as Array<{ code: string }>).map((f) => f.code).sort(),
+      ).toEqual(['CO_LOAD', 'HAZMAT']);
+      expect(storedPlan.version).toBe(snapshotBeforeReject.version);
+      expect(JSON.stringify(storedPlan.containers_json)).toBe(snapshotBeforeReject.containers);
+
+      // 3. Allowed strategy control: same mixed layout saves and repacks successfully.
+      const allowedStrategy = {
+        ...DEFAULT_STRATEGY,
+        hazmatMixMode: 'ALLOW' as const,
+        allowOrderMerge: true,
+      };
+      storedPlan.strategy_snapshot_json = allowedStrategy;
+      const allowedSaveRes = await app.inject({
+        method: 'PUT',
+        url: `/api/v1/plans/${plan.id}/draft`,
+        headers: { authorization: `Bearer ${plannerToken}` },
+        payload: { containers: mixedContainers, expectedVersion: baseVersion },
+      });
+      expect(allowedSaveRes.statusCode).toBe(200);
+      const savedPlan = allowedSaveRes.json().plan as LoadingPlanCandidate;
+      const savedCtn = savedPlan.containers[0];
+      expect(savedCtn.checks.items.find((i) => i.code === 'HAZMAT')?.status).toBe('PASS');
+      expect(savedCtn.checks.items.find((i) => i.code === 'CO_LOAD')?.status ?? 'PASS').toBe('PASS');
+
+      const allowedRepackRes = await app.inject({
+        method: 'POST',
+        url: `/api/v1/plans/${plan.id}/repack-container`,
+        headers: { authorization: `Bearer ${plannerToken}` },
+        payload: {
+          containerId: savedCtn.id,
+          containerCode: '20GP',
+          unitIds: [unit1.id, unit2.id],
+          expectedVersion: savedPlan.version!,
+        },
+      });
+      expect(allowedRepackRes.statusCode).toBe(200);
+      const repackedPlan = allowedRepackRes.json().plan as LoadingPlanCandidate;
+      expect(repackedPlan.containers[0].checks.items.find((i) => i.code === 'HAZMAT')?.status).toBe('PASS');
+
+      // 4. Select rejects the mixed layout when the plan snapshot is strict, and accepts under allowed policy.
+      storedPlan.strategy_snapshot_json = strictStrategy;
+      const rejectSelectRes = await app.inject({
+        method: 'POST',
+        url: `/api/v1/plans/${plan.id}/select`,
+        headers: { authorization: `Bearer ${plannerToken}` },
+        payload: { expectedVersion: repackedPlan.version! },
+      });
+      expect(rejectSelectRes.statusCode).toBe(422);
+      expect(rejectSelectRes.json().error.code).toBe('HARD_CONSTRAINT_FAILED');
+      expect(
+        (rejectSelectRes.json().error.details.failures as Array<{ code: string }>).map((f) => f.code).sort(),
+      ).toEqual(['CO_LOAD', 'HAZMAT']);
+      expect(storedPlan.plan_status).toBe('CANDIDATE');
+      expect(storedPlan.version).toBe(repackedPlan.version);
+
+      storedPlan.strategy_snapshot_json = allowedStrategy;
+      const allowedSelectRes = await app.inject({
+        method: 'POST',
+        url: `/api/v1/plans/${plan.id}/select`,
+        headers: { authorization: `Bearer ${plannerToken}` },
+        payload: { expectedVersion: repackedPlan.version! },
+      });
+      expect(allowedSelectRes.statusCode).toBe(200);
+      expect(storedPlan.plan_status).toBe('SELECTED');
+    } finally {
+      await app.close();
+    }
+  }, 20_000);
 });

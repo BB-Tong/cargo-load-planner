@@ -33,6 +33,7 @@ export type PackingWorkerInput =
         repack: RepackConfig;
         crossPalletSupport: boolean;
         destRule?: OceanDestRule;
+        strategyPolicy?: Pick<LoadingStrategy, 'hazmatMixMode' | 'allowOrderMerge'>;
       };
     };
 
@@ -55,6 +56,7 @@ function run() {
         p.repack,
         p.crossPalletSupport,
         p.destRule,
+        p.strategyPolicy,
       );
       parentPort.postMessage({ ok: true, result });
       return;

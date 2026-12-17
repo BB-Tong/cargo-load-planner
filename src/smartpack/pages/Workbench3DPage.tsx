@@ -217,6 +217,7 @@ export function Workbench3DPage() {
       loadingRule,
       repackConfig,
       currentPlan.strategySnapshot.crossPalletSupport,
+      currentPlan.strategySnapshot,
     );
     if (chk.ok) {
       updatePlacementInDraft(activeCtn.id, selectedPlacement.unitId, {

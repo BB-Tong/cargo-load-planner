@@ -22,6 +22,48 @@ const BEARING_RANK: Record<BearingLevel, number> = { A: 1, B: 2, C: 3, D: 4 };
 
 const WEIGHT_CMP_EPSILON = 1e-9;
 
+/** Extract container-level policy switches carried by a plan strategy snapshot. */
+export type StrategyPolicySnapshot = Pick<LoadingStrategy, 'hazmatMixMode' | 'allowOrderMerge'>;
+
+export interface ContainerPolicyEvaluation {
+  orderCount: number;
+  mixedHazmat: boolean;
+  mixedOrders: boolean;
+  hazmatMixForbidden: boolean;
+  orderMergeForbidden: boolean;
+}
+
+/**
+ * Shared strategy-snapshot policy judgement for a single container.
+ * `hazmatMixMode=FORBID` forbids mixing hazmat with general cargo in one container;
+ * `allowOrderMerge=false` forbids combining placements from more than one order.
+ */
+export function evaluateContainerPolicy(
+  placements: Array<Pick<Placement3D, 'orderId' | 'isHazmat'>>,
+  strategyPolicy?: StrategyPolicySnapshot | null,
+): ContainerPolicyEvaluation {
+  const hasHazmat = placements.some((p) => p.isHazmat);
+  const hasGeneral = placements.some((p) => !p.isHazmat);
+  const orderCount = new Set(placements.map((p) => p.orderId)).size;
+  const mixedHazmat = hasHazmat && hasGeneral;
+  const mixedOrders = orderCount > 1;
+  return {
+    orderCount,
+    mixedHazmat,
+    mixedOrders,
+    hazmatMixForbidden: strategyPolicy?.hazmatMixMode === 'FORBID' && mixedHazmat,
+    orderMergeForbidden: strategyPolicy?.allowOrderMerge === false && mixedOrders,
+  };
+}
+
+/** Extract container-level policy switches carried by a plan strategy snapshot. */
+export function resolveStrategyPolicy(
+  strategy?: StrategyPolicySnapshot | null,
+): StrategyPolicySnapshot | null {
+  if (!strategy) return null;
+  return { hazmatMixMode: strategy.hazmatMixMode, allowOrderMerge: strategy.allowOrderMerge };
+}
+
 export const HARD_CONTAINER_CHECK_CODES = new Set([
   'VGM',
   'PAYLOAD',
@@ -214,6 +256,7 @@ export function reevaluateContainersWithOceanRules(params: {
   loadingRule: LoadingRuleConfig;
   repackConfig: RepackConfig;
   fallbackDestCountry?: string;
+  strategySnapshot?: StrategyPolicySnapshot | null;
 }): SolvedContainer[] {
   const {
     containers,
@@ -223,6 +266,7 @@ export function reevaluateContainersWithOceanRules(params: {
     loadingRule,
     repackConfig,
     fallbackDestCountry,
+    strategySnapshot,
   } = params;
 
   return containers.map((c) => {
@@ -236,7 +280,15 @@ export function reevaluateContainersWithOceanRules(params: {
       fallbackOrderId: c.orderId,
       fallbackDestCountry,
     });
-    const evalRes = evaluateContainer(c.placements, spec, loadingRule, repackConfig, destRule);
+    const evalRes = evaluateContainer(
+      c.placements,
+      spec,
+      loadingRule,
+      repackConfig,
+      destRule,
+      undefined,
+      strategySnapshot,
+    );
     return {
       ...c,
       unitCount: c.placements.length,
@@ -466,6 +518,7 @@ export function validateUnitMove(
   rule: LoadingRuleConfig,
   repack: RepackConfig,
   crossPalletSupport: boolean,
+  strategyPolicy?: StrategyPolicySnapshot | null,
 ): { ok: boolean; reasons: string[] } {
   const reasons: string[] = [];
   const effLen = container.innerLengthMm - container.cornerCastingMm;
@@ -495,6 +548,17 @@ export function validateUnitMove(
       reasons.push(`与托盘 ${o.unitCode} (${o.unitName}) 发生空间干涉重叠`);
       break;
     }
+  }
+
+  const policyPlacements = others
+    .filter((o) => o.unitId !== candidate.unitId)
+    .concat(candidate);
+  const policyEval = evaluateContainerPolicy(policyPlacements, strategyPolicy);
+  if (policyEval.hazmatMixForbidden) {
+    reasons.push('方案策略禁止危险品与普货混装');
+  }
+  if (policyEval.orderMergeForbidden) {
+    reasons.push('方案策略禁止跨订单拼柜');
   }
 
   if (candidate.posZMm > 15) {
@@ -578,6 +642,7 @@ export function evaluateContainer(
   repack: RepackConfig,
   destRule?: OceanDestRule,
   allContainersAvgPct?: number,
+  strategyPolicy?: StrategyPolicySnapshot | null,
 ): {
   cargoWeightKg: number;
   usedVolumeM3: number;
@@ -675,8 +740,12 @@ export function evaluateContainer(
     braceSuggestions.push(destRule.ippcWoodNotice);
   }
 
+  // Shared strategy-snapshot policy judgement (hazmat isolation / no order merge)
+  const policyEval = evaluateContainerPolicy(placements, strategyPolicy);
+
   // Hazmat door-zone check (only enforced when mixed with general cargo)
   const hasMixed = hasHazmat && placements.some((p) => !p.isHazmat);
+  const hazmatMixForbidden = policyEval.hazmatMixForbidden;
   const doorZoneStartMm = container.innerLengthMm * 0.55;
   const hazmatOutOfDoor = hasMixed && placements.some((p) => p.isHazmat && p.posXMm + p.sizeXMm < doorZoneStartMm);
   const hazmatCrushed = placements.some(
@@ -742,14 +811,17 @@ export function evaluateContainer(
     );
   }
 
-  const distinctOrderIds = new Set(placements.map((p) => p.orderId));
-  if (destRule && !destRule.allowCoLoad) {
+  const routeForbidsCoLoad = Boolean(destRule && !destRule.allowCoLoad);
+  const strategyForbidsOrderMerge = strategyPolicy?.allowOrderMerge === false;
+  if (routeForbidsCoLoad || strategyForbidsOrderMerge) {
     pushCheck(
       'CO_LOAD',
-      '航线拼柜限制',
-      distinctOrderIds.size <= 1 ? '单订单独立装柜' : `混装 ${distinctOrderIds.size} 笔订单`,
-      '禁止跨订单拼柜 (≤ 1 单/柜)',
-      distinctOrderIds.size <= 1 ? 'PASS' : 'FAIL',
+      strategyForbidsOrderMerge ? '跨订单拼柜限制' : '航线拼柜限制',
+      policyEval.orderCount <= 1 ? '单订单独立装柜' : `混装 ${policyEval.orderCount} 笔订单`,
+      strategyForbidsOrderMerge
+        ? '方案策略禁止跨订单拼柜 (≤ 1 单/柜)'
+        : '禁止跨订单拼柜 (≤ 1 单/柜)',
+      policyEval.orderCount <= 1 ? 'PASS' : 'FAIL',
     );
   }
 
@@ -772,9 +844,19 @@ export function evaluateContainer(
   pushCheck(
     'HAZMAT',
     'IMDG 危规靠门与禁压',
-    !hasHazmat ? '无危险品' : hazmatCrushed ? '存在普货压顶' : hazmatOutOfDoor ? '未靠门区' : '合规靠门不压顶',
-    '靠门可见且严禁被压',
-    !hasHazmat || (!hazmatCrushed && !hazmatOutOfDoor) ? 'PASS' : 'FAIL',
+    !hasHazmat
+      ? '无危险品'
+      : hazmatMixForbidden
+        ? '危险品与普货混装'
+        : hazmatCrushed
+          ? '存在普货压顶'
+          : hazmatOutOfDoor
+            ? '未靠门区'
+            : '合规靠门不压顶',
+    strategyPolicy?.hazmatMixMode === 'FORBID'
+      ? '危险品独立装柜，严禁与普货混装、靠门且严禁被压'
+      : '靠门可见且严禁被压',
+    !hasHazmat || (!hazmatCrushed && !hazmatOutOfDoor && !hazmatMixForbidden) ? 'PASS' : 'FAIL',
   );
 
   pushCheck(
@@ -1280,7 +1362,15 @@ export function solveBatch3Candidates(params: {
         fallbackDestCountry: primaryOrder.destCountry,
         fallbackShippingLine: primaryOrder.shippingLine,
       });
-      const evalRes = evaluateContainer(packRes.placements, chosenCtn, rule, repack, containerDestRule);
+      const evalRes = evaluateContainer(
+        packRes.placements,
+        chosenCtn,
+        rule,
+        repack,
+        containerDestRule,
+        undefined,
+        strategy,
+      );
       if (evalRes.checks.maxEndSharePct > repack.endWeightPassPct) {
         addTrace(8, 13, '轴向配重均衡检测', `两端配重 ${evalRes.checks.maxEndSharePct}%，触发重货居中调整`, 'WARN', seq);
       }
@@ -1326,7 +1416,15 @@ export function solveBatch3Candidates(params: {
         fallbackDestCountry: primaryOrder.destCountry,
         fallbackShippingLine: primaryOrder.shippingLine,
       });
-      c.checks = evaluateContainer(c.placements, spec, rule, repack, containerDestRule, weightedLoadPct).checks;
+      c.checks = evaluateContainer(
+        c.placements,
+        spec,
+        rule,
+        repack,
+        containerDestRule,
+        weightedLoadPct,
+        strategy,
+      ).checks;
     }
 
     const totalTeu = solvedContainers.reduce((s, c) => s + findContainer(c.containerCode).teuFactor, 0);
@@ -1441,6 +1539,7 @@ export function repackSingleContainer(
   repack: RepackConfig,
   crossPalletSupport: boolean,
   destRule?: OceanDestRule,
+  strategyPolicy?: StrategyPolicySnapshot | null,
 ): { placements: Placement3D[]; unplaced: LoadingUnit[]; evalResult: ReturnType<typeof evaluateContainer> } {
   const res = packUnitsIntoSingleContainer(units, containerSpec, rule, repack, {
     samePartPriority: true,
@@ -1448,7 +1547,15 @@ export function repackSingleContainer(
     preferFlat: rule.flatFirst,
     heavyMiddle: true,
   });
-  const evalResult = evaluateContainer(res.placements, containerSpec, rule, repack, destRule);
+  const evalResult = evaluateContainer(
+    res.placements,
+    containerSpec,
+    rule,
+    repack,
+    destRule,
+    undefined,
+    strategyPolicy,
+  );
   return { ...res, evalResult };
 }
 

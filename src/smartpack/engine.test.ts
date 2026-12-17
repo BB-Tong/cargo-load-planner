@@ -7,6 +7,7 @@ import {
   evaluateContainer,
   getHardConstraintFailures,
   packUnitsIntoSingleContainer,
+  reevaluateContainersWithOceanRules,
   repackSingleContainer,
   resolveOceanDestRuleForContainer,
   runPrecheck,
@@ -14,7 +15,7 @@ import {
   solveBatch3Candidates,
   validateUnitMove,
 } from './engine';
-import type { ContainerCheckReport, LoadingUnit, OceanDestRule, Placement3D, SolvedContainer } from './types';
+import type { ContainerCheckReport, KdOrder, LoadingUnit, OceanDestRule, Placement3D, SolvedContainer } from './types';
 import {
   createInitialSeedState,
   DEFAULT_STRATEGY,
@@ -1067,5 +1068,270 @@ describe('support-aware construction sequencing (R3-P0-5b)', () => {
       skipEmptyLines: false,
     });
     expect(scrambledParsed.data.slice(4, 6).map((row) => row[2])).toEqual(['PLT-LOWER', 'PLT-UPPER']);
+  });
+
+  it('enforces strategy snapshot hazmat isolation and no-order-merge policies across evaluation, move checks and repack (R3-P0-8)', () => {
+    const seedOrder = (id: string): KdOrder => ({
+      id,
+      orderNo: id,
+      orderBatchNo: `OB-${id}`,
+      prodBatchNo: `PB-${id}`,
+      shipBatchNo: `SB-${id}`,
+      brandCode: 'GAC_AION',
+      kdMode: 'SKD',
+      destCountry: 'KH',
+      destCountryName: '柬埔寨',
+      shippingLine: 'COSCO',
+      vehicleModel: 'AION Y',
+      setQty: 1,
+      etdDate: '2026-12-30',
+      planStatus: 'CANDIDATE',
+      version: 1,
+    });
+    const c20 = SEED_CONTAINERS.find((c) => c.code === '20GP')!;
+    const allowCoLoadRule: OceanDestRule = {
+      id: 'or-allow-coload',
+      destCountry: 'KH',
+      destCountryName: '柬埔寨',
+      shippingLine: '*',
+      containerCode: '*',
+      maxVgmOverrideKg: null,
+      maxCogEccentricMm: null,
+      allowCoLoad: true,
+      allowAboveRack: true,
+      ippcWoodNotice: '',
+    };
+    const makePlacement = (
+      unitId: string,
+      orderId: string,
+      posXMm: number,
+      isHazmat: boolean,
+    ): Placement3D => ({
+      unitId,
+      unitCode: unitId,
+      unitName: unitId,
+      partSummary: 'Part',
+      orderId,
+      orderNo: orderId,
+      loadStepNo: 1,
+      posXMm,
+      posYMm: 676,
+      posZMm: 0,
+      sizeXMm: 1000,
+      sizeYMm: 1000,
+      sizeZMm: 900,
+      rotated90: false,
+      layerNo: 1,
+      grossWeightKg: 1000,
+      bearingLevel: 'A',
+      isHazmat,
+      ...(isHazmat ? { hazmatClass: '9' } : {}),
+    });
+    const normalOrder1 = makePlacement('u-normal', 'ord-1', 1000, false);
+    const hazmatOrder1 = makePlacement('u-haz-same', 'ord-1', 4000, true);
+    const hazmatOrder2 = makePlacement('u-haz-other', 'ord-2', 4000, true);
+    const normalOrder2 = makePlacement('u-normal-other', 'ord-2', 4000, false);
+    const strictPolicy = { hazmatMixMode: 'FORBID' as const, allowOrderMerge: false };
+    const allowedPolicy = { hazmatMixMode: 'ALLOW' as const, allowOrderMerge: true };
+
+    // 1. Physically compliant mixed layout (hazmat at door zone) fails both policy switches
+    const mixedLayout = [normalOrder1, hazmatOrder2];
+    const blocked = evaluateContainer(
+      mixedLayout,
+      c20,
+      SEED_LOADING_RULE,
+      SEED_REPACK_CONFIG,
+      allowCoLoadRule,
+      undefined,
+      strictPolicy,
+    );
+    expect(blocked.checks.items.find((i) => i.code === 'HAZMAT')?.status).toBe('FAIL');
+    expect(blocked.checks.items.find((i) => i.code === 'CO_LOAD')?.status).toBe('FAIL');
+    expect(getHardConstraintFailures(blocked.checks).map((i) => i.code).sort()).toEqual(['CO_LOAD', 'HAZMAT']);
+    expect(blocked.checks.triState).toBe('FAIL');
+
+    // 2. Same layout under allowed strategy passes with no hard failures
+    const allowed = evaluateContainer(
+      mixedLayout,
+      c20,
+      SEED_LOADING_RULE,
+      SEED_REPACK_CONFIG,
+      allowCoLoadRule,
+      undefined,
+      allowedPolicy,
+    );
+    expect(allowed.checks.items.find((i) => i.code === 'HAZMAT')?.status).toBe('PASS');
+    expect(allowed.checks.items.find((i) => i.code === 'CO_LOAD')?.status ?? 'PASS').toBe('PASS');
+    expect(getHardConstraintFailures(allowed.checks)).toHaveLength(0);
+
+    // 3. Hazmat isolation switch fails even within the same order
+    const sameOrderMixed = evaluateContainer(
+      [normalOrder1, hazmatOrder1],
+      c20,
+      SEED_LOADING_RULE,
+      SEED_REPACK_CONFIG,
+      allowCoLoadRule,
+      undefined,
+      { hazmatMixMode: 'FORBID', allowOrderMerge: true },
+    );
+    expect(sameOrderMixed.checks.items.find((i) => i.code === 'HAZMAT')?.status).toBe('FAIL');
+    expect(getHardConstraintFailures(sameOrderMixed.checks).map((i) => i.code)).toEqual(['HAZMAT']);
+
+    // 4. Order-merge switch fails even for general cargo from different orders
+    const orderMixed = evaluateContainer(
+      [normalOrder1, normalOrder2],
+      c20,
+      SEED_LOADING_RULE,
+      SEED_REPACK_CONFIG,
+      allowCoLoadRule,
+      undefined,
+      { hazmatMixMode: 'ALLOW', allowOrderMerge: false },
+    );
+    expect(orderMixed.checks.items.find((i) => i.code === 'CO_LOAD')?.status).toBe('FAIL');
+    expect(getHardConstraintFailures(orderMixed.checks).map((i) => i.code)).toEqual(['CO_LOAD']);
+
+    // 5. 3D editor move/rotate validation blocks moves that break the strategy snapshot
+    const blockedMove = validateUnitMove(
+      hazmatOrder2,
+      [normalOrder1],
+      c20,
+      SEED_LOADING_RULE,
+      SEED_REPACK_CONFIG,
+      true,
+      strictPolicy,
+    );
+    expect(blockedMove.ok).toBe(false);
+    expect(blockedMove.reasons.join('|')).toContain('禁止危险品与普货混装');
+    expect(blockedMove.reasons.join('|')).toContain('禁止跨订单拼柜');
+    const allowedMove = validateUnitMove(
+      hazmatOrder2,
+      [normalOrder1],
+      c20,
+      SEED_LOADING_RULE,
+      SEED_REPACK_CONFIG,
+      true,
+      allowedPolicy,
+    );
+    expect(allowedMove.ok).toBe(true);
+
+    // 6. Single-container repack evaluation carries the same strategy policy
+    const toUnit = (p: Placement3D): LoadingUnit => ({
+      id: p.unitId,
+      orderId: p.orderId,
+      orderNo: p.orderNo,
+      unitCode: p.unitCode,
+      unitName: p.unitName,
+      partSummary: p.partSummary,
+      lengthMm: 1000,
+      widthMm: 1000,
+      heightMm: 900,
+      grossWeightKg: 1000,
+      bearingLevel: 'A',
+      bearingSource: 'MANUAL',
+      allowYaw90: false,
+      allowSideLying: false,
+      loadPriority: 1,
+      isHazmat: p.isHazmat,
+      ...(p.hazmatClass ? { hazmatClass: p.hazmatClass } : {}),
+      isIrregular: false,
+      planStatus: 'UNPLANNED',
+    });
+    const repackUnits = [toUnit(normalOrder1), toUnit(hazmatOrder2)];
+    const repackBlocked = repackSingleContainer(
+      repackUnits,
+      c20,
+      SEED_LOADING_RULE,
+      SEED_REPACK_CONFIG,
+      true,
+      allowCoLoadRule,
+      strictPolicy,
+    );
+    expect(getHardConstraintFailures(repackBlocked.evalResult.checks).map((i) => i.code).sort()).toEqual([
+      'CO_LOAD',
+      'HAZMAT',
+    ]);
+    const repackAllowed = repackSingleContainer(
+      repackUnits,
+      c20,
+      SEED_LOADING_RULE,
+      SEED_REPACK_CONFIG,
+      true,
+      allowCoLoadRule,
+      allowedPolicy,
+    );
+    expect(getHardConstraintFailures(repackAllowed.evalResult.checks)).toHaveLength(0);
+
+    // 7. Client viewport re-evaluation uses the same plan strategy snapshot
+    const viewportContainers: SolvedContainer[] = [
+      {
+        id: 'ctn-policy-1',
+        planId: 'plan-policy',
+        orderId: null,
+        orderNo: 'ord-1+ord-2',
+        virtualCtnNo: null,
+        containerSeq: 1,
+        containerCode: '20GP',
+        status: 'WAIT_OP',
+        hasHazmat: true,
+        unitCount: 2,
+        cargoWeightKg: 2000,
+        volumeLoadPct: 6.02,
+        usedVolumeM3: 2,
+        placements: mixedLayout,
+        checks: blocked.checks,
+      },
+    ];
+    const viewportBlocked = reevaluateContainersWithOceanRules({
+      containers: viewportContainers,
+      containerSpecs: SEED_CONTAINERS,
+      orders: [
+        { id: 'ord-1', destCountry: 'KH', shippingLine: 'COSCO' },
+        { id: 'ord-2', destCountry: 'KH', shippingLine: 'COSCO' },
+      ],
+      oceanRules: [allowCoLoadRule],
+      loadingRule: SEED_LOADING_RULE,
+      repackConfig: SEED_REPACK_CONFIG,
+      strategySnapshot: strictPolicy,
+    });
+    expect(getHardConstraintFailures(viewportBlocked[0].checks).map((i) => i.code).sort()).toEqual([
+      'CO_LOAD',
+      'HAZMAT',
+    ]);
+    const viewportAllowed = reevaluateContainersWithOceanRules({
+      containers: viewportContainers,
+      containerSpecs: SEED_CONTAINERS,
+      orders: [
+        { id: 'ord-1', destCountry: 'KH', shippingLine: 'COSCO' },
+        { id: 'ord-2', destCountry: 'KH', shippingLine: 'COSCO' },
+      ],
+      oceanRules: [allowCoLoadRule],
+      loadingRule: SEED_LOADING_RULE,
+      repackConfig: SEED_REPACK_CONFIG,
+      strategySnapshot: allowedPolicy,
+    });
+    expect(getHardConstraintFailures(viewportAllowed[0].checks)).toHaveLength(0);
+
+    // 8. Solver with FORBID + no-merge never emits policy-violating containers
+    const orderA = seedOrder('ord-pol-a');
+    const orderB = seedOrder('ord-pol-b');
+    const unitA = { ...repackUnits[0], id: 'u-solve-a', orderId: orderA.id, orderNo: orderA.orderNo };
+    const unitB = { ...repackUnits[1], id: 'u-solve-b', orderId: orderB.id, orderNo: orderB.orderNo };
+    const solved = solveBatch3Candidates({
+      taskNo: 'TSK-POLICY',
+      orders: [orderA, orderB],
+      units: [unitA, unitB],
+      containers: SEED_CONTAINERS,
+      strategy: { ...DEFAULT_STRATEGY, hazmatMixMode: 'FORBID', allowOrderMerge: false },
+      rule: SEED_LOADING_RULE,
+      repack: SEED_REPACK_CONFIG,
+      destRules: [allowCoLoadRule],
+    });
+    for (const plan of solved) {
+      for (const ctn of plan.containers) {
+        const codes = getHardConstraintFailures(ctn.checks).map((i) => i.code);
+        expect(codes).not.toContain('HAZMAT');
+        expect(codes).not.toContain('CO_LOAD');
+      }
+    }
   });
 });

@@ -1209,6 +1209,10 @@ export function registerPlanRoutes(
         return { plan, targetCtn, ctnCode, spec, orders, units, planUnitIds, targetUnits, master, destRule };
       });
 
+      const strategyPolicy = {
+        hazmatMixMode: prep.plan.strategy_snapshot_json.hazmatMixMode,
+        allowOrderMerge: prep.plan.strategy_snapshot_json.allowOrderMerge,
+      };
       const repackRes = await packingRunner.repackSingle(
         {
           units: prep.targetUnits,
@@ -1217,6 +1221,7 @@ export function registerPlanRoutes(
           repack: prep.master.repackConfig,
           crossPalletSupport: prep.plan.strategy_snapshot_json.crossPalletSupport,
           destRule: prep.destRule,
+          strategyPolicy,
         },
         prep.master.thresholds.solve_timeout_sec * 1000,
       );
@@ -1291,6 +1296,7 @@ export function registerPlanRoutes(
               repack: prep.master.repackConfig,
               crossPalletSupport: prep.plan.strategy_snapshot_json.crossPalletSupport,
               destRule: otherDestRule,
+              strategyPolicy,
             },
             prep.master.thresholds.solve_timeout_sec * 1000,
           );

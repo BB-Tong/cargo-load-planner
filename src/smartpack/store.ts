@@ -963,7 +963,15 @@ export const useSmartPackStore = create<SmartPackState>((set, get) => {
         fallbackOrderId: c.orderId,
         fallbackDestCountry: plan?.destCountry,
       });
-      const evalRes = evaluateContainer(nextPlacements, spec, state.loadingRule, state.repackConfig, destRule);
+      const evalRes = evaluateContainer(
+        nextPlacements,
+        spec,
+        state.loadingRule,
+        state.repackConfig,
+        destRule,
+        undefined,
+        plan?.strategySnapshot,
+      );
       return {
         ...c,
         placements: nextPlacements,
@@ -996,7 +1004,15 @@ export const useSmartPackStore = create<SmartPackState>((set, get) => {
         fallbackOrderId: c.orderId,
         fallbackDestCountry: plan?.destCountry,
       });
-      const evalRes = evaluateContainer(nextPlacements, spec, state.loadingRule, state.repackConfig, destRule);
+      const evalRes = evaluateContainer(
+        nextPlacements,
+        spec,
+        state.loadingRule,
+        state.repackConfig,
+        destRule,
+        undefined,
+        plan?.strategySnapshot,
+      );
       return { ...c, placements: nextPlacements, unitCount: nextPlacements.length, ...evalRes };
     });
 
@@ -1044,6 +1060,7 @@ export const useSmartPackStore = create<SmartPackState>((set, get) => {
       state.repackConfig,
       plan?.strategySnapshot.crossPalletSupport ?? true,
       destRule,
+      plan?.strategySnapshot,
     );
 
     if (res.unplaced.some((un) => un.id === u.id)) {
@@ -1091,7 +1108,15 @@ export const useSmartPackStore = create<SmartPackState>((set, get) => {
         fallbackOrderId: c.orderId,
         fallbackDestCountry: plan?.destCountry,
       });
-      const evalRes = evaluateContainer(c.placements, spec, state.loadingRule, state.repackConfig, destRule);
+      const evalRes = evaluateContainer(
+        c.placements,
+        spec,
+        state.loadingRule,
+        state.repackConfig,
+        destRule,
+        undefined,
+        plan?.strategySnapshot,
+      );
       return { ...c, containerCode: nextCode, ...evalRes };
     });
     set({ editorDraft: { ...draft, containers: nextContainers, dirty: true } });
