@@ -1,12 +1,25 @@
 # SmartPack KD 全栈后端执行清单
 
-第 3 轮复审基于 `d3629e0`。**P0 未清零，暂停发布自检放行与合并。** 后续会话以本清单定位当前切片，详细验收要求见提案，技术约束见设计与工程宪章，缺陷证据见第 3 轮报告。 [提案](proposal.md) · [设计](design.md) · [工程宪章](../../../AGENTS.md) · [第 3 轮报告](review-03.md)
+第 4 轮复审基于 `d3629e0...1c184e4`。**P0 未清零，暂停发布自检放行与合并。** 后续会话以本清单定位当前切片，详细验收要求见提案，技术约束见设计与工程宪章，缺陷证据见第 3 轮与第 4 轮报告。 [提案](proposal.md) · [设计](design.md) · [工程宪章](../../../AGENTS.md) · [第 3 轮报告](review-03.md) · [第 4 轮报告](review-04.md)
 
 ## 执行与验收规则
 
 - 每次执行一个切片，先补对应的防回归断言，接通业务入口。每个代码切片均跑 `npm run typecheck && npm test && npm run build && npm run build:server`，并补齐表中指定的实库、浏览器或容器证据。通过后勾选、记录结果，并按仓库规则提示提交。
 - 可改范围以切片列出的模块、对应测试和双语词典为限。坐标映射、公制单位、纯计算与渲染边界、RLS 和迁移约束按工程宪章执行。核心数据结构、跨模块重构或新增依赖如超出现有设计，先补设计并获确认。提交建议用 `fix(20261207-smartpack-saas-backend): <任务编号> <改动摘要>`。
 - 同一问题连续两次修复未果，停止该切片，保留现场并建议回到上个绿色提交复核设计。
+
+## 第 4 轮复审修复任务
+
+编号对应第 4 轮复审报告中的 6 项 P0（其中原 `R3-P1-1` 已升格为 `R4-P0-3`）。本轮要求 P0 全部清零并补足跨端/实库回归后进入第 5 轮只读对抗性复审。 [第 4 轮 P0 清单](review-04.md#L7)
+
+### P0 · 阻断上线
+
+- [ ] **R4-P0-1 · 跨标签页账号切换身份一致性**。范围为 `src/smartpack/api/client.ts`、`src/smartpack/store.ts`、`server/auth/`、`server/middleware/auth.ts` 及账号隔离测试。同步跨标签页账号与授权变更，刷新时校验服务端身份，在业务请求携带页面绑定会话标识并在服务端拒绝身份不符请求，不一致时清空两套 Store 并重新加载。覆盖跨标签页切号读写拒绝、页面会话隔离及同账号正常请求对照。 [复审 P0 #1](review-04.md#L9)
+- [ ] **R4-P0-2 · 统一浏览器 3D 回放与本地 CSV 施工顺序**。范围为 `src/smartpack/plannerBridge.ts`、`src/sim/sequence.ts`、`src/smartpack/pages/Workbench3DPage.tsx` 与 `src/smartpack/engine.ts`。让 SmartPack 草稿、本地 CSV、打印和 3D 回放沿用同一套支撑依赖序列（复用 `sequencePlacementsBySupport`），确保下层支撑件始终排在上层件之前。补单托悬挑与双托承托跨服务端 CSV、本地 CSV、打印与 3D 回放的回归断言。 [复审 P0 #2](review-04.md#L10)
+- [ ] **R4-P0-3 · 地板载荷硬失败候选排除出推荐与作业输出**（原 `R3-P1-1` 升为 P0）。范围为 `src/smartpack/engine.ts`、`server/routes/plans.ts` 与 `src/smartpack/pages/Workbench3DPage.tsx`。保留可诊断失败原因，从推荐候选、打印和步骤 CSV 导出中排除含硬失败项（如 `FLOOR_LOAD=FAIL`）的候选，全部失败时明确无可行方案。覆盖全部硬失败（含无未装托但地板超限）及有可行候选两种结果。 [复审 P0 #3](review-04.md#L11)
+- [ ] **R4-P0-4 · 存在未装托盘时禁止选定方案**。范围为 `server/routes/plans.ts` 与实库集成测试。在写入选定版本、订单/托盘占用和出站日志前，要求本次方案参与托盘全部装入有效作业柜（`unplacedCount === 0`），否则返回 `422` 拒绝。用实库断言失败后订单、方案版本、占用和出站日志均保持原值，全装入方案仍可正常选定。 [复审 P0 #4](review-04.md#L12)
+- [ ] **R4-P0-5 · 选定前保护未保存 3D 草稿，禁止静默丢弃**。范围为 `src/smartpack/pages/Workbench3DPage.tsx`、`src/smartpack/store.ts` 与 `server/routes/plans.ts`。存在未保存 3D 草稿改动时，在工作台按钮与 Store 动作入口拦截直接选定，要求先保存获得新版本后再选定；补保存失败、`409` 冲突与选定成功的草稿保留/清理回归。 [复审 P0 #5](review-04.md#L13)
+- [ ] **R4-P0-6 · 有效作业方案锁定订单航线与托盘编号**。范围为 `server/routes/orders.ts`、`server/services/packingWorker.ts`、`server/routes/plans.ts` 与实库集成测试。在相同有序订单锁内，对有效作业柜占用的订单拒绝修改 `destCountry` / `shippingLine`，对被有效作业柜占用的托盘拒绝修改 `unitCode`，待受影响柜作废释放后再允许修改与复验。用实库验证正常编辑、占用期拒绝与作废释放后可编辑。 [复审 P0 #6](review-04.md#L14)
 
 ## 第 3 轮复审修复任务
 
@@ -39,13 +52,14 @@
 
 - [ ] **R3-P2-1 · 重复逐柜作废与选定快照保留**。范围为计划路由与版本、占用回归。仅在真实状态变化时生成作废版本，按提案保留选定快照。实库验证重复请求、混合新旧作废柜、最后一柜作废及版本保留上限。 [复审 P2 #1](review-03.md#L70)
 
-## 第 4 轮复审与放行
+## 第 5 轮复审与放行
 
-第 3 轮证据基线为四项常规门禁通过，已迁移 PG 16.16 上 388 项通过、零跳过。空库并行测试发生迁移竞争。非默认凭据的生产 API 冷启动和登录/刷新 Cookie 已验证，Compose、外部 HTTPS、浏览器 WebGL 和完整端到端场景仍待验收。 [第 3 轮实测](review-03.md#L72)
+第 4 轮证据基线为四项常规门禁通过，42 个测试文件、432 项全部通过、零跳过。空库并行迁移已有验证记录；全新 PG 16 库端到端复验、生产 Compose 冷启动、可信 TLS、浏览器 WebGL 与发布场景仍待放行前验收。 [第 4 轮报告](review-04.md#L45)
 
+- [x] **第 4 轮对抗性复审**。已输出 `review-04.md`（发现 6 项 P0 与 9 项 P1，第 4 轮结论为不允许进入合并与上线检查）。 [第 4 轮报告](review-04.md)
 - [ ] **实库门禁**。从全新 PG 16 库跑五个实库套件及完整测试，应用角色为非超级用户且无 `BYPASSRLS`。记录结果及关键路由持久化断言。
 - [ ] **容器冷启动与 TLS**。在隔离空数据卷使用非默认数据库角色和含 URI 保留字符的合成密码启动生产 Compose。核对迁移、种子、健康探针、可信 HTTPS 登录和刷新、两类 `Secure`/`HttpOnly` Cookie、明文 API 拒绝、业务读写及重启留存。验收记录使用脱敏输出。 [发布清单部署项](../../../checklists/saas-release-checklist.md#L33)
-- [ ] **第 4 轮对抗性复审**。开干净会话核对 `d3629e0...HEAD` 和 `origin/feat/smartpack-kd...HEAD`，逐项核销第 3 轮发现，记录实库和 Compose 证据及 P1/P2 处置结果至 `review-04.md`。P0 清零且实库和 Compose 验证通过后，进入发布自检阶段。 [复审流程](../../../prompts/04-adversarial-review.md)
+- [ ] **第 5 轮对抗性复审**。开干净会话核对 `d3629e0...HEAD` 和 `origin/feat/smartpack-kd...HEAD`，逐项核销第 4 轮 P0 发现，记录实库、浏览器和 Compose 证据及 P1/P2 处置结果至 `review-05.md`。P0 清零且实库和 Compose 验证通过后，进入发布自检阶段。 [复审流程](../../../prompts/04-adversarial-review.md)
 - [ ] **合并验收**。执行发布清单与提案五组端到端场景，记录浏览器视口稳定性、权限、业务持久化和容器重启证据。发布清单的阻断项全部通过后方可合并。 [发布自检](../../../checklists/saas-release-checklist.md) · [提案验收](proposal.md#L123)
 
 ## 明确延后项与已拍板决策
