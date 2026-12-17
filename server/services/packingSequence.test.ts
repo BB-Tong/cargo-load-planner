@@ -94,6 +94,69 @@ describe('server draft revalidation support-aware construction order (R3-P0-5b)'
     expect(rows.map((line) => line.split(',')[0])).toEqual(['1', '2']);
   });
 
+  it('orders supporters before dependents at the exact 20 mm contact and 100 mm² overlap boundaries across server revalidation and CSV (R5-P0-1)', () => {
+    const lower = makeUnit('gap-lower', 'A', 400, 1000);
+    const upper = makeUnit('gap-upper', 'B', 600, 100);
+    const gap20 = revalidateDraftContainers({
+      draftContainers: [
+        {
+          id: 'ctn-seq-gap20',
+          containerCode: '20GP',
+          placements: [
+            { unitId: upper.id, posXMm: 1800, posYMm: 0, posZMm: 1020 },
+            { unitId: lower.id, posXMm: 2000, posYMm: 0, posZMm: 0 },
+          ],
+        },
+      ],
+      planUnitIds: [lower.id, upper.id],
+      units: [lower, upper],
+      containerSpecs: SEED_CONTAINERS,
+      rule: SEED_LOADING_RULE,
+      repack: SEED_REPACK_CONFIG,
+      strategySnapshot: DEFAULT_STRATEGY,
+    });
+    expect(gap20.containers[0].placements.map((p) => p.unitId)).toEqual(['gap-lower', 'gap-upper']);
+    expect(
+      buildContainerStepsCsv(gap20.containers[0], [order.orderNo])
+        .content.replace(/^﻿/, '')
+        .split('\n')
+        .slice(4)
+        .filter((line) => /^\d+,/.test(line))
+        .map((line) => line.split(',')[2]),
+    ).toEqual(['PLT-gap-lower', 'PLT-gap-upper']);
+
+    const makeOverlapDraft = (overlapMm: number) => {
+      const supportA = makeUnit('support-a', 'A', 400, 1000);
+      const supportB = makeUnit('support-b', 'A', 400, 1000);
+      const upperBoundary = makeUnit('upper', 'B', 600, 100);
+      const result = revalidateDraftContainers({
+        draftContainers: [
+          {
+            id: `ctn-seq-overlap-${overlapMm}`,
+            containerCode: '20GP',
+            placements: [
+              { unitId: upperBoundary.id, posXMm: 200, posYMm: 0, posZMm: 1000 },
+              { unitId: supportB.id, posXMm: 1199, posYMm: 1000 - overlapMm, posZMm: 0 },
+              { unitId: supportA.id, posXMm: 0, posYMm: 0, posZMm: 0 },
+            ],
+          },
+        ],
+        planUnitIds: [supportA.id, supportB.id, upperBoundary.id],
+        units: [supportA, supportB, upperBoundary],
+        containerSpecs: SEED_CONTAINERS,
+        rule: SEED_LOADING_RULE,
+        repack: SEED_REPACK_CONFIG,
+        strategySnapshot: DEFAULT_STRATEGY,
+      });
+      return result.containers[0].placements.map((p) => p.unitId);
+    };
+
+    // 101 mm² overlap (> 100 mm²) counts as support, so support B must load before upper.
+    expect(makeOverlapDraft(101)).toEqual(['support-a', 'support-b', 'upper']);
+    // Exactly 100 mm² is not a valid support; B stays independent and cargo order puts upper first.
+    expect(makeOverlapDraft(100)).toEqual(['support-a', 'upper', 'support-b']);
+  });
+
   it('keeps independent pallets in cargo order and places dependent pallets right after their supporters', () => {
     const independent = makeUnit('indep', 'A', 300, 1000);
     const lower = makeUnit('lower2', 'A', 400, 1000);

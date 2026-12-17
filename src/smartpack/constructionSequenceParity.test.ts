@@ -187,7 +187,57 @@ function doubleSupportScenario(): Scenario {
   };
 }
 
-const SCENARIOS = [cantileverScenario(), doubleSupportScenario()];
+function gap20Scenario(): Scenario {
+  const lower = makeUnit('gap-lower', { bearingLevel: 'A', maxLoadOnTopKg: 1000 });
+  const upper = makeUnit('gap-upper', {
+    bearingLevel: 'B',
+    grossWeightKg: 600,
+    maxLoadOnTopKg: 0,
+  });
+  return {
+    name: 'exactly 20 mm support contact boundary',
+    units: [lower, upper],
+    // Upper sits exactly 20 mm above the supporter's top (inclusive contact tolerance).
+    placements: [
+      makePlacement(upper, { x: 1800, y: 0, z: 1020 }),
+      makePlacement(lower, { x: 2000, y: 0, z: 0 }),
+    ],
+    expectedUnitIds: ['gap-lower', 'gap-upper'],
+  };
+}
+
+function overlapBoundaryScenario(overlapMm: number): Scenario {
+  const supportA = makeUnit('support-a', { bearingLevel: 'A', maxLoadOnTopKg: 1000 });
+  const supportB = makeUnit('support-b', { bearingLevel: 'A', maxLoadOnTopKg: 1000 });
+  const upper = makeUnit('upper', {
+    bearingLevel: 'B',
+    grossWeightKg: 600,
+    maxLoadOnTopKg: 0,
+  });
+  // Support A carries 80 % of upper (X 0..1000 vs upper X 200..1200);
+  // support B overlaps upper in X by 1 mm and in Y by overlapMm (=> area = overlapMm mm²).
+  return {
+    name: overlapMm > 100 ? 'minimum valid overlap area boundary (>100 mm²)' : 'overlap area exactly at 100 mm² boundary',
+    units: [upper, supportB, supportA],
+    placements: [
+      makePlacement(upper, { x: 200, y: 0, z: 1000 }),
+      makePlacement(supportB, { x: 1199, y: 1000 - overlapMm, z: 0 }),
+      makePlacement(supportA, { x: 0, y: 0, z: 0 }),
+    ],
+    expectedUnitIds:
+      overlapMm > 100
+        ? ['support-a', 'support-b', 'upper']
+        : ['support-a', 'upper', 'support-b'],
+  };
+}
+
+const SCENARIOS = [
+  cantileverScenario(),
+  doubleSupportScenario(),
+  gap20Scenario(),
+  overlapBoundaryScenario(101),
+  overlapBoundaryScenario(100),
+];
 
 describe('cross-entry construction sequence parity (R4-P0-2)', () => {
   for (const scenario of SCENARIOS) {

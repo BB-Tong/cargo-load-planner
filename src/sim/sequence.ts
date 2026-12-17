@@ -1,6 +1,7 @@
-import { compartmentFill, compartmentOf, expandUnits, footprintOverlap, placementBox, type Box } from '../domain/geometry';
+import { compartmentFill, compartmentOf, expandUnits, placementBox, type Box } from '../domain/geometry';
 import type { Id, Plan, Vehicle } from '../domain/types';
 import { getLocale, t, type Locale } from '../i18n';
+import { orderSupportSequence } from '../smartpack/engine';
 
 export interface LoadStep {
   unitId: Id;
@@ -15,7 +16,21 @@ export interface LoadStep {
   compartmentId?: Id;
 }
 
-const STACK_TOL = 0.02;
+/**
+ * Explicit construction order already computed by the shared SmartPack
+ * sequencing (server CSV / local CSV / print preview), keyed by native Plan
+ * and vehicle so 3D replay consumes that exact order instead of re-deriving it.
+ */
+const sharedOrdersByPlan = new WeakMap<Plan, Map<Id, Id[]>>();
+
+export function registerSharedConstructionOrder(plan: Plan, vehicleId: Id, orderedUnitIds: Id[]): void {
+  let byVehicle = sharedOrdersByPlan.get(plan);
+  if (!byVehicle) {
+    byVehicle = new Map<Id, Id[]>();
+    sharedOrdersByPlan.set(plan, byVehicle);
+  }
+  byVehicle.set(vehicleId, orderedUnitIds);
+}
 
 /** Human-readable position of a box inside a vehicle: "front left, floor", "rear centre, layer 2". */
 export function describePosition(v: Vehicle, box: Box, layer: number, locale: Locale = getLocale()): string {
@@ -52,29 +67,22 @@ export function loadingSequence(plan: Plan, vehicleId: Id, locale: Locale = getL
     .filter((u) => !filled.has(u.id))
     .map((u) => ({ u, box: placementBox(plan.placements[u.id], u.spec), layer: 1, weightKg: u.spec.weightKg }));
 
-  // Support-aware construction sequence (parity with SmartPack
-  // `sequencePlacementsBySupport`): a unit rests on another when its bottom sits
-  // at the supporter's top (within STACK_TOL) and their footprints overlap.
-  // Every supporter must be loaded before the units it carries.
-  const n = items.length;
-  const dependents: number[][] = Array.from({ length: n }, () => []);
-  const indegree = new Array<number>(n).fill(0);
-  const supportersByIdx = new Map<number, number[]>();
-  for (let upper = 0; upper < n; upper++) {
-    const it = items[upper];
-    if (it.box.min.z < STACK_TOL) continue;
-    const supporters: number[] = [];
-    for (let lower = 0; lower < n; lower++) {
-      if (lower === upper) continue;
-      const o = items[lower];
-      if (Math.abs(o.box.max.z - it.box.min.z) >= STACK_TOL) continue;
-      if (footprintOverlap(o.box, it.box) <= 0) continue;
-      supporters.push(lower);
-      dependents[lower].push(upper);
-      indegree[upper]++;
-    }
-    if (supporters.length > 0) supportersByIdx.set(upper, supporters);
-  }
+  // Support-aware construction sequence (R5-P0-1): reuse the shared SmartPack
+  // ordering helper so native 3D replay agrees with SmartPack validation,
+  // server CSV, local CSV and print at the exact 20 mm contact tolerance and
+  // 100 mm² minimum overlap area boundaries. Boxes are converted back to
+  // integer millimetres so boundary comparisons match the mm domain exactly.
+  const nodes = items.map((it) => ({
+    id: it.u.id,
+    minXMm: Math.round(it.box.min.x * 1000),
+    maxXMm: Math.round(it.box.max.x * 1000),
+    minYMm: Math.round(it.box.min.y * 1000),
+    maxYMm: Math.round(it.box.max.y * 1000),
+    minZMm: Math.round(it.box.min.z * 1000),
+    maxZMm: Math.round(it.box.max.z * 1000),
+    weightKg: it.weightKg,
+  }));
+  const { order, supporters } = orderSupportSequence(nodes);
 
   // Layer numbers follow the longest supporter chain; compute bottom-up so
   // every supporter's layer is already known.
@@ -82,49 +90,36 @@ export function loadingSequence(plan: Plan, vehicleId: Id, locale: Locale = getL
     (a, b) => items[a].box.min.z - items[b].box.min.z || a - b,
   );
   for (const idx of byHeight) {
-    const sups = supportersByIdx.get(idx);
-    if (sups && sups.length > 0) {
+    const sups = supporters[idx];
+    if (sups.length > 0) {
       items[idx].layer = Math.max(...sups.map((s) => items[s].layer)) + 1;
     }
   }
 
-  // Stable cargo order for items that are ready to load: front-most first,
-  // then bottom-up, then left-to-right, then heavier first (same comparator
-  // as SmartPack's construction sequence).
-  const compareCargoOrder = (a: (typeof items)[number], b: (typeof items)[number]): number =>
-    a.box.min.x - b.box.min.x ||
-    a.box.min.z - b.box.min.z ||
-    a.box.min.y - b.box.min.y ||
-    b.weightKg - a.weightKg;
-
-  const ready: number[] = [];
-  for (let i = 0; i < n; i++) if (indegree[i] === 0) ready.push(i);
-  const ordered: number[] = [];
-  const emitted = new Array<boolean>(n).fill(false);
-  while (ready.length > 0) {
-    let best = 0;
-    for (let k = 1; k < ready.length; k++) {
-      const cmp = compareCargoOrder(items[ready[k]], items[ready[best]]);
-      if (cmp < 0 || (cmp === 0 && ready[k] < ready[best])) best = k;
+  const registered = sharedOrdersByPlan.get(plan)?.get(vehicleId);
+  let finalOrder = order;
+  if (registered && registered.length > 0) {
+    const indexById = new Map(items.map((it, idx) => [it.u.id, idx]));
+    const picked: number[] = [];
+    const seen = new Set<number>();
+    for (const unitId of registered) {
+      const idx = indexById.get(unitId);
+      if (idx === undefined || seen.has(idx)) continue;
+      seen.add(idx);
+      picked.push(idx);
     }
-    const idx = ready.splice(best, 1)[0];
-    emitted[idx] = true;
-    ordered.push(idx);
-    for (const dep of dependents[idx]) {
-      indegree[dep]--;
-      if (indegree[dep] === 0) ready.push(dep);
+    for (const idx of order) {
+      if (!seen.has(idx)) {
+        seen.add(idx);
+        picked.push(idx);
+      }
     }
-  }
-  if (ordered.length < n) {
-    const rest: number[] = [];
-    for (let i = 0; i < n; i++) if (!emitted[i]) rest.push(i);
-    rest.sort((a, b) => compareCargoOrder(items[a], items[b]) || a - b);
-    ordered.push(...rest);
+    finalOrder = picked;
   }
 
   return [
     ...fills,
-    ...ordered.map((idx) => {
+    ...finalOrder.map((idx) => {
       const { u, box, layer } = items[idx];
       return {
         unitId: u.id,

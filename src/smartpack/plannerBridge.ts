@@ -1,8 +1,9 @@
 import { lineIdOfUnit, unitIdOf } from '../domain/geometry';
 import { createVehicle } from '../domain/presets';
 import { defaultSettings } from '../domain/settings';
-import type { CargoLine, Customer, ItemSpec, Orientation, PackagingKind, Placement, Plan, Stop, Vehicle } from '../domain/types';
-import { evaluateContainer, sequencePlacementsWithSteps, type StrategyPolicySnapshot } from './engine';
+import type { CargoLine, Customer, Id, ItemSpec, Orientation, PackagingKind, Placement, Plan, Stop, Vehicle } from '../domain/types';
+import { registerSharedConstructionOrder } from '../sim/sequence';
+import { evaluateContainer, sequencePlacementsBySupport, sequencePlacementsWithSteps, type StrategyPolicySnapshot } from './engine';
 import type {
   BearingLevel,
   ContainerTypeSpec,
@@ -154,8 +155,17 @@ export function smartpackToPlannerPlan(params: {
   }));
 
   const placements: Record<string, Placement> = {};
+  const constructionOrders: Array<{ vehicleId: Id; unitIds: Id[] }> = [];
   for (const c of containers) {
-    for (const p of c.placements) {
+    // Consume the shared support-aware construction order (20 mm contact and
+    // 100 mm² overlap boundaries) instead of re-sorting by raw coordinates, so
+    // 3D replay matches server CSV, local CSV and print preview.
+    const orderedPlacements = sequencePlacementsBySupport(c.placements);
+    constructionOrders.push({
+      vehicleId: c.id,
+      unitIds: orderedPlacements.map((p) => unitIdOf(p.unitId, 0)),
+    });
+    for (const p of orderedPlacements) {
       const uid = unitIdOf(p.unitId, 0);
       placements[uid] = {
         unitId: uid,
@@ -172,7 +182,7 @@ export function smartpackToPlannerPlan(params: {
   }
 
   const baseSettings = defaultSettings();
-  return {
+  const plannerPlan: Plan = {
     version: 1,
     id: plan.id,
     name: `${plan.planNo} · ${plan.orderNos.join('+')}`,
@@ -199,6 +209,10 @@ export function smartpackToPlannerPlan(params: {
       snapGrid: loadingRule.defaultGapMm >= 50 ? 0.05 : 0.025,
     },
   };
+  for (const { vehicleId, unitIds } of constructionOrders) {
+    registerSharedConstructionOrder(plannerPlan, vehicleId, unitIds);
+  }
+  return plannerPlan;
 }
 
 /** Extract updated container placements & removed units back from native cargo-load-planner Plan */

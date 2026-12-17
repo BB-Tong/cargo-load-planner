@@ -388,6 +388,91 @@ function overlapAreaMm2(
   return ox * oy;
 }
 
+/**
+ * Shared support-contact boundaries (mm / mm²). Validation, support-load
+ * computation and construction sequencing all use the same limits so every
+ * entry point agrees on what counts as a supporting pallet.
+ */
+export const SUPPORT_FLOOR_TOL_MM = 15;
+export const SUPPORT_CONTACT_TOL_MM = 20;
+export const SUPPORT_MIN_OVERLAP_MM2 = 100;
+
+export interface SupportOrderNode {
+  id: string;
+  minXMm: number;
+  maxXMm: number;
+  minYMm: number;
+  maxYMm: number;
+  minZMm: number;
+  maxZMm: number;
+  weightKg: number;
+}
+
+/**
+ * Shared support-aware construction order. A node above the floor tolerance
+ * depends on every node whose top is within the contact tolerance (inclusive)
+ * and whose footprint overlaps by more than the minimum area. Supporting
+ * nodes always precede the nodes they carry; ready nodes keep cargo order.
+ */
+export function orderSupportSequence(nodes: SupportOrderNode[]): { order: number[]; supporters: number[][] } {
+  const n = nodes.length;
+  const supporters: number[][] = Array.from({ length: n }, () => []);
+  if (n <= 1) return { order: nodes.map((_, idx) => idx), supporters };
+
+  const dependents: number[][] = Array.from({ length: n }, () => []);
+  const indegree = new Array<number>(n).fill(0);
+  for (let upper = 0; upper < n; upper++) {
+    const p = nodes[upper];
+    if (p.minZMm <= SUPPORT_FLOOR_TOL_MM) continue;
+    for (let lower = 0; lower < n; lower++) {
+      if (lower === upper) continue;
+      const o = nodes[lower];
+      if (o.id === p.id) continue;
+      if (Math.abs(o.maxZMm - p.minZMm) > SUPPORT_CONTACT_TOL_MM) continue;
+      const area = overlapAreaMm2(
+        { minX: p.minXMm, maxX: p.maxXMm, minY: p.minYMm, maxY: p.maxYMm },
+        { minX: o.minXMm, maxX: o.maxXMm, minY: o.minYMm, maxY: o.maxYMm },
+      );
+      if (area <= SUPPORT_MIN_OVERLAP_MM2) continue;
+      supporters[upper].push(lower);
+      dependents[lower].push(upper);
+      indegree[upper]++;
+    }
+  }
+
+  const compareCargoOrder = (a: SupportOrderNode, b: SupportOrderNode): number =>
+    a.minXMm - b.minXMm ||
+    a.minZMm - b.minZMm ||
+    a.minYMm - b.minYMm ||
+    b.weightKg - a.weightKg;
+
+  const ready: number[] = [];
+  for (let i = 0; i < n; i++) if (indegree[i] === 0) ready.push(i);
+  const order: number[] = [];
+  const emitted = new Array<boolean>(n).fill(false);
+  while (ready.length > 0) {
+    let best = 0;
+    for (let k = 1; k < ready.length; k++) {
+      const cmp = compareCargoOrder(nodes[ready[k]], nodes[ready[best]]);
+      if (cmp < 0 || (cmp === 0 && ready[k] < ready[best])) best = k;
+    }
+    const idx = ready.splice(best, 1)[0];
+    emitted[idx] = true;
+    order.push(idx);
+    for (const dep of dependents[idx]) {
+      indegree[dep]--;
+      if (indegree[dep] === 0) ready.push(dep);
+    }
+  }
+  if (order.length < n) {
+    const rest: number[] = [];
+    for (let i = 0; i < n; i++) if (!emitted[i]) rest.push(i);
+    rest.sort((a, b) => compareCargoOrder(nodes[a], nodes[b]) || a - b);
+    order.push(...rest);
+  }
+  return { order, supporters };
+}
+
 /** Load above a pallet's rating tolerated before it counts as overloaded, kg. */
 const LOAD_ON_TOP_EPS_KG = 0.5;
 
@@ -413,15 +498,15 @@ function computePlacementSupportLoads(placements: Placement3D[]): Map<string, nu
     const cached = supportersCache.get(p.unitId);
     if (cached) return cached;
     const out: Array<{ sup: Placement3D; area: number }> = [];
-    if (p.posZMm > 15) {
+    if (p.posZMm > SUPPORT_FLOOR_TOL_MM) {
       for (const o of unique) {
         if (o.unitId === p.unitId) continue;
-        if (Math.abs(o.posZMm + o.sizeZMm - p.posZMm) > 20) continue;
+        if (Math.abs(o.posZMm + o.sizeZMm - p.posZMm) > SUPPORT_CONTACT_TOL_MM) continue;
         const area = overlapAreaMm2(
           { minX: p.posXMm, maxX: p.posXMm + p.sizeXMm, minY: p.posYMm, maxY: p.posYMm + p.sizeYMm },
           { minX: o.posXMm, maxX: o.posXMm + o.sizeXMm, minY: o.posYMm, maxY: o.posYMm + o.sizeYMm },
         );
-        if (area > 100) out.push({ sup: o, area });
+        if (area > SUPPORT_MIN_OVERLAP_MM2) out.push({ sup: o, area });
       }
     }
     supportersCache.set(p.unitId, out);
@@ -445,69 +530,26 @@ function computePlacementSupportLoads(placements: Placement3D[]): Map<string, nu
   return loads;
 }
 
-/** Existing cargo order used when placements are independent (inside -> out, bottom -> up, heavier first). */
-function compareCargoOrder(a: Placement3D, b: Placement3D): number {
-  return (
-    a.posXMm - b.posXMm ||
-    a.posZMm - b.posZMm ||
-    a.posYMm - b.posYMm ||
-    b.grossWeightKg - a.grossWeightKg
-  );
-}
-
 /**
  * Order placements for physical loading (construction sequence).
- * Every supporting placement precedes each placement it supports (same support semantics as
- * `validateUnitMove` / `computePlacementSupportLoads`). Among placements ready to load, keep the
- * existing cargo order so independent pallets retain their original sequence.
+ * Every supporting placement precedes each placement it supports (same support
+ * semantics as `validateUnitMove` / `computePlacementSupportLoads`, including
+ * the 20 mm contact tolerance and 100 mm² minimum overlap area). Among
+ * placements ready to load, keep the existing cargo order so independent
+ * pallets retain their original sequence.
  */
 export function sequencePlacementsBySupport(placements: Placement3D[]): Placement3D[] {
-  const n = placements.length;
-  if (n <= 1) return [...placements];
-  const dependents: number[][] = Array.from({ length: n }, () => []);
-  const indegree = new Array<number>(n).fill(0);
-  for (let upper = 0; upper < n; upper++) {
-    const p = placements[upper];
-    if (p.posZMm <= 15) continue;
-    for (let lower = 0; lower < n; lower++) {
-      if (lower === upper) continue;
-      const o = placements[lower];
-      if (o.unitId === p.unitId) continue;
-      if (Math.abs(o.posZMm + o.sizeZMm - p.posZMm) > 20) continue;
-      const area = overlapAreaMm2(
-        { minX: p.posXMm, maxX: p.posXMm + p.sizeXMm, minY: p.posYMm, maxY: p.posYMm + p.sizeYMm },
-        { minX: o.posXMm, maxX: o.posXMm + o.sizeXMm, minY: o.posYMm, maxY: o.posYMm + o.sizeYMm },
-      );
-      if (area <= 100) continue;
-      dependents[lower].push(upper);
-      indegree[upper]++;
-    }
-  }
-  const ready: number[] = [];
-  for (let i = 0; i < n; i++) if (indegree[i] === 0) ready.push(i);
-  const ordered: Placement3D[] = [];
-  const emitted = new Array<boolean>(n).fill(false);
-  while (ready.length > 0) {
-    let best = 0;
-    for (let k = 1; k < ready.length; k++) {
-      const cmp = compareCargoOrder(placements[ready[k]], placements[ready[best]]);
-      if (cmp < 0 || (cmp === 0 && ready[k] < ready[best])) best = k;
-    }
-    const idx = ready.splice(best, 1)[0];
-    emitted[idx] = true;
-    ordered.push(placements[idx]);
-    for (const dep of dependents[idx]) {
-      indegree[dep]--;
-      if (indegree[dep] === 0) ready.push(dep);
-    }
-  }
-  if (ordered.length < n) {
-    const rest: number[] = [];
-    for (let i = 0; i < n; i++) if (!emitted[i]) rest.push(i);
-    rest.sort((a, b) => compareCargoOrder(placements[a], placements[b]) || a - b);
-    for (const i of rest) ordered.push(placements[i]);
-  }
-  return ordered;
+  const nodes: SupportOrderNode[] = placements.map((p) => ({
+    id: p.unitId,
+    minXMm: p.posXMm,
+    maxXMm: p.posXMm + p.sizeXMm,
+    minYMm: p.posYMm,
+    maxYMm: p.posYMm + p.sizeYMm,
+    minZMm: p.posZMm,
+    maxZMm: p.posZMm + p.sizeZMm,
+    weightKg: p.grossWeightKg,
+  }));
+  return orderSupportSequence(nodes).order.map((idx) => placements[idx]);
 }
 
 /**
@@ -570,12 +612,12 @@ export function validateUnitMove(
     reasons.push('方案策略禁止跨订单拼柜');
   }
 
-  if (candidate.posZMm > 15) {
+  if (candidate.posZMm > SUPPORT_FLOOR_TOL_MM) {
     if (candidate.bearingLevel === 'A') {
       reasons.push('承重等级 A（只能放底），严禁叠放在其他货物上方');
     }
     const supporters = others.filter(
-      (o) => o.unitId !== candidate.unitId && Math.abs(o.posZMm + o.sizeZMm - candidate.posZMm) <= 20,
+      (o) => o.unitId !== candidate.unitId && Math.abs(o.posZMm + o.sizeZMm - candidate.posZMm) <= SUPPORT_CONTACT_TOL_MM,
     );
     const areaSelf = candidate.sizeXMm * candidate.sizeYMm;
     let supportedArea = 0;
@@ -585,7 +627,7 @@ export function validateUnitMove(
         { minX: candidate.posXMm, maxX: candidate.posXMm + candidate.sizeXMm, minY: candidate.posYMm, maxY: candidate.posYMm + candidate.sizeYMm },
         { minX: sup.posXMm, maxX: sup.posXMm + sup.sizeXMm, minY: sup.posYMm, maxY: sup.posYMm + sup.sizeYMm },
       );
-      if (ov > 100) {
+      if (ov > SUPPORT_MIN_OVERLAP_MM2) {
         supportedArea += ov;
         validSupporters.push(sup);
       }
