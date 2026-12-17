@@ -82,18 +82,13 @@ export function loadingSequence(plan: Plan, vehicleId: Id, locale: Locale = getL
     maxZMm: Math.round(it.box.max.z * 1000),
     weightKg: it.weightKg,
   }));
-  const { order, supporters } = orderSupportSequence(nodes);
+  const { order, layers } = orderSupportSequence(nodes);
 
-  // Layer numbers follow the longest supporter chain; compute bottom-up so
-  // every supporter's layer is already known.
-  const byHeight = items.map((_, idx) => idx).sort(
-    (a, b) => items[a].box.min.z - items[b].box.min.z || a - b,
-  );
-  for (const idx of byHeight) {
-    const sups = supporters[idx];
-    if (sups.length > 0) {
-      items[idx].layer = Math.max(...sups.map((s) => items[s].layer)) + 1;
-    }
+  // Layer numbers come from the same shared support graph as the step order
+  // (1 + longest supporter chain depth), so 3D replay matches the server CSV,
+  // local CSV and print preview for tall base pallets and multi-tier stacks.
+  for (let idx = 0; idx < items.length; idx++) {
+    items[idx].layer = layers[idx];
   }
 
   const registered = sharedOrdersByPlan.get(plan)?.get(vehicleId);

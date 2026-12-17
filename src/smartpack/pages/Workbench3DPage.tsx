@@ -64,9 +64,10 @@ export function selectMatchedWorkbenchDraft(params: {
 }
 
 /**
- * Ordered placements for the print preview / step list (R4-P0-2). Uses the
- * same support-aware construction sequence as the server and local CSV so a
- * supporting pallet is never printed after the pallet it carries.
+ * Ordered placements for the print preview / step list (R4-P0-2, R6-P0-2).
+ * Uses the same support-aware construction sequence and support-chain layer
+ * numbers as the server and local CSV so a supporting pallet is never printed
+ * after the pallet it carries and every entry shows the same layer.
  */
 export function sequencedContainerPlacements(
   placements: SolvedContainer['placements'],

@@ -611,15 +611,22 @@ export interface SupportOrderNode {
 }
 
 /**
- * Shared support-aware construction order. A node above the floor tolerance
- * depends on every node whose top is within the contact tolerance (inclusive)
- * and whose footprint overlaps by more than the minimum area. Supporting
- * nodes always precede the nodes they carry; ready nodes keep cargo order.
+ * Shared support-aware construction order and layer heights. A node above the
+ * floor tolerance depends on every node whose top is within the contact
+ * tolerance (inclusive) and whose footprint overlaps by more than the minimum
+ * area. Supporting nodes always precede the nodes they carry; ready nodes keep
+ * cargo order. Each node's `layer` is 1 + the longest supporter chain depth in
+ * the same graph, so step order and layer numbers can never diverge.
  */
-export function orderSupportSequence(nodes: SupportOrderNode[]): { order: number[]; supporters: number[][] } {
+export function orderSupportSequence(nodes: SupportOrderNode[]): {
+  order: number[];
+  supporters: number[][];
+  layers: number[];
+} {
   const n = nodes.length;
   const supporters: number[][] = Array.from({ length: n }, () => []);
-  if (n <= 1) return { order: nodes.map((_, idx) => idx), supporters };
+  const layers = new Array<number>(n).fill(1);
+  if (n <= 1) return { order: nodes.map((_, idx) => idx), supporters, layers };
 
   const dependents: number[][] = Array.from({ length: n }, () => []);
   const indegree = new Array<number>(n).fill(0);
@@ -672,7 +679,24 @@ export function orderSupportSequence(nodes: SupportOrderNode[]): { order: number
     rest.sort((a, b) => compareCargoOrder(nodes[a], nodes[b]) || a - b);
     order.push(...rest);
   }
-  return { order, supporters };
+
+  // Longest supporter chain depth from the same support graph; iterate to a
+  // fixed point so layer numbers do not depend on processing order.
+  for (let iteration = 0; iteration < n; iteration++) {
+    let changed = false;
+    for (let idx = 0; idx < n; idx++) {
+      let nextLayer = 1;
+      for (const sup of supporters[idx]) {
+        if (layers[sup] + 1 > nextLayer) nextLayer = layers[sup] + 1;
+      }
+      if (nextLayer > layers[idx]) {
+        layers[idx] = nextLayer;
+        changed = true;
+      }
+    }
+    if (!changed) break;
+  }
+  return { order, supporters, layers };
 }
 
 /** Load above a pallet's rating tolerated before it counts as overloaded, kg. */
@@ -732,16 +756,8 @@ function computePlacementSupportLoads(placements: Placement3D[]): Map<string, nu
   return loads;
 }
 
-/**
- * Order placements for physical loading (construction sequence).
- * Every supporting placement precedes each placement it supports (same support
- * semantics as `validateUnitMove` / `computePlacementSupportLoads`, including
- * the 20 mm contact tolerance and 100 mm² minimum overlap area). Among
- * placements ready to load, keep the existing cargo order so independent
- * pallets retain their original sequence.
- */
-export function sequencePlacementsBySupport(placements: Placement3D[]): Placement3D[] {
-  const nodes: SupportOrderNode[] = placements.map((p) => ({
+function placementSupportNodes(placements: Placement3D[]): SupportOrderNode[] {
+  return placements.map((p) => ({
     id: p.unitId,
     minXMm: p.posXMm,
     maxXMm: p.posXMm + p.sizeXMm,
@@ -751,16 +767,32 @@ export function sequencePlacementsBySupport(placements: Placement3D[]): Placemen
     maxZMm: p.posZMm + p.sizeZMm,
     weightKg: p.grossWeightKg,
   }));
-  return orderSupportSequence(nodes).order.map((idx) => placements[idx]);
+}
+
+/**
+ * Order placements for physical loading (construction sequence).
+ * Every supporting placement precedes each placement it supports (same support
+ * semantics as `validateUnitMove` / `computePlacementSupportLoads`, including
+ * the 20 mm contact tolerance and 100 mm² minimum overlap area). Among
+ * placements ready to load, keep the existing cargo order so independent
+ * pallets retain their original sequence.
+ */
+export function sequencePlacementsBySupport(placements: Placement3D[]): Placement3D[] {
+  return orderSupportSequence(placementSupportNodes(placements)).order.map((idx) => placements[idx]);
 }
 
 /**
  * Sequence placements by support dependency and number them sequentially.
- * Shared by the browser draft bridge, local step CSV, print preview and any
- * one-off output so every entry point presents the same construction order.
+ * Both `loadStepNo` and `layerNo` come from the same shared support graph so
+ * server CSV, local CSV, print preview, draft bridge and 3D replay agree.
  */
 export function sequencePlacementsWithSteps(placements: Placement3D[]): Placement3D[] {
-  return sequencePlacementsBySupport(placements).map((p, idx) => ({ ...p, loadStepNo: idx + 1 }));
+  const { order, layers } = orderSupportSequence(placementSupportNodes(placements));
+  return order.map((idx, stepIdx) => ({
+    ...placements[idx],
+    loadStepNo: stepIdx + 1,
+    layerNo: layers[idx],
+  }));
 }
 
 /** Real-time hard constraint validation for 3D drag / manual editing */
@@ -1461,10 +1493,8 @@ export function packUnitsIntoSingleContainer(
   }
 
   // Step 9: Assign physical loading sequence (supporters before supported, then inside -> out, bottom -> up, heavy -> light)
-  const sequenced = sequencePlacementsBySupport(balancedPlaced);
-  sequenced.forEach((p, idx) => {
-    p.loadStepNo = idx + 1;
-    p.layerNo = p.posZMm < 20 ? 1 : p.posZMm < 1150 ? 2 : 3;
+  const sequenced = sequencePlacementsWithSteps(balancedPlaced);
+  sequenced.forEach((p) => {
     if (p.isHazmat) p.braceNote = '危险品靠门区隔离，严禁上方压货';
   });
 

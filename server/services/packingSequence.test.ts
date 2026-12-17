@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { buildContainerStepsCsv } from '../../src/smartpack/engine';
+import { buildContainerStepsCsv, sequencePlacementsWithSteps } from '../../src/smartpack/engine';
 import {
   DEFAULT_STRATEGY,
   SEED_CONTAINERS,
@@ -32,6 +32,7 @@ function makeUnit(
   bearingLevel: BearingLevel,
   grossWeightKg: number,
   maxLoadOnTopKg?: number,
+  overrides: Partial<LoadingUnit> = {},
 ): LoadingUnit {
   return {
     id,
@@ -53,7 +54,24 @@ function makeUnit(
     isHazmat: false,
     isIrregular: false,
     planStatus: 'UNPLANNED',
+    ...overrides,
   };
+}
+
+function csvRows(content: string): string[][] {
+  return content
+    .replace(/^﻿/, '')
+    .split('\n')
+    .slice(4)
+    .filter((line) => /^\d+,/.test(line))
+    .map((line) => line.split(','));
+}
+
+function csvLayers(rows: string[][]): number[] {
+  return rows.map((cols) => {
+    const match = /(\d+)/.exec(cols[11] ?? '');
+    return match ? Number(match[1]) : Number.NaN;
+  });
 }
 
 describe('server draft revalidation support-aware construction order (R3-P0-5b)', () => {
@@ -232,5 +250,72 @@ describe('server draft revalidation support-aware construction order (R3-P0-5b)'
       'PLT-upper2',
     ]);
     expect(rows.map((line) => line.split(',')[0])).toEqual(['1', '2', '3']);
+  });
+
+  it('uses support-chain depth instead of bottom-height bands for a 1,300 mm tall base pallet across server revalidation, CSV and print sequence (R6-P0-2)', () => {
+    const lower = makeUnit('tall-lower', 'A', 300, 2000, { heightMm: 1300 });
+    const upper = makeUnit('tall-upper', 'B', 500, 0, { heightMm: 800 });
+    const result = revalidateDraftContainers({
+      draftContainers: [
+        {
+          id: 'ctn-tall-base',
+          containerCode: '20GP',
+          placements: [
+            { unitId: upper.id, posXMm: 0, posYMm: 0, posZMm: 1300 },
+            { unitId: lower.id, posXMm: 0, posYMm: 0, posZMm: 0 },
+          ],
+        },
+      ],
+      planUnitIds: [lower.id, upper.id],
+      units: [lower, upper],
+      containerSpecs: SEED_CONTAINERS,
+      rule: SEED_LOADING_RULE,
+      repack: SEED_REPACK_CONFIG,
+      strategySnapshot: DEFAULT_STRATEGY,
+    });
+
+    const placements = result.containers[0].placements;
+    expect(placements.map((p) => p.unitId)).toEqual(['tall-lower', 'tall-upper']);
+    expect(placements.map((p) => p.loadStepNo)).toEqual([1, 2]);
+    expect(placements.map((p) => p.layerNo)).toEqual([1, 2]);
+    expect(sequencePlacementsWithSteps(placements).map((p) => p.layerNo)).toEqual([1, 2]);
+
+    const rows = csvRows(buildContainerStepsCsv(result.containers[0], [order.orderNo]).content);
+    expect(rows.map((cols) => cols[2])).toEqual(['PLT-tall-lower', 'PLT-tall-upper']);
+    expect(csvLayers(rows)).toEqual([1, 2]);
+  });
+
+  it('numbers a three-tier stack of 400 mm pallets as layers 1/2/3 across server revalidation, CSV and print sequence (R6-P0-2)', () => {
+    const base = makeUnit('tier-base', 'A', 300, 2000, { heightMm: 400 });
+    const mid = makeUnit('tier-mid', 'B', 300, 2000, { heightMm: 400 });
+    const top = makeUnit('tier-top', 'C', 300, 0, { heightMm: 400 });
+    const result = revalidateDraftContainers({
+      draftContainers: [
+        {
+          id: 'ctn-low-tiers',
+          containerCode: '20GP',
+          placements: [
+            { unitId: top.id, posXMm: 0, posYMm: 0, posZMm: 800 },
+            { unitId: mid.id, posXMm: 0, posYMm: 0, posZMm: 400 },
+            { unitId: base.id, posXMm: 0, posYMm: 0, posZMm: 0 },
+          ],
+        },
+      ],
+      planUnitIds: [base.id, mid.id, top.id],
+      units: [base, mid, top],
+      containerSpecs: SEED_CONTAINERS,
+      rule: SEED_LOADING_RULE,
+      repack: SEED_REPACK_CONFIG,
+      strategySnapshot: DEFAULT_STRATEGY,
+    });
+
+    const placements = result.containers[0].placements;
+    expect(placements.map((p) => p.unitId)).toEqual(['tier-base', 'tier-mid', 'tier-top']);
+    expect(placements.map((p) => p.layerNo)).toEqual([1, 2, 3]);
+    expect(sequencePlacementsWithSteps(placements).map((p) => p.layerNo)).toEqual([1, 2, 3]);
+
+    const rows = csvRows(buildContainerStepsCsv(result.containers[0], [order.orderNo]).content);
+    expect(rows.map((cols) => cols[2])).toEqual(['PLT-tier-base', 'PLT-tier-mid', 'PLT-tier-top']);
+    expect(csvLayers(rows)).toEqual([1, 2, 3]);
   });
 });

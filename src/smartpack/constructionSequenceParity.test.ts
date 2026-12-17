@@ -147,6 +147,7 @@ interface Scenario {
   units: LoadingUnit[];
   placements: Placement3D[];
   expectedUnitIds: string[];
+  expectedLayers: number[];
 }
 
 function cantileverScenario(): Scenario {
@@ -161,6 +162,7 @@ function cantileverScenario(): Scenario {
       makePlacement(lower, { x: 2000, y: 0, z: 0 }),
     ],
     expectedUnitIds: ['lower', 'upper'],
+    expectedLayers: [1, 2],
   };
 }
 
@@ -184,6 +186,7 @@ function doubleSupportScenario(): Scenario {
       makePlacement(supportA, { x: 0, y: 0, z: 0 }),
     ],
     expectedUnitIds: ['support-a', 'support-b', 'upper'],
+    expectedLayers: [1, 1, 2],
   };
 }
 
@@ -203,6 +206,7 @@ function gap20Scenario(): Scenario {
       makePlacement(lower, { x: 2000, y: 0, z: 0 }),
     ],
     expectedUnitIds: ['gap-lower', 'gap-upper'],
+    expectedLayers: [1, 2],
   };
 }
 
@@ -228,6 +232,69 @@ function overlapBoundaryScenario(overlapMm: number): Scenario {
       overlapMm > 100
         ? ['support-a', 'support-b', 'upper']
         : ['support-a', 'upper', 'support-b'],
+    expectedLayers:
+      overlapMm > 100 ? [1, 1, 2] : [1, 2, 1],
+  };
+}
+
+function tallBasePalletScenario(): Scenario {
+  // R6-P0-2: a 1,300 mm tall floor pallet supports an upper pallet at Z=1300.
+  // The old 20/1150 mm height bands reported layer 3; support-chain depth is 2.
+  const lower = makeUnit('tall-lower', {
+    heightMm: 1300,
+    bearingLevel: 'A',
+    maxLoadOnTopKg: 2000,
+    grossWeightKg: 300,
+  });
+  const upper = makeUnit('tall-upper', {
+    heightMm: 800,
+    bearingLevel: 'B',
+    maxLoadOnTopKg: 0,
+    grossWeightKg: 500,
+  });
+  return {
+    name: 'tall (1,300 mm) base pallet supporting one upper pallet',
+    units: [lower, upper],
+    placements: [
+      makePlacement(upper, { x: 0, y: 0, z: 1300 }),
+      makePlacement(lower, { x: 0, y: 0, z: 0 }),
+    ],
+    expectedUnitIds: ['tall-lower', 'tall-upper'],
+    expectedLayers: [1, 2],
+  };
+}
+
+function lowMultiTierScenario(): Scenario {
+  // R6-P0-2: three 400 mm tall pallets stacked at Z=0/400/800 -> layers 1/2/3.
+  // The old 20/1150 mm height bands collapsed the third tier into layer 2.
+  const base = makeUnit('tier-base', {
+    heightMm: 400,
+    bearingLevel: 'A',
+    maxLoadOnTopKg: 2000,
+    grossWeightKg: 300,
+  });
+  const mid = makeUnit('tier-mid', {
+    heightMm: 400,
+    bearingLevel: 'B',
+    maxLoadOnTopKg: 2000,
+    grossWeightKg: 300,
+  });
+  const top = makeUnit('tier-top', {
+    heightMm: 400,
+    bearingLevel: 'C',
+    maxLoadOnTopKg: 0,
+    grossWeightKg: 300,
+  });
+  return {
+    name: 'low pallets stacked in three tiers',
+    units: [base, mid, top],
+    placements: [
+      makePlacement(top, { x: 0, y: 0, z: 800 }),
+      makePlacement(mid, { x: 0, y: 0, z: 400 }),
+      makePlacement(base, { x: 0, y: 0, z: 0 }),
+    ],
+    expectedUnitIds: ['tier-base', 'tier-mid', 'tier-top'],
+    expectedLayers: [1, 2, 3],
   };
 }
 
@@ -237,7 +304,16 @@ const SCENARIOS = [
   gap20Scenario(),
   overlapBoundaryScenario(101),
   overlapBoundaryScenario(100),
+  tallBasePalletScenario(),
+  lowMultiTierScenario(),
 ];
+
+function csvLayerNumbers(rows: string[][]): number[] {
+  return rows.map((row) => {
+    const match = /(\d+)/.exec(row[11] ?? '');
+    return match ? Number(match[1]) : Number.NaN;
+  });
+}
 
 describe('cross-entry construction sequence parity (R4-P0-2)', () => {
   for (const scenario of SCENARIOS) {
@@ -246,6 +322,7 @@ describe('cross-entry construction sequence parity (R4-P0-2)', () => {
       const sequenced = sequencePlacementsWithSteps(scenario.placements);
       expect(sequenced.map((p) => p.unitId)).toEqual(scenario.expectedUnitIds);
       expect(sequenced.map((p) => p.loadStepNo)).toEqual(scenario.expectedUnitIds.map((_, idx) => idx + 1));
+      expect(sequenced.map((p) => p.layerNo)).toEqual(scenario.expectedLayers);
 
       const localCsv = buildContainerStepsCsv(makeContainer(scenario.placements), [ORDER_NO]);
       const localRows = csvPlacementRows(localCsv.content);
@@ -255,6 +332,7 @@ describe('cross-entry construction sequence parity (R4-P0-2)', () => {
       expect(localRows.map((row) => row[0])).toEqual(
         scenario.expectedUnitIds.map((_, idx) => String(idx + 1)),
       );
+      expect(csvLayerNumbers(localRows)).toEqual(scenario.expectedLayers);
 
       // Print preview / step list ordering helper used by Workbench3DPage.
       const printPlacements = sequencedContainerPlacements(scenario.placements);
@@ -262,6 +340,7 @@ describe('cross-entry construction sequence parity (R4-P0-2)', () => {
       expect(printPlacements.map((p) => p.loadStepNo)).toEqual(
         scenario.expectedUnitIds.map((_, idx) => idx + 1),
       );
+      expect(printPlacements.map((p) => p.layerNo)).toEqual(scenario.expectedLayers);
 
       // Draft bridge round-trip: smartpack -> planner -> extract draft must not re-sort by raw X.
       const container = makeContainer(scenario.placements);
@@ -287,16 +366,19 @@ describe('cross-entry construction sequence parity (R4-P0-2)', () => {
       expect(bridgePlacements.map((p) => p.loadStepNo)).toEqual(
         scenario.expectedUnitIds.map((_, idx) => idx + 1),
       );
+      expect(bridgePlacements.map((p) => p.layerNo)).toEqual(scenario.expectedLayers);
       const bridgeCsv = buildContainerStepsCsv(extracted.containers[0], [ORDER_NO]);
       expect(csvPlacementRows(bridgeCsv.content).map((row) => row[2])).toEqual(
         scenario.expectedUnitIds.map((id) => `PLT-${id}`),
       );
+      expect(csvLayerNumbers(csvPlacementRows(bridgeCsv.content))).toEqual(scenario.expectedLayers);
 
       // Native 3D replay uses the same planner plan but its own support-aware sequence.
       const steps = loadingSequence(plannerPlan, container.id, 'zh');
       expect(steps.map((step) => step.unitId)).toEqual(
         scenario.expectedUnitIds.map((id) => `${id}#0`),
       );
+      expect(steps.map((step) => step.layer)).toEqual(scenario.expectedLayers);
       expect(steps.every((step) => step.position.length > 0)).toBe(true);
     });
   }
