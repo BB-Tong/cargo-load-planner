@@ -404,6 +404,22 @@ function createPlansTestPool(users: MockUser[]) {
       const rows = plans.filter((p) => p.id === values[0]);
       return { rows: rows as T[], rowCount: rows.length };
     }
+    if (q.startsWith('UPDATE loading_plans SET strategy_snapshot_json = $1::jsonb, containers_json = $2::jsonb')) {
+      const p = plans.find((x) => x.id === values[11] && x.version === values[13]);
+      if (!p) return { rows: [], rowCount: 0 };
+      p.strategy_snapshot_json = JSON.parse(String(values[0]));
+      p.containers_json = JSON.parse(String(values[1]));
+      p.total_containers = values[2];
+      p.total_teu = values[3];
+      p.weighted_load_pct = values[4];
+      p.min_ctn_load_pct = values[5];
+      p.total_cargo_kg = values[6];
+      p.unplaced_count = values[7];
+      p.unplaced_unit_ids = values[8];
+      p.current_version_no = values[9];
+      p.version = Number(p.version) + 1;
+      return { rows: [p] as T[], rowCount: 1 };
+    }
     if (q.startsWith('UPDATE loading_plans SET containers_json = $1::jsonb, total_containers = $2')) {
       const p = plans.find((x) => x.id === values[10] && x.version === values[12]);
       if (!p) return { rows: [], rowCount: 0 };
@@ -4376,6 +4392,174 @@ describe('plans solver worker, 3D revalidation, versioning, rollback & RBAC', ()
         expect(partialCsv.statusCode).toBe(200);
         expect(partialCsv.payload).toContain('SmartPack 装柜作业指导书');
       }
+    } finally {
+      await app.close();
+    }
+  }, 20_000);
+
+  it('blocks legacy selected records without operationalSnapshot and supports explicit selection revalidation (R7-P0-3)', async () => {
+    const env = loadEnv({ NODE_ENV: 'test' });
+    const { pool, plans, units, containerSpecs, readyOrder, versions } = createPlansTestPool(users);
+    const app = await buildApp({
+      env,
+      pool,
+      logger: false,
+      packingRunner: createWorkerPackingRunner(),
+    });
+    try {
+      const plannerToken = await signAccessToken(
+        { sub: plannerId, orgId, role: 'LOAD_PLANNER', username: 'planner_aion' },
+        env.JWT_SECRET,
+      );
+      const headers = { authorization: `Bearer ${plannerToken}` };
+
+      const tallUnit = units.find((u) => u.order_id === readyOrder.id)!;
+      tallUnit.height_mm = 1300;
+      const tallUnitId = tallUnit.id;
+
+      const solveRes = await app.inject({
+        method: 'POST',
+        url: '/api/v1/plans/solve',
+        headers,
+        payload: { orderIds: [readyOrder.id], strategy: DEFAULT_STRATEGY },
+      });
+      expect(solveRes.statusCode).toBe(201);
+      const solvedPlans = solveRes.json().plans as LoadingPlanCandidate[];
+      const selectable =
+        solvedPlans.find(
+          (p) =>
+            p.unplacedCount === 0 &&
+            p.containers.some((c) => c.placements.some((pl) => pl.unitId === tallUnitId)),
+        )!;
+      expect(selectable).toBeDefined();
+      const selectRes = await app.inject({
+        method: 'POST',
+        url: `/api/v1/plans/${selectable.id}/select`,
+        headers,
+        payload: { expectedVersion: selectable.version },
+      });
+      expect(selectRes.statusCode).toBe(200);
+      const selectedPlan = selectRes.json().plan as LoadingPlanCandidate;
+      const tallContainer = selectedPlan.containers.find((c) =>
+        c.placements.some((pl) => pl.unitId === tallUnitId),
+      )!;
+      expect(tallContainer.placements.find((pl) => pl.unitId === tallUnitId)?.sizeZMm).toBe(1300);
+
+      // Simulate a legacy selected record persisted before operationalSnapshot existed.
+      const storedSelected = plans.find((p) => p.id === selectedPlan.id)!;
+      const legacySnapshot = { ...(storedSelected.strategy_snapshot_json as Record<string, unknown>) };
+      delete legacySnapshot.operationalSnapshot;
+      storedSelected.strategy_snapshot_json = legacySnapshot;
+      const legacyVersion = Number(storedSelected.version);
+
+      const qualificationUrl = (planId: string, containerId: string, version: number) =>
+        `/api/v1/plans/${planId}/containers/${encodeURIComponent(containerId)}/job-output-qualification?version=${version}`;
+      const csvUrl = (planId: string, containerId: string) =>
+        `/api/v1/plans/${planId}/containers/${encodeURIComponent(containerId)}/steps.csv`;
+
+      // Even with the original door height, legacy records must not silently fall back to
+      // current master data: both CSV and print eligibility return the same explicit blocker.
+      const legacyCsv = await app.inject({
+        method: 'GET',
+        url: csvUrl(selectedPlan.id, tallContainer.id),
+        headers,
+      });
+      expect(legacyCsv.statusCode).toBe(409);
+      expect(legacyCsv.json().error.code).toBe('SELECTION_SNAPSHOT_MISSING');
+      const legacyEligibilityRes = await app.inject({
+        method: 'GET',
+        url: qualificationUrl(selectedPlan.id, tallContainer.id, legacyVersion),
+        headers,
+      });
+      expect(legacyEligibilityRes.statusCode).toBe(200);
+      const legacyEligibility = legacyEligibilityRes.json().eligibility;
+      expect(legacyEligibility.eligible).toBe(false);
+      expect(legacyEligibility.operationalSelected).toBe(true);
+      expect(legacyEligibility.blockers[0].code).toBe('SELECTION_SNAPSHOT_MISSING');
+      expect(legacyEligibility.blockers[0].message).toBe(legacyCsv.json().error.message);
+
+      // Lower the same-code door height below the pallet height: revalidation cannot pass.
+      const originalDoorHeightMm = containerSpecs.find((s) => s.code === tallContainer.containerCode)!.doorHeightMm;
+      for (const container of selectedPlan.containers) {
+        const spec = containerSpecs.find((s) => s.code === container.containerCode)!;
+        spec.doorHeightMm = 1200;
+      }
+      const conflictRes = await app.inject({
+        method: 'POST',
+        url: `/api/v1/plans/${selectedPlan.id}/revalidate-selection`,
+        headers,
+        payload: { expectedVersion: legacyVersion + 5 },
+      });
+      expect(conflictRes.statusCode).toBe(409);
+      expect(conflictRes.json().error.code).toBe('OPTIMISTIC_LOCK_CONFLICT');
+
+      const failedRevalidate = await app.inject({
+        method: 'POST',
+        url: `/api/v1/plans/${selectedPlan.id}/revalidate-selection`,
+        headers,
+        payload: { expectedVersion: legacyVersion },
+      });
+      expect(failedRevalidate.statusCode).toBe(422);
+      expect(['PHYSICAL_VALIDATION_FAILED', 'HARD_CONSTRAINT_FAILED']).toContain(
+        failedRevalidate.json().error.code,
+      );
+      expect(Number(storedSelected.version)).toBe(legacyVersion);
+      expect(storedSelected.plan_status).toBe('SELECTED');
+      expect(
+        (storedSelected.strategy_snapshot_json as Record<string, unknown>).operationalSnapshot,
+      ).toBeUndefined();
+
+      // Restore the master spec: explicit selection revalidation freezes a verifiable snapshot.
+      const restoredSpec = containerSpecs.find((s) => s.code === tallContainer.containerCode)!;
+      restoredSpec.doorHeightMm = originalDoorHeightMm;
+      const versionsBefore = versions.filter((v) => v.plan_id === selectedPlan.id).length;
+      const revalidateRes = await app.inject({
+        method: 'POST',
+        url: `/api/v1/plans/${selectedPlan.id}/revalidate-selection`,
+        headers,
+        payload: { expectedVersion: legacyVersion },
+      });
+      expect(revalidateRes.statusCode).toBe(200);
+      const revalidated = revalidateRes.json().plan as LoadingPlanCandidate;
+      expect(revalidated.planStatus).toBe('SELECTED');
+      expect(revalidated.version).toBe(legacyVersion + 1);
+      const revalidatedFrozen = (
+        revalidated.strategySnapshot as unknown as Record<string, unknown>
+      ).operationalSnapshot as
+        | { containerSpecs?: Array<{ code: string; doorHeightMm: number }>; units?: unknown[] }
+        | undefined;
+      expect(revalidatedFrozen?.containerSpecs?.find((s) => s.code === tallContainer.containerCode)?.doorHeightMm).toBe(
+        originalDoorHeightMm,
+      );
+      expect(revalidatedFrozen?.units?.length).toBeGreaterThan(0);
+      expect(
+        revalidated.containers
+          .find((c) => c.id === tallContainer.id)!
+          .placements.find((pl) => pl.unitId === tallUnitId)?.sizeZMm,
+      ).toBe(1300);
+      expect(Number(storedSelected.version)).toBe(legacyVersion + 1);
+      expect(
+        (storedSelected.strategy_snapshot_json as Record<string, unknown>).operationalSnapshot,
+      ).toBeDefined();
+      expect(versions.filter((v) => v.plan_id === selectedPlan.id).length).toBe(versionsBefore + 1);
+
+      // Lower the door again after freezing: the frozen snapshot keeps formal output working.
+      restoredSpec.doorHeightMm = 1200;
+      const postFreezeCsv = await app.inject({
+        method: 'GET',
+        url: csvUrl(selectedPlan.id, tallContainer.id),
+        headers,
+      });
+      expect(postFreezeCsv.statusCode).toBe(200);
+      expect(postFreezeCsv.payload).toContain('SmartPack 装柜作业指导书');
+      const postFreezeEligibilityRes = await app.inject({
+        method: 'GET',
+        url: qualificationUrl(selectedPlan.id, tallContainer.id, legacyVersion + 1),
+        headers,
+      });
+      expect(postFreezeEligibilityRes.statusCode).toBe(200);
+      expect(postFreezeEligibilityRes.json().eligibility.eligible).toBe(true);
+      restoredSpec.doorHeightMm = originalDoorHeightMm;
     } finally {
       await app.close();
     }

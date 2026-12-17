@@ -11,7 +11,7 @@ import { SimulationPanel } from '../../ui/shell/SimulationPanel';
 import { useLoadSimulation } from '../../ui/shell/navigation';
 import { reevaluateContainersWithOceanRules, validateUnitMove } from '../engine';
 import { getEffectiveOperationalContainers } from '../operationalContainers';
-import { extractDraftFromPlannerPlan, smartpackToPlannerPlan } from '../plannerBridge';
+import { extractDraftFromPlannerPlan, resolvePlanPlanningInputs, smartpackToPlannerPlan } from '../plannerBridge';
 import { useSmartPackStore } from '../store';
 import type {
   ContainerTypeSpec,
@@ -180,18 +180,55 @@ export function SmartPackViewport({
     Boolean(hydrated && activeScopeKey && hydratedScopeKey === activeScopeKey) &&
     areContainersMatchedToPlan(plan.id, effectiveContainers, editorDraft?.planId ?? null);
 
+  // R7-P0-3: selected operational plans must replay with the same frozen container specs
+  // and pallet dimensions as print / step CSV; candidates keep the live master inputs.
+  const resolvedInputs = useMemo(
+    () =>
+      resolvePlanPlanningInputs({
+        plan,
+        containers: effectiveContainers,
+        containerSpecs,
+        allUnits: units,
+        loadingRule,
+        repackConfig,
+      }),
+    [plan, effectiveContainers, containerSpecs, units, loadingRule, repackConfig],
+  );
+
   // Signature of SmartPack state pushed into native store
   const sourceSignature = useMemo(
     () =>
       JSON.stringify({
         planId: plan.id,
+        planStatus: plan.planStatus,
+        planVersion: plan.version ?? null,
+        frozenInput: resolvedInputs.frozen
+          ? resolvedInputs.operationalSnapshot
+            ? 'snapshot'
+            : 'legacy-synthesized'
+          : 'live',
+        specs: resolvedInputs.containerSpecs.map((s) => [
+          s.code,
+          s.innerLengthMm,
+          s.innerWidthMm,
+          s.innerHeightMm,
+          s.doorWidthMm,
+          s.doorHeightMm,
+        ]),
+        units: resolvedInputs.allUnits.map((u) => [
+          u.id,
+          u.lengthMm,
+          u.widthMm,
+          u.heightMm,
+          u.grossWeightKg,
+        ]),
         ctns: effectiveContainers.map((c) => ({
           id: c.id,
           code: c.containerCode,
           pls: c.placements.map((p) => [p.unitId, p.posXMm, p.posYMm, p.posZMm, p.rotated90]),
         })),
       }),
-    [plan.id, effectiveContainers],
+    [plan.id, plan.planStatus, plan.version, resolvedInputs, effectiveContainers],
   );
 
   // Push SmartPack plan -> native cargo-load-planner store whenever SmartPack changes
@@ -208,10 +245,10 @@ export function SmartPackViewport({
       mode,
       plan,
       containers: effectiveContainers,
-      containerSpecs,
-      allUnits: units,
-      loadingRule,
-      repackConfig,
+      containerSpecs: resolvedInputs.containerSpecs,
+      allUnits: resolvedInputs.allUnits,
+      loadingRule: resolvedInputs.loadingRule,
+      repackConfig: resolvedInputs.repackConfig,
       activeContainerId,
       draftPlanId: editorDraft?.planId ?? null,
     });
@@ -224,10 +261,7 @@ export function SmartPackViewport({
     sourceSignature,
     plan,
     effectiveContainers,
-    containerSpecs,
-    units,
-    loadingRule,
-    repackConfig,
+    resolvedInputs,
     mode,
     activeContainerId,
     editorDraft?.planId,

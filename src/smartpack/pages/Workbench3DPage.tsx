@@ -37,22 +37,20 @@ import {
   validateUnitMove,
   type PlanContainerValidationContext,
 } from '../engine';
-import {
-  getEffectiveOperationalContainers,
-  isEffectiveOperationalContainer,
-  resolveEffectiveActiveContainer,
-} from '../operationalContainers';
+import { getEffectiveOperationalContainers, isEffectiveOperationalContainer, resolveEffectiveActiveContainer } from '../operationalContainers';
+import { readOperationalSnapshot } from '../plannerBridge';
 import { isSelectBlockedByUnsavedDraft, useSmartPackStore, type Editor3DDraft } from '../store';
 import type {
-  ContainerTypeSpec,
-  KdOrder,
   LoadingPlanCandidate,
-  LoadingRuleConfig,
   LoadingUnit,
-  OceanDestRule,
-  RepackConfig,
   SolvedContainer,
 } from '../types';
+
+export {
+  OPERATIONAL_SNAPSHOT_KEY,
+  readOperationalSnapshot,
+  type OperationalSnapshot,
+} from '../plannerBridge';
 
 export function selectMatchedWorkbenchDraft(params: {
   hydrated: boolean;
@@ -220,38 +218,7 @@ export interface PlanJobOutputQualification {
   blocked: boolean;
 }
 
-/**
- * R6-P0-3: frozen operational inputs captured when a plan was selected. Stored as an
- * additive key inside `strategySnapshot` (schema unchanged) so browser print/local CSV
- * qualification uses the same frozen specs and rules as the server step CSV export.
- */
-export const OPERATIONAL_SNAPSHOT_KEY = 'operationalSnapshot';
-
-export interface OperationalSnapshot {
-  schemaVersion: number;
-  containerSpecs: ContainerTypeSpec[];
-  loadingRule: LoadingRuleConfig;
-  repackConfig: RepackConfig;
-  oceanRules?: OceanDestRule[];
-  orders?: Array<Pick<KdOrder, 'id' | 'destCountry' | 'shippingLine'>>;
-  units?: LoadingUnit[];
-}
-
-export function readOperationalSnapshot(strategySnapshot: unknown): OperationalSnapshot | null {
-  if (!strategySnapshot || typeof strategySnapshot !== 'object') return null;
-  const raw = (strategySnapshot as Record<string, unknown>)[OPERATIONAL_SNAPSHOT_KEY];
-  if (!raw || typeof raw !== 'object') return null;
-  const snapshot = raw as Partial<OperationalSnapshot>;
-  if (
-    snapshot.schemaVersion !== 1 ||
-    !Array.isArray(snapshot.containerSpecs) ||
-    !snapshot.loadingRule ||
-    !snapshot.repackConfig
-  ) {
-    return null;
-  }
-  return snapshot as OperationalSnapshot;
-}
+export const SELECTION_SNAPSHOT_MISSING_CODE = 'SELECTION_SNAPSHOT_MISSING';
 
 function resolveOperationalValidationContext(params: {
   strategySnapshot?: LoadingPlanCandidate['strategySnapshot'] | null;
@@ -309,6 +276,33 @@ export function getPlanJobOutputQualification(params: {
       { id: params.plan.id ?? '', planStatus: params.plan.planStatus },
       params.units ?? [],
     );
+  // R7-P0-3: legacy selected/partially-voided records without a frozen operational
+  // snapshot must never silently fall back to current master data. They are blocked
+  // with an explicit revalidation-required blocker, matching the server verdict.
+  if (operationalSelected && !readOperationalSnapshot(params.plan.strategySnapshot)) {
+    const primary = effectiveContainers[0];
+    return {
+      blockers: [
+        {
+          containerId: primary?.id ?? '',
+          containerSeq: primary?.containerSeq ?? 0,
+          containerCode: primary?.containerCode ?? '',
+          failures: [
+            {
+              code: SELECTION_SNAPSHOT_MISSING_CODE,
+              label: t('sp.check.SELECTION_SNAPSHOT_MISSING'),
+              actualText: t('sp.check.SELECTION_SNAPSHOT_MISSING_ACTUAL'),
+              thresholdText: t('sp.check.SELECTION_SNAPSHOT_MISSING_THRESHOLD'),
+              status: 'FAIL',
+            },
+          ],
+        },
+      ],
+      unplacedUnitIds: [],
+      unplacedCount: 0,
+      blocked: true,
+    };
+  }
   const effectiveContext = resolveOperationalValidationContext({
     strategySnapshot: params.plan.strategySnapshot,
     fallbackContext: params.context,
@@ -483,6 +477,7 @@ const HARD_CHECK_LABEL_KEYS: Record<string, MessageKey> = {
   CO_LOAD: 'sp.check.CO_LOAD',
   HAZMAT: 'sp.check.HAZMAT',
   AXLE: 'sp.check.AXLE',
+  [SELECTION_SNAPSHOT_MISSING_CODE]: 'sp.check.SELECTION_SNAPSHOT_MISSING',
 };
 
 export function Workbench3DPage() {
@@ -528,6 +523,7 @@ export function Workbench3DPage() {
     saveEditorDraft,
     setPage,
     showToast,
+    hydrateAll,
   } = useSmartPackStore();
 
   const [bottomTab, setBottomTab] = useState<'inside' | 'removed' | 'unplanned'>('inside');
@@ -539,6 +535,7 @@ export function Workbench3DPage() {
   const [printCheckPending, setPrintCheckPending] = useState(false);
   const [voidSelectionIds, setVoidSelectionIds] = useState<string[]>([]);
   const [dismissedDraftPlanIds, setDismissedDraftPlanIds] = useState<string[]>([]);
+  const [revalidatingSelection, setRevalidatingSelection] = useState(false);
 
   const canWriteRole = activeRole === 'BIZ_ADMIN' || activeRole === 'LOAD_PLANNER';
 
@@ -621,12 +618,16 @@ export function Workbench3DPage() {
     fallbackDestCountry: currentPlan.destCountry,
     weightedLoadPct: currentPlan.weightedLoadPct,
   };
+  const operationalSelected = isOperationalSelectedPlan(currentPlan, units);
+  // R7-P0-3: legacy selected records without a frozen snapshot require explicit revalidation.
+  const operationalSnapshotMissing =
+    operationalSelected && !readOperationalSnapshot(currentPlan.strategySnapshot);
   const planQualification = getPlanJobOutputQualification({
     plan: currentPlan,
     containers: matchedDraft.containers,
     removedUnits: matchedDraft.removedUnits,
     context: currentValidationContext,
-    operationalSelected: isOperationalSelectedPlan(currentPlan, units),
+    operationalSelected,
   });
   const jobOutputBlocked = planQualification.blocked;
   const blockerReasons = [
@@ -702,6 +703,30 @@ export function Workbench3DPage() {
   const sequencedPrintPlacements = activePrintCtn
     ? sequencedContainerPlacements(activePrintCtn.placements)
     : [];
+
+  const handleRevalidateSelection = async () => {
+    if (!currentPlan || revalidatingSelection) return;
+    setRevalidatingSelection(true);
+    try {
+      await requestJson<{ plan: LoadingPlanCandidate }>(
+        `/plans/${encodeURIComponent(currentPlan.id)}/revalidate-selection`,
+        { method: 'POST', body: { expectedVersion: plannedVersion } },
+      );
+      await hydrateAll();
+      showToast(t('sp.toast.revalidateSelectionOk'), 'ok');
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 409) {
+        showToast(t('sp.toast.revalidateSelectionConflict'), 'warn');
+      } else {
+        showToast(
+          err instanceof ApiError ? err.message : t('sp.toast.revalidateSelectionFailed'),
+          'err',
+        );
+      }
+    } finally {
+      setRevalidatingSelection(false);
+    }
+  };
 
   const handleExportSteps = () => {
     if (!activeCtn || !isEffectiveOperationalContainer(activeCtn)) return;
@@ -1003,8 +1028,33 @@ export function Workbench3DPage() {
         </div>
       )}
 
+      {/* Legacy selected-plan snapshot missing banner (R7-P0-3) */}
+      {operationalSnapshotMissing && (
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-warn/40 bg-warn-soft px-4 py-2.5 text-xs text-warn">
+          <div className="flex items-start gap-2">
+            <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
+            <div>
+              <div className="font-medium">{t('sp.workbench.selectionSnapshotMissing')}</div>
+              <div className="mt-0.5">{t('sp.workbench.revalidateSelectionHint')}</div>
+            </div>
+          </div>
+          {canWriteRole && (
+            <Button
+              size="sm"
+              variant="primary"
+              disabled={revalidatingSelection || savingDraft || draftEditLocked}
+              onClick={() => void handleRevalidateSelection()}
+            >
+              {revalidatingSelection
+                ? t('sp.workbench.revalidatingSelection')
+                : t('sp.workbench.revalidateSelection')}
+            </Button>
+          )}
+        </div>
+      )}
+
       {/* Hard-constraint failure / no-feasible-plan Banner (R4-P0-3) */}
-      {(jobOutputBlocked || !hasRecommendedCandidate) && (
+      {(jobOutputBlocked || !hasRecommendedCandidate) && !operationalSnapshotMissing && (
         <div className="flex items-start gap-2 rounded-xl border border-bad/40 bg-bad-soft px-4 py-2.5 text-xs text-bad">
           <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
           <div className="space-y-1">

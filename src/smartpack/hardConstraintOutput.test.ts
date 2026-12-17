@@ -1,8 +1,10 @@
 import { describe, expect, it } from 'vitest';
+import { loadingSequence } from '../sim/sequence';
 import {
   buildContainerStepsCsv,
   evaluateContainer,
   getHardConstraintFailures as getHardConstraintFailuresForTest,
+  sequencePlacementsWithSteps,
 } from './engine';
 import {
   evaluatePlanPrintGate,
@@ -12,6 +14,7 @@ import {
   isOperationalSelectedPlan,
   sequencedContainerPlacements,
 } from './pages/Workbench3DPage';
+import { resolvePlanPlanningInputs, smartpackToPlannerPlan } from './plannerBridge';
 import {
   DEFAULT_STRATEGY,
   SEED_CONTAINERS,
@@ -22,6 +25,7 @@ import type {
   BearingLevel,
   ContainerCheckReport,
   LoadingPlanCandidate,
+  LoadingUnit,
   OceanDestRule,
   Placement3D,
   SolvedContainer,
@@ -272,6 +276,17 @@ describe('job output qualification blocks dangling and unplaced pallets (R5-P0-2
       planStatus: 'PARTIAL_VOID',
       unplacedCount: 1,
       unplacedUnitIds: ['p2'],
+      strategySnapshot: {
+        ...DEFAULT_STRATEGY,
+        operationalSnapshot: {
+          schemaVersion: 1,
+          containerSpecs: SEED_CONTAINERS,
+          loadingRule: SEED_LOADING_RULE,
+          repackConfig: SEED_REPACK_CONFIG,
+          oceanRules: [],
+          orders: [],
+        },
+      } as unknown as LoadingPlanCandidate['strategySnapshot'],
     });
     expect(isOperationalSelectedPlan(selectedPartialPlan, [{ currentPlanId: 'plan-support' }])).toBe(true);
     const selectedPartial = getPlanJobOutputQualification({
@@ -718,5 +733,235 @@ describe('formal print consumes the server job-output eligibility for the same p
     ]);
     expect(eligibility.eligible).toBe(false);
     expect(eligibility.blockers[0].code).toBe('STALE_PLAN_INPUTS');
+  });
+});
+
+function makeUnitsFromPlacements(placements: Placement3D[]): LoadingUnit[] {
+  return placements.map((p) => ({
+    id: p.unitId,
+    orderId: p.orderId,
+    orderNo: p.orderNo,
+    unitCode: p.unitCode,
+    unitName: p.unitName,
+    partSummary: p.partSummary,
+    lengthMm: p.rotated90 ? p.sizeYMm : p.sizeXMm,
+    widthMm: p.rotated90 ? p.sizeXMm : p.sizeYMm,
+    heightMm: p.sizeZMm,
+    grossWeightKg: p.grossWeightKg,
+    bearingLevel: p.bearingLevel,
+    bearingSource: 'MANUAL' as const,
+    ...(p.maxLoadOnTopKg !== undefined ? { maxLoadOnTopKg: p.maxLoadOnTopKg } : {}),
+    allowYaw90: true,
+    allowSideLying: false,
+    loadPriority: 1,
+    isHazmat: p.isHazmat,
+    isIrregular: false,
+    planStatus: 'PLANNED' as const,
+  }));
+}
+
+function makeFullPlan(
+  container: SolvedContainer,
+  overrides: Partial<LoadingPlanCandidate> = {},
+): LoadingPlanCandidate {
+  return {
+    id: 'plan-support',
+    planNo: 'PLAN-R7P03-01',
+    taskNo: 'TASK-R7P03',
+    orderIds: ['ord-floor'],
+    orderNos: ['ORD-FLOOR'],
+    candidateIdx: 1,
+    strategyCode: 'MIN_TEU',
+    strategyLabel: '均衡',
+    isRecommended: true,
+    vetoFlag: false,
+    planStatus: 'CANDIDATE',
+    brandCode: 'GAC_AION',
+    kdMode: 'SKD',
+    destCountry: 'KH',
+    totalContainers: 1,
+    totalTeu: 1,
+    weightedLoadPct: 50,
+    minCtnLoadPct: 50,
+    totalCargoKg: 4590,
+    unplacedCount: 0,
+    unplacedUnitIds: [],
+    containers: [container],
+    ruleHits: [],
+    strategySnapshot: DEFAULT_STRATEGY,
+    createdAt: '2026-12-17T10:00:00.000Z',
+    ...overrides,
+  };
+}
+
+describe('legacy selected snapshots and frozen viewport/replay inputs (R7-P0-3)', () => {
+  const baseContext = {
+    containerSpecs: SEED_CONTAINERS,
+    loadingRule: SEED_LOADING_RULE,
+    repackConfig: SEED_REPACK_CONFIG,
+    strategySnapshot: DEFAULT_STRATEGY,
+  };
+  const loweredSpecs = SEED_CONTAINERS.map((spec) =>
+    spec.code === c20.code ? { ...spec, doorHeightMm: 1200 } : spec,
+  );
+
+  it('blocks legacy selected records without operationalSnapshot instead of falling back to current master data', () => {
+    const tall = makePlacement('u-legacy-tall', 300, {
+      unitCode: 'PLT-LEGACY-TALL',
+      posXMm: 2449,
+      posYMm: 676,
+      posZMm: 0,
+      sizeXMm: 1000,
+      sizeYMm: 1000,
+      sizeZMm: 1300,
+      bearingLevel: 'A' as BearingLevel,
+      maxLoadOnTopKg: 2000,
+    });
+    const container = makeContainerWithPlacements('ctn-legacy', [tall]);
+
+    const legacyPlan = candidatePlan([container], { planStatus: 'SELECTED' });
+    const legacy = getPlanJobOutputQualification({
+      plan: legacyPlan,
+      containers: [container],
+      context: { ...baseContext, containerSpecs: loweredSpecs },
+      operationalSelected: true,
+    });
+    expect(legacy.blocked).toBe(true);
+    expect(legacy.blockers[0].failures[0].code).toBe('SELECTION_SNAPSHOT_MISSING');
+
+    const frozenStrategy = {
+      ...DEFAULT_STRATEGY,
+      operationalSnapshot: {
+        schemaVersion: 1,
+        containerSpecs: SEED_CONTAINERS,
+        loadingRule: SEED_LOADING_RULE,
+        repackConfig: SEED_REPACK_CONFIG,
+        oceanRules: [],
+        orders: [],
+        units: makeUnitsFromPlacements([tall]),
+      },
+    } as unknown as LoadingPlanCandidate['strategySnapshot'];
+    const frozenPlan = candidatePlan([container], {
+      planStatus: 'SELECTED',
+      strategySnapshot: frozenStrategy,
+    });
+    const frozen = getPlanJobOutputQualification({
+      plan: frozenPlan,
+      containers: [container],
+      context: { ...baseContext, containerSpecs: loweredSpecs },
+      operationalSelected: true,
+    });
+    expect(frozen.blocked).toBe(false);
+    expect(frozen.blockers).toHaveLength(0);
+  });
+
+  it('keeps print and native 3D replay layers on the same frozen specs and pallet sizes for selected plans', () => {
+    const basePlacement = makePlacement('u-base', 3500, {
+      unitCode: 'PLT-BASE-TALL',
+      posXMm: 0,
+      posYMm: 0,
+      posZMm: 0,
+      sizeXMm: 1000,
+      sizeYMm: 1000,
+      sizeZMm: 1300,
+      bearingLevel: 'A',
+      maxLoadOnTopKg: 2200,
+    });
+    const upperPlacement = makePlacement('u-upper', 1090, {
+      unitCode: 'PLT-UPPER',
+      posXMm: 0,
+      posYMm: 0,
+      posZMm: 1300,
+      sizeXMm: 1000,
+      sizeYMm: 1000,
+      sizeZMm: 800,
+      bearingLevel: 'B',
+      maxLoadOnTopKg: 0,
+    });
+    const container = makeContainerWithPlacements('ctn-frozen', [upperPlacement, basePlacement]);
+    const frozenUnits = makeUnitsFromPlacements([basePlacement, upperPlacement]);
+    const frozenSpecs = SEED_CONTAINERS;
+    const frozenStrategy = {
+      ...DEFAULT_STRATEGY,
+      operationalSnapshot: {
+        schemaVersion: 1,
+        containerSpecs: frozenSpecs,
+        loadingRule: SEED_LOADING_RULE,
+        repackConfig: SEED_REPACK_CONFIG,
+        oceanRules: [],
+        orders: [],
+        units: frozenUnits,
+      },
+    } as unknown as LoadingPlanCandidate['strategySnapshot'];
+
+    const printSequence = sequencePlacementsWithSteps(container.placements);
+    expect(printSequence.map((p) => p.unitId)).toEqual(['u-base', 'u-upper']);
+    expect(printSequence.map((p) => p.layerNo)).toEqual([1, 2]);
+
+    // Current store inputs diverge: shorter base pallet and lowered container door.
+    const shortStoreUnits = frozenUnits.map((u) =>
+      u.id === 'u-base' ? { ...u, lengthMm: 1000, widthMm: 1000, heightMm: 700 } : u,
+    );
+    const selectedPlan = makeFullPlan(container, {
+      planStatus: 'SELECTED',
+      strategySnapshot: frozenStrategy,
+    });
+    const plannerPlan = smartpackToPlannerPlan({
+      plan: selectedPlan,
+      containers: [container],
+      containerSpecs: loweredSpecs,
+      allUnits: shortStoreUnits,
+      loadingRule: SEED_LOADING_RULE,
+      repackConfig: SEED_REPACK_CONFIG,
+    });
+    // Frozen snapshot container spec wins over the lowered current master spec.
+    expect(plannerPlan.vehicles[0].cargo.h).toBeCloseTo(
+      SEED_CONTAINERS.find((s) => s.code === '20GP')!.innerHeightMm / 1000,
+      3,
+    );
+    expect(plannerPlan.lines.find((l) => l.id === 'u-base')!.spec.dims.h).toBeCloseTo(1.3, 3);
+    const steps = loadingSequence(plannerPlan, container.id, 'zh');
+    expect(steps.map((s) => s.unitId)).toEqual(['u-base#0', 'u-upper#0']);
+    expect(steps.map((s) => s.layer)).toEqual([1, 2]);
+
+    // Legacy selected record without snapshot: replay uses placement-derived frozen sizes.
+    const legacyPlan = makeFullPlan(container, { planStatus: 'SELECTED' });
+    const legacyResolved = resolvePlanPlanningInputs({
+      plan: legacyPlan,
+      containers: [container],
+      containerSpecs: loweredSpecs,
+      allUnits: shortStoreUnits,
+      loadingRule: SEED_LOADING_RULE,
+      repackConfig: SEED_REPACK_CONFIG,
+    });
+    expect(legacyResolved.frozen).toBe(true);
+    expect(legacyResolved.operationalSnapshot).toBeNull();
+    expect(legacyResolved.allUnits.find((u) => u.id === 'u-base')?.heightMm).toBe(1300);
+    expect(
+      legacyResolved.containerSpecs.find((s) => s.code === '20GP')!.doorHeightMm,
+    ).toBeGreaterThanOrEqual(1300);
+    const legacyPlanner = smartpackToPlannerPlan({
+      plan: legacyPlan,
+      containers: [container],
+      containerSpecs: loweredSpecs,
+      allUnits: shortStoreUnits,
+      loadingRule: SEED_LOADING_RULE,
+      repackConfig: SEED_REPACK_CONFIG,
+    });
+    const legacySteps = loadingSequence(legacyPlanner, container.id, 'zh');
+    expect(legacySteps.map((s) => s.unitId)).toEqual(['u-base#0', 'u-upper#0']);
+    expect(legacySteps.map((s) => s.layer)).toEqual([1, 2]);
+
+    // Candidate plans keep live store inputs.
+    const candidatePlan = makeFullPlan(container, { planStatus: 'CANDIDATE' });
+    const candidatePlanner = smartpackToPlannerPlan({
+      plan: candidatePlan,
+      containers: [container],
+      containerSpecs: SEED_CONTAINERS,
+      allUnits: shortStoreUnits,
+      loadingRule: SEED_LOADING_RULE,
+      repackConfig: SEED_REPACK_CONFIG,
+    });
+    expect(candidatePlanner.lines.find((l) => l.id === 'u-base')!.spec.dims.h).toBeCloseTo(0.7, 3);
   });
 });

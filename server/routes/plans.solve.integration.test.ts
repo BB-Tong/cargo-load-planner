@@ -934,6 +934,78 @@ describe.skipIf(!hasLivePg)(
         });
         expect(partialExport.statusCode).toBe(200);
         expect(partialExport.payload).toContain('SmartPack 装柜作业指导书');
+
+        // R7-P0-3: a legacy PARTIAL_VOID record without operationalSnapshot must not fall
+        // back to current master data; CSV blocks explicitly until selection revalidation.
+        await withTenantTx(adminPool, orgId, async (client) => {
+          const res = await client.query<{ strategy_snapshot_json: Record<string, unknown> }>(
+            'SELECT strategy_snapshot_json FROM loading_plans WHERE id = $1 AND organization_id = $2',
+            [partial.id, orgId],
+          );
+          const snapshot = { ...res.rows[0].strategy_snapshot_json };
+          delete snapshot.operationalSnapshot;
+          await client.query(
+            'UPDATE loading_plans SET strategy_snapshot_json = $1::jsonb WHERE id = $2 AND organization_id = $3',
+            [JSON.stringify(snapshot), partial.id, orgId],
+          );
+        });
+        const legacyPartialExport = await app.inject({
+          method: 'GET',
+          url: `/api/v1/plans/${encodeURIComponent(partial.id)}/containers/${encodeURIComponent(remaining.id)}/steps.csv`,
+          headers,
+        });
+        expect(legacyPartialExport.statusCode).toBe(409);
+        expect(legacyPartialExport.json().error.code).toBe('SELECTION_SNAPSHOT_MISSING');
+
+        // Door height is still lowered to 1,200 mm: explicit revalidation must reject and
+        // leave the stored plan version and snapshot unchanged.
+        const rejectedRevalidate = await app.inject({
+          method: 'POST',
+          url: `/api/v1/plans/${encodeURIComponent(partial.id)}/revalidate-selection`,
+          headers,
+          payload: { expectedVersion: partial.version },
+        });
+        expect(rejectedRevalidate.statusCode).toBe(422);
+        expect(['PHYSICAL_VALIDATION_FAILED', 'HARD_CONSTRAINT_FAILED']).toContain(
+          rejectedRevalidate.json().error.code,
+        );
+
+        // Restore the master door height and explicitly revalidate to freeze a snapshot.
+        await withTenantTx(adminPool, orgId, async (client) => {
+          const specRes = await client.query<{ spec_json: Record<string, unknown> }>(
+            'SELECT spec_json FROM container_type_specs WHERE organization_id = $1 AND code = $2',
+            [orgId, '20GP'],
+          );
+          const restored = { ...specRes.rows[0].spec_json, doorHeightMm: 2280 };
+          await client.query(
+            `UPDATE container_type_specs
+             SET spec_json = $1::jsonb, version = version + 1
+             WHERE organization_id = $2 AND code = $3`,
+            [JSON.stringify(restored), orgId, '20GP'],
+          );
+        });
+        const revalidateRes = await app.inject({
+          method: 'POST',
+          url: `/api/v1/plans/${encodeURIComponent(partial.id)}/revalidate-selection`,
+          headers,
+          payload: { expectedVersion: partial.version },
+        });
+        expect(revalidateRes.statusCode).toBe(200);
+        const revalidatedPartial = revalidateRes.json().plan as LoadingPlanCandidate;
+        expect(revalidatedPartial.planStatus).toBe('PARTIAL_VOID');
+        expect(revalidatedPartial.version).toBe((partial.version ?? 0) + 1);
+        const revalidatedFrozen = (
+          revalidatedPartial.strategySnapshot as unknown as Record<string, unknown>
+        ).operationalSnapshot as { containerSpecs?: unknown[]; units?: unknown[] } | undefined;
+        expect(Array.isArray(revalidatedFrozen?.containerSpecs)).toBe(true);
+        expect(Array.isArray(revalidatedFrozen?.units)).toBe(true);
+        const frozenPartialExport = await app.inject({
+          method: 'GET',
+          url: `/api/v1/plans/${encodeURIComponent(partial.id)}/containers/${encodeURIComponent(remaining.id)}/steps.csv`,
+          headers,
+        });
+        expect(frozenPartialExport.statusCode).toBe(200);
+        expect(frozenPartialExport.payload).toContain('SmartPack 装柜作业指导书');
       } finally {
         await app.close();
         await withTenantTx(adminPool, orgId, async (client) => {

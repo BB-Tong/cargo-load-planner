@@ -3,10 +3,11 @@ import { createVehicle } from '../domain/presets';
 import { defaultSettings } from '../domain/settings';
 import type { CargoLine, Customer, Id, ItemSpec, Orientation, PackagingKind, Placement, Plan, Stop, Vehicle } from '../domain/types';
 import { registerSharedConstructionOrder } from '../sim/sequence';
-import { evaluateContainer, sequencePlacementsBySupport, sequencePlacementsWithSteps, type StrategyPolicySnapshot } from './engine';
+import { evaluateContainer, sequencePlacementsWithSteps, type StrategyPolicySnapshot } from './engine';
 import type {
   BearingLevel,
   ContainerTypeSpec,
+  KdOrder,
   LoadingPlanCandidate,
   LoadingRuleConfig,
   LoadingUnit,
@@ -111,6 +112,214 @@ function buildVehicleFromContainer(c: SolvedContainer, spec: ContainerTypeSpec):
   return v;
 }
 
+/**
+ * R7-P0-3: frozen operational inputs captured when a plan was selected. Stored as an
+ * additive key inside `strategySnapshot` (schema unchanged) so browser print/local CSV
+ * qualification uses the same frozen specs and rules as the server step CSV export.
+ */
+export const OPERATIONAL_SNAPSHOT_KEY = 'operationalSnapshot';
+
+export interface OperationalSnapshot {
+  schemaVersion: number;
+  containerSpecs: ContainerTypeSpec[];
+  loadingRule: LoadingRuleConfig;
+  repackConfig: RepackConfig;
+  oceanRules?: OceanDestRule[];
+  orders?: Array<Pick<KdOrder, 'id' | 'destCountry' | 'shippingLine'>>;
+  units?: LoadingUnit[];
+}
+
+export function readOperationalSnapshot(strategySnapshot: unknown): OperationalSnapshot | null {
+  if (!strategySnapshot || typeof strategySnapshot !== 'object') return null;
+  const raw = (strategySnapshot as Record<string, unknown>)[OPERATIONAL_SNAPSHOT_KEY];
+  if (!raw || typeof raw !== 'object') return null;
+  const snapshot = raw as Partial<OperationalSnapshot>;
+  if (
+    snapshot.schemaVersion !== 1 ||
+    !Array.isArray(snapshot.containerSpecs) ||
+    !snapshot.loadingRule ||
+    !snapshot.repackConfig
+  ) {
+    return null;
+  }
+  if (snapshot.oceanRules !== undefined && !Array.isArray(snapshot.oceanRules)) return null;
+  if (snapshot.orders !== undefined && !Array.isArray(snapshot.orders)) return null;
+  if (snapshot.units !== undefined && !Array.isArray(snapshot.units)) return null;
+  return snapshot as OperationalSnapshot;
+}
+
+export function isOperationalSelectedPlanStatus(
+  plan: Pick<LoadingPlanCandidate, 'planStatus'>,
+): boolean {
+  return plan.planStatus === 'SELECTED' || plan.planStatus === 'PARTIAL_VOID';
+}
+
+export interface ResolvedPlanPlanningInputs {
+  containerSpecs: ContainerTypeSpec[];
+  allUnits: LoadingUnit[];
+  loadingRule: LoadingRuleConfig;
+  repackConfig: RepackConfig;
+  operationalSnapshot: OperationalSnapshot | null;
+  /** True when the plan is an operational selected plan and inputs are frozen/synthesized from it. */
+  frozen: boolean;
+}
+
+function unitFromFrozenPlacement(p: Placement3D, base?: LoadingUnit): LoadingUnit {
+  const rotated = Boolean(p.rotated90);
+  const lengthMm = rotated ? p.sizeYMm : p.sizeXMm;
+  const widthMm = rotated ? p.sizeXMm : p.sizeYMm;
+  return {
+    id: p.unitId,
+    orderId: base?.orderId ?? p.orderId,
+    orderNo: base?.orderNo ?? p.orderNo,
+    unitCode: base?.unitCode ?? p.unitCode,
+    unitName: base?.unitName ?? p.unitName,
+    partSummary: base?.partSummary ?? p.partSummary,
+    lengthMm,
+    widthMm,
+    heightMm: p.sizeZMm,
+    grossWeightKg: base?.grossWeightKg ?? p.grossWeightKg,
+    bearingLevel: base?.bearingLevel ?? p.bearingLevel,
+    bearingSource: base?.bearingSource ?? 'MANUAL',
+    ...(base?.maxLoadOnTopKg !== undefined || p.maxLoadOnTopKg !== undefined
+      ? { maxLoadOnTopKg: base?.maxLoadOnTopKg ?? p.maxLoadOnTopKg }
+      : {}),
+    allowYaw90: base?.allowYaw90 ?? rotated,
+    allowSideLying: base?.allowSideLying ?? false,
+    loadPriority: base?.loadPriority ?? 1,
+    isHazmat: base?.isHazmat ?? p.isHazmat,
+    ...(base?.hazmatClass || p.hazmatClass
+      ? { hazmatClass: base?.hazmatClass ?? p.hazmatClass }
+      : {}),
+    ...(base?.unNumber !== undefined ? { unNumber: base.unNumber } : {}),
+    isIrregular: base?.isIrregular ?? false,
+    planStatus: base?.planStatus ?? 'PLANNED',
+    ...(base?.version !== undefined ? { version: base.version } : {}),
+  };
+}
+
+/**
+ * Legacy selected records captured before `operationalSnapshot` existed have no frozen
+ * master-data copy. Synthesize the minimum compatible container envelope purely from the
+ * frozen plan placements (never from current master data) so 3D replay uses the frozen
+ * pallet/container geometry; formal output stays blocked until explicit revalidation.
+ */
+function synthesizeSpecFromFrozenContainers(
+  code: string,
+  containers: SolvedContainer[],
+): ContainerTypeSpec {
+  let maxX = 0;
+  let maxY = 0;
+  let maxZ = 0;
+  let maxCrossY = 0;
+  let maxCrossZ = 0;
+  let totalWeight = 0;
+  for (const container of containers) {
+    if (container.containerCode !== code || container.status === 'VOIDED') continue;
+    for (const p of container.placements) {
+      maxX = Math.max(maxX, p.posXMm + p.sizeXMm);
+      maxY = Math.max(maxY, p.posYMm + p.sizeYMm);
+      maxZ = Math.max(maxZ, p.posZMm + p.sizeZMm);
+      maxCrossY = Math.max(maxCrossY, p.sizeYMm);
+      maxCrossZ = Math.max(maxCrossZ, p.sizeZMm);
+      totalWeight += p.grossWeightKg;
+    }
+  }
+  const innerLengthMm = Math.max(1, Math.ceil(maxX));
+  const innerWidthMm = Math.max(1, Math.ceil(maxY));
+  const innerHeightMm = Math.max(1, Math.ceil(maxZ));
+  const maxPayloadKg = Math.max(1, Math.ceil(totalWeight));
+  return {
+    code,
+    name: code,
+    teuFactor: code === '20GP' ? 1 : 2,
+    innerLengthMm,
+    innerWidthMm,
+    innerHeightMm,
+    doorWidthMm: Math.max(1, Math.ceil(maxCrossY || innerWidthMm)),
+    doorHeightMm: Math.max(1, Math.ceil(maxCrossZ || innerHeightMm)),
+    volumeM3: Number(((innerLengthMm * innerWidthMm * innerHeightMm) / 1e9).toFixed(3)),
+    tareWeightKg: 0,
+    maxPayloadKg,
+    maxGrossVgmKg: maxPayloadKg,
+    unitLengthLoadKgPerM: maxPayloadKg,
+    targetLoadMinPct: 0,
+    targetLoadMaxPct: 100,
+    weightSegments: 3,
+    endMaxSharePct: 45,
+    cornerCastingMm: 0,
+    chassisAxleLimitPctWarn: 100,
+  };
+}
+
+/**
+ * R7-P0-3: selected operational plans must use the exact same frozen container specs and
+ * pallet dimensions as print preview / server step CSV. The persisted snapshot wins when
+ * present; legacy selected records without a snapshot reconstruct frozen pallet sizes from
+ * their stored placements; unselected candidates/drafts keep current master inputs.
+ */
+export function resolvePlanPlanningInputs(params: {
+  plan: Pick<LoadingPlanCandidate, 'planStatus' | 'strategySnapshot'>;
+  containers: SolvedContainer[];
+  containerSpecs: ContainerTypeSpec[];
+  allUnits: LoadingUnit[];
+  loadingRule: LoadingRuleConfig;
+  repackConfig: RepackConfig;
+}): ResolvedPlanPlanningInputs {
+  const { containers, containerSpecs, allUnits, loadingRule, repackConfig } = params;
+  if (!isOperationalSelectedPlanStatus(params.plan)) {
+    return {
+      containerSpecs,
+      allUnits,
+      loadingRule,
+      repackConfig,
+      operationalSnapshot: null,
+      frozen: false,
+    };
+  }
+  const snapshot = readOperationalSnapshot(params.plan.strategySnapshot);
+  const baseUnitById = new Map<string, LoadingUnit>();
+  for (const u of snapshot?.units ?? allUnits) baseUnitById.set(u.id, u);
+
+  const unitById = new Map<string, LoadingUnit>();
+  for (const container of containers) {
+    if (container.status === 'VOIDED') continue;
+    for (const p of container.placements) {
+      if (!unitById.has(p.unitId)) {
+        unitById.set(p.unitId, unitFromFrozenPlacement(p, baseUnitById.get(p.unitId)));
+      }
+    }
+  }
+  for (const u of snapshot?.units ?? []) {
+    if (!unitById.has(u.id)) unitById.set(u.id, u);
+  }
+  // Only an explicit legacy record (no snapshot) or a snapshot without units falls back
+  // to current store rows for units that never appeared in any frozen placement.
+  if (!snapshot?.units) {
+    for (const u of allUnits) {
+      if (!unitById.has(u.id)) unitById.set(u.id, u);
+    }
+  }
+
+  const frozenSpecs = snapshot ? [...snapshot.containerSpecs] : [];
+  const specByCode = new Set(frozenSpecs.map((s) => s.code));
+  for (const code of Array.from(new Set(containers.map((c) => c.containerCode)))) {
+    if (!specByCode.has(code)) {
+      frozenSpecs.push(synthesizeSpecFromFrozenContainers(code, containers));
+      specByCode.add(code);
+    }
+  }
+
+  return {
+    containerSpecs: frozenSpecs.length > 0 ? frozenSpecs : containerSpecs,
+    allUnits: Array.from(unitById.values()),
+    loadingRule: snapshot?.loadingRule ?? loadingRule,
+    repackConfig: snapshot?.repackConfig ?? repackConfig,
+    operationalSnapshot: snapshot,
+    frozen: true,
+  };
+}
+
 /** Convert SmartPack plan / container draft + order units into a native cargo-load-planner Plan */
 export function smartpackToPlannerPlan(params: {
   plan: LoadingPlanCandidate;
@@ -120,7 +329,21 @@ export function smartpackToPlannerPlan(params: {
   loadingRule: LoadingRuleConfig;
   repackConfig: RepackConfig;
 }): Plan {
-  const { plan, containers, containerSpecs, allUnits, loadingRule, repackConfig } = params;
+  const { plan, containers } = params;
+  // R7-P0-3: selected operational plans resolve the frozen snapshot (or legacy
+  // placement-derived frozen geometry), so viewport/replay cannot diverge from print/CSV.
+  const resolved = resolvePlanPlanningInputs({
+    plan,
+    containers,
+    containerSpecs: params.containerSpecs,
+    allUnits: params.allUnits,
+    loadingRule: params.loadingRule,
+    repackConfig: params.repackConfig,
+  });
+  const effectiveContainerSpecs = resolved.containerSpecs;
+  const effectiveAllUnits = resolved.allUnits;
+  const effectiveLoadingRule = resolved.loadingRule;
+  const effectiveRepackConfig = resolved.repackConfig;
 
   const customers: Customer[] = BEARING_STOPS.map((b) => ({
     id: b.custId,
@@ -137,13 +360,13 @@ export function smartpackToPlannerPlan(params: {
   }));
 
   const vehicles: Vehicle[] = containers.map((c) => {
-    const spec = containerSpecs.find((s) => s.code === c.containerCode) ?? containerSpecs[0];
+    const spec = effectiveContainerSpecs.find((s) => s.code === c.containerCode) ?? effectiveContainerSpecs[0];
     return buildVehicleFromContainer(c, spec);
   });
 
   // Include all units belonging to the plan's orders (placed stay inside containers; unplaced/removed appear on dock staging lanes!)
   const orderSet = new Set(plan.orderIds);
-  const relevantUnits = allUnits.filter((u) => orderSet.has(u.orderId));
+  const relevantUnits = effectiveAllUnits.filter((u) => orderSet.has(u.orderId));
 
   const lines: CargoLine[] = relevantUnits.map((u) => ({
     id: u.id,
@@ -155,16 +378,24 @@ export function smartpackToPlannerPlan(params: {
   }));
 
   const placements: Record<string, Placement> = {};
-  const constructionOrders: Array<{ vehicleId: Id; unitIds: Id[] }> = [];
+  const constructionOrders: Array<{
+    vehicleId: Id;
+    unitIds: Id[];
+    layersByUnitId: Record<Id, number>;
+  }> = [];
   for (const c of containers) {
     // Consume the shared support-aware construction order (20 mm contact and
     // 100 mm² overlap boundaries) instead of re-sorting by raw coordinates, so
-    // 3D replay matches server CSV, local CSV and print preview.
-    const orderedPlacements = sequencePlacementsBySupport(c.placements);
-    constructionOrders.push({
-      vehicleId: c.id,
-      unitIds: orderedPlacements.map((p) => unitIdOf(p.unitId, 0)),
+    // 3D replay matches server CSV, local CSV and print preview. Layers come
+    // from the same frozen placements (R7-P0-3).
+    const orderedPlacements = sequencePlacementsWithSteps(c.placements);
+    const layersByUnitId: Record<Id, number> = {};
+    const unitIds = orderedPlacements.map((p) => {
+      const uid = unitIdOf(p.unitId, 0);
+      layersByUnitId[uid] = p.layerNo;
+      return uid;
     });
+    constructionOrders.push({ vehicleId: c.id, unitIds, layersByUnitId });
     for (const p of orderedPlacements) {
       const uid = unitIdOf(p.unitId, 0);
       placements[uid] = {
@@ -203,14 +434,14 @@ export function smartpackToPlannerPlan(params: {
     settings: {
       ...baseSettings,
       units: 'metric',
-      supportRatio: repackConfig.minSupportRatioPct / 100,
+      supportRatio: effectiveRepackConfig.minSupportRatioPct / 100,
       ceilingClearance: 0.01,
       overlapTolerance: 0.015,
-      snapGrid: loadingRule.defaultGapMm >= 50 ? 0.05 : 0.025,
+      snapGrid: effectiveLoadingRule.defaultGapMm >= 50 ? 0.05 : 0.025,
     },
   };
-  for (const { vehicleId, unitIds } of constructionOrders) {
-    registerSharedConstructionOrder(plannerPlan, vehicleId, unitIds);
+  for (const { vehicleId, unitIds, layersByUnitId } of constructionOrders) {
+    registerSharedConstructionOrder(plannerPlan, vehicleId, unitIds, layersByUnitId);
   }
   return plannerPlan;
 }

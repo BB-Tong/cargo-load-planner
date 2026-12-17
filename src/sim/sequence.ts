@@ -21,15 +21,30 @@ export interface LoadStep {
  * sequencing (server CSV / local CSV / print preview), keyed by native Plan
  * and vehicle so 3D replay consumes that exact order instead of re-deriving it.
  */
-const sharedOrdersByPlan = new WeakMap<Plan, Map<Id, Id[]>>();
+interface SharedConstructionOrder {
+  unitIds: Id[];
+  /** R7-P0-3: frozen layer numbers computed from the same SmartPack placements. */
+  layers?: Map<Id, number>;
+}
 
-export function registerSharedConstructionOrder(plan: Plan, vehicleId: Id, orderedUnitIds: Id[]): void {
+const sharedOrdersByPlan = new WeakMap<Plan, Map<Id, SharedConstructionOrder>>();
+
+export function registerSharedConstructionOrder(
+  plan: Plan,
+  vehicleId: Id,
+  orderedUnitIds: Id[],
+  layersByUnitId?: Record<Id, number> | Map<Id, number>,
+): void {
   let byVehicle = sharedOrdersByPlan.get(plan);
   if (!byVehicle) {
-    byVehicle = new Map<Id, Id[]>();
+    byVehicle = new Map<Id, SharedConstructionOrder>();
     sharedOrdersByPlan.set(plan, byVehicle);
   }
-  byVehicle.set(vehicleId, orderedUnitIds);
+  let layers: Map<Id, number> | undefined;
+  if (layersByUnitId) {
+    layers = layersByUnitId instanceof Map ? layersByUnitId : new Map(Object.entries(layersByUnitId));
+  }
+  byVehicle.set(vehicleId, { unitIds: orderedUnitIds, layers });
 }
 
 /** Human-readable position of a box inside a vehicle: "front left, floor", "rear centre, layer 2". */
@@ -87,17 +102,21 @@ export function loadingSequence(plan: Plan, vehicleId: Id, locale: Locale = getL
   // Layer numbers come from the same shared support graph as the step order
   // (1 + longest supporter chain depth), so 3D replay matches the server CSV,
   // local CSV and print preview for tall base pallets and multi-tier stacks.
+  // R7-P0-3: when the SmartPack bridge registered frozen layers computed from
+  // the frozen placement sizes, those authoritative layers win so a differing
+  // store pallet/container input can never change the replay layers.
+  const registered = sharedOrdersByPlan.get(plan)?.get(vehicleId);
   for (let idx = 0; idx < items.length; idx++) {
-    items[idx].layer = layers[idx];
+    const frozenLayer = registered?.layers?.get(items[idx].u.id);
+    items[idx].layer = frozenLayer ?? layers[idx];
   }
 
-  const registered = sharedOrdersByPlan.get(plan)?.get(vehicleId);
   let finalOrder = order;
-  if (registered && registered.length > 0) {
+  if (registered && registered.unitIds.length > 0) {
     const indexById = new Map(items.map((it, idx) => [it.u.id, idx]));
     const picked: number[] = [];
     const seen = new Set<number>();
-    for (const unitId of registered) {
+    for (const unitId of registered.unitIds) {
       const idx = indexById.get(unitId);
       if (idx === undefined || seen.has(idx)) continue;
       seen.add(idx);

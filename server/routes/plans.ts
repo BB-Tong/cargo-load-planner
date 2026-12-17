@@ -845,9 +845,25 @@ async function evaluateContainerJobOutput(params: {
     // construction guidance from the inputs frozen at selection, not from the
     // current master data. Explicit disable/revalidate flows are the only way to
     // bring an existing job under new rules.
-    const operationalSnapshot = operationalSelected
+    const frozenSnapshot = operationalSelected
       ? readOperationalSnapshot(plan.strategy_snapshot_json)
       : null;
+    // R7-P0-3: legacy selected records without a frozen snapshot must never silently
+    // fall back to current master data. They are blocked until an explicit selection
+    // revalidation freezes a verifiable snapshot.
+    if (operationalSelected && !frozenSnapshot) {
+      throw new AppHttpError(
+        409,
+        'SELECTION_SNAPSHOT_MISSING',
+        '已选定方案缺少冻结的选定快照（旧选定记录），禁止回退当前主数据输出；请先执行选定复验并固化快照',
+        {
+          planId: plan.id,
+          planNo: plan.plan_no,
+          revalidationRequired: true,
+          revalidatePath: `/api/v1/plans/${plan.id}/revalidate-selection`,
+        },
+      );
+    }
     const [master, planOrders, planUnits] = await Promise.all([
       loadMasterContext(client, auth.organizationId),
       loadOrdersForPlan(client, auth.organizationId, plan.order_ids),
@@ -862,13 +878,13 @@ async function evaluateContainerJobOutput(params: {
       operationalSelected,
       planUnplacedCount: plan.unplaced_count,
       planUnplacedUnitIds: plan.unplaced_unit_ids,
-      units: operationalSnapshot?.units ?? planUnits,
-      containerSpecs: operationalSnapshot?.containerSpecs ?? master.containerSpecs,
-      rule: operationalSnapshot?.loadingRule ?? master.loadingRule,
-      repack: operationalSnapshot?.repackConfig ?? master.repackConfig,
+      units: frozenSnapshot ? frozenSnapshot.units : planUnits,
+      containerSpecs: frozenSnapshot ? frozenSnapshot.containerSpecs : master.containerSpecs,
+      rule: frozenSnapshot ? frozenSnapshot.loadingRule : master.loadingRule,
+      repack: frozenSnapshot ? frozenSnapshot.repackConfig : master.repackConfig,
       strategySnapshot: plan.strategy_snapshot_json,
-      oceanRules: operationalSnapshot?.oceanRules ?? master.oceanRules,
-      orders: operationalSnapshot?.orders ?? planOrders,
+      oceanRules: frozenSnapshot ? frozenSnapshot.oceanRules : master.oceanRules,
+      orders: frozenSnapshot ? frozenSnapshot.orders : planOrders,
       fallbackDestCountry: plan.dest_country,
     });
     // R5-P0-4 / R6-P0-1: unselected candidates whose pallet rows or route/rule inputs
@@ -2550,6 +2566,187 @@ export function registerPlanRoutes(
       });
 
       return reply.status(200).send({ plan: selectedPlan });
+    },
+  );
+
+  /**
+   * R7-P0-3: explicit selection revalidation for existing operational plans. It
+   * revalidates the frozen layout against the current master inputs under the order
+   * locks and the shared master-data commit lock, then persists a fresh verifiable
+   * `operationalSnapshot` so legacy records (without a snapshot) and explicitly
+   * revalidated jobs keep print/CSV output free of silent master-data fallbacks.
+   */
+  app.post<{ Params: { id: string } }>(
+    '/api/v1/plans/:id/revalidate-selection',
+    { preHandler: planWriteGuard },
+    async (req, reply) => {
+      const auth = req.auth!;
+      const body = expectedVersionSchema.parse(req.body);
+
+      const revalidatedPlan = await withTenantTx(pool, auth.organizationId, async (client) => {
+        const preRes = await client.query<PlanRow>(
+          `SELECT ${PLAN_SELECT_COLS} FROM loading_plans WHERE id = $1 AND organization_id = $2`,
+          [req.params.id, auth.organizationId],
+        );
+        const prePlan = preRes.rows[0];
+        if (!prePlan) throw new AppHttpError(404, 'PLAN_NOT_FOUND', '未找到目标装柜方案');
+        assertBrandAllowed(auth, prePlan.brand_code);
+        const lockedOrderIds = Array.from(new Set(prePlan.order_ids)).sort();
+        await acquireOrderedOrderLocks(client, auth.organizationId, lockedOrderIds);
+        await acquireMasterDataCommitLock(client, auth.organizationId);
+        const lockedRes = await client.query<PlanRow>(
+          `SELECT ${PLAN_SELECT_COLS} FROM loading_plans WHERE id = $1 AND organization_id = $2 FOR UPDATE`,
+          [req.params.id, auth.organizationId],
+        );
+        const plan = lockedRes.rows[0];
+        if (!plan) throw new AppHttpError(404, 'PLAN_NOT_FOUND', '未找到目标装柜方案');
+        assertBrandAllowed(auth, plan.brand_code);
+        if (plan.plan_status !== 'SELECTED' && plan.plan_status !== 'PARTIAL_VOID') {
+          throw new AppHttpError(409, 'INVALID_PLAN_STATUS', '仅已选定或部分作废的方案可执行选定复验');
+        }
+        if (
+          plan.version !== body.expectedVersion ||
+          !sameIds(plan.order_ids, new Set(prePlan.order_ids))
+        ) {
+          throw new AppHttpError(409, 'OPTIMISTIC_LOCK_CONFLICT', '方案已被他人更新，请刷新后重试');
+        }
+        if (
+          plan.plan_status === 'PARTIAL_VOID' &&
+          !(await planHasOperationalOccupancy(client, auth.organizationId, plan.id))
+        ) {
+          throw new AppHttpError(
+            409,
+            'INVALID_PLAN_STATUS',
+            '部分作废方案已无有效占用托盘，禁止执行选定复验',
+          );
+        }
+
+        const orders = await loadOrdersForPlan(client, auth.organizationId, plan.order_ids, true);
+        if (orders.length !== plan.order_ids.length) {
+          throw new AppHttpError(404, 'ORDER_NOT_FOUND', '部分关联 KD 订单不存在');
+        }
+        for (const order of orders) assertBrandAllowed(auth, order.brandCode);
+        const units = await loadUnitsForOrders(client, auth.organizationId, plan.order_ids);
+        const master = await loadMasterContext(client, auth.organizationId);
+
+        const voidedPlacementIds = new Set(
+          plan.containers_json
+            .filter((c) => c.status === 'VOIDED')
+            .flatMap((c) => c.placements.map((p) => p.unitId)),
+        );
+        const effectivePlacementIds = plan.containers_json
+          .filter((c) => c.status !== 'VOIDED')
+          .flatMap((c) => c.placements.map((p) => p.unitId));
+        const eligibleUnplacedIds = plan.unplaced_unit_ids.filter(
+          (id) => !voidedPlacementIds.has(id),
+        );
+        if (eligibleUnplacedIds.length > 0) {
+          throw new AppHttpError(
+            422,
+            'UNPLACED_UNITS_REMAIN',
+            `方案仍有 ${eligibleUnplacedIds.length} 个托盘未装入有效作业柜，无法通过选定复验`,
+            { unplacedCount: eligibleUnplacedIds.length, unplacedUnitIds: eligibleUnplacedIds },
+          );
+        }
+        const participatingIds = Array.from(new Set(effectivePlacementIds));
+        const validated = revalidateDraftContainers({
+          draftContainers: plan.containers_json,
+          existingContainers: plan.containers_json,
+          planId: plan.id,
+          planUnitIds: participatingIds,
+          units,
+          containerSpecs: master.containerSpecs,
+          rule: master.loadingRule,
+          repack: master.repackConfig,
+          strategySnapshot: plan.strategy_snapshot_json,
+          oceanRules: master.oceanRules,
+          orders,
+          fallbackDestCountry: plan.dest_country,
+        });
+        // Keep the operational partial-void metrics convention used by void-containers:
+        // released placements of voided containers remain recorded as unplaced ids while
+        // `qualifyContainerJobOutput` filters them out for operational plans.
+        const storedMetrics = computePlanMetrics(
+          validated.containers,
+          master.containerSpecs,
+          Array.from(
+            new Set(plan.containers_json.flatMap((c) => c.placements.map((p) => p.unitId))),
+          ),
+        );
+        const nextVersionNo = plan.current_version_no + 1;
+        const frozenUnitIds = new Set(participatingIds);
+        const strategySnapshotWithOperational = attachOperationalSnapshot(
+          plan.strategy_snapshot_json,
+          {
+            containerSpecs: master.containerSpecs,
+            loadingRule: master.loadingRule,
+            repackConfig: master.repackConfig,
+            oceanRules: master.oceanRules,
+            orders: orders.map((order) => ({
+              id: order.id,
+              destCountry: order.destCountry,
+              shippingLine: order.shippingLine,
+            })),
+            units: units.filter((unit) => frozenUnitIds.has(unit.id)),
+          },
+        );
+
+        const updRes = await client.query<PlanRow>(
+          `UPDATE loading_plans
+           SET strategy_snapshot_json = $1::jsonb,
+               containers_json = $2::jsonb,
+               total_containers = $3, total_teu = $4, weighted_load_pct = $5,
+               min_ctn_load_pct = $6, total_cargo_kg = $7, unplaced_count = $8,
+               unplaced_unit_ids = $9::text[], current_version_no = $10,
+               version = version + 1, updated_by = $11, updated_at = NOW()
+           WHERE id = $12 AND organization_id = $13 AND version = $14
+           RETURNING ${PLAN_SELECT_COLS}`,
+          [
+            JSON.stringify(strategySnapshotWithOperational),
+            JSON.stringify(validated.containers),
+            storedMetrics.totalContainers,
+            storedMetrics.totalTeu,
+            storedMetrics.weightedLoadPct,
+            storedMetrics.minCtnLoadPct,
+            storedMetrics.totalCargoKg,
+            storedMetrics.unplacedCount,
+            storedMetrics.unplacedUnitIds,
+            nextVersionNo,
+            auth.userId,
+            plan.id,
+            auth.organizationId,
+            body.expectedVersion,
+          ],
+        );
+        if (updRes.rows.length === 0) {
+          throw new AppHttpError(409, 'OPTIMISTIC_LOCK_CONFLICT', '方案已被他人更新，请刷新后重试');
+        }
+
+        await appendPlanVersionAndTrim(client, {
+          auth,
+          plan,
+          nextVersionNo,
+          changeType: 'SELECT',
+          changeSummary: '显式复验选定方案并固化冻结快照',
+          containers: validated.containers,
+          metrics: storedMetrics,
+          maxVersions: master.thresholds.max_plan_versions,
+        });
+
+        await recordAuditLog(client, {
+          organizationId: auth.organizationId,
+          actorUserId: auth.userId,
+          actorUsername: auth.username,
+          action: 'REVALIDATE_SELECTION_SNAPSHOT',
+          resourceType: 'LOADING_PLAN',
+          resourceId: plan.id,
+          summary: `显式复验选定方案 ${plan.plan_no} 并固化冻结快照`,
+        });
+
+        return mapPlanRow(updRes.rows[0]);
+      });
+
+      return reply.status(200).send({ plan: revalidatedPlan });
     },
   );
 
