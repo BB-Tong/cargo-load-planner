@@ -242,7 +242,7 @@
       "id": "R7-P0-5",
       "milestone": "R7-P0",
       "status": "done",
-      "commit": null,
+      "commit": "7aef0ed",
       "lastError": null
     },
     {
@@ -268,5 +268,5 @@
     }
   ],
   "blockedReason": null,
-  "updatedAt": "2026-12-17T23:34:53+08:00"
+  "updatedAt": "2026-12-17T23:34:54+08:00"
 }
