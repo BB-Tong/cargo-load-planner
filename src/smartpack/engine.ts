@@ -315,6 +315,28 @@ export function computePeakRunningFloorLoadKgPerM(
   return peak;
 }
 
+/**
+ * Build the floor-contact load profile used by the sliding-window floor check.
+ * Upper (and overhanging) placements transfer their weight through the shared
+ * support graph (same tolerances and overlap-share split as
+ * `computePlacementSupportLoads`) onto the floor pallets that actually carry
+ * them; the floor pallet then spreads that combined weight over its own span.
+ */
+export function computeFloorLoadPlacements(
+  placements: Placement3D[],
+): Array<Pick<Placement3D, 'posXMm' | 'sizeXMm' | 'grossWeightKg'>> {
+  if (placements.length === 0) return [];
+  const unique = Array.from(new Map(placements.map((p) => [p.unitId, p])).values());
+  const supportLoads = computePlacementSupportLoads(unique);
+  return unique
+    .filter((p) => p.posZMm <= SUPPORT_FLOOR_TOL_MM)
+    .map((p) => ({
+      posXMm: p.posXMm,
+      sizeXMm: p.sizeXMm,
+      grossWeightKg: p.grossWeightKg + (supportLoads.get(p.unitId) ?? 0),
+    }));
+}
+
 /** Extract container-level hard constraint failures that must block persistence/selection. */
 export function getHardConstraintFailures(
   checks: ContainerCheckReport,
@@ -989,8 +1011,12 @@ export function evaluateContainer(
   );
   const maxEndSharePct = Math.max(segmentSharesPct[0] ?? 0, segmentSharesPct[segCount - 1] ?? 0);
 
-  // Peak 1m running floor load (exact continuous window evaluation, precision preserved before comparison)
-  const rawFloorPeakKgPerM = computePeakRunningFloorLoadKgPerM(placements, container.innerLengthMm);
+  // Peak 1m running floor load (weights transferred through the support graph onto
+  // floor-contact pallets, exact continuous window evaluation, precision preserved before comparison)
+  const rawFloorPeakKgPerM = computePeakRunningFloorLoadKgPerM(
+    computeFloorLoadPlacements(placements),
+    container.innerLengthMm,
+  );
   const floorPeakKgPerM = Number(rawFloorPeakKgPerM.toFixed(2));
 
   // Highway ISO chassis axle simulation (empirical kingpin/tandem balance)
@@ -1480,8 +1506,14 @@ export function packUnitsIntoSingleContainer(
         hazmatOk &&
         candidate.every((p) => validateUnitMove(p, candidate, container, rule, repack, opts.crossPalletSupport).ok);
       if (validMoves) {
-        const oldFloorPeak = computePeakRunningFloorLoadKgPerM(balancedPlaced, container.innerLengthMm);
-        const newFloorPeak = computePeakRunningFloorLoadKgPerM(candidate, container.innerLengthMm);
+        const oldFloorPeak = computePeakRunningFloorLoadKgPerM(
+          computeFloorLoadPlacements(balancedPlaced),
+          container.innerLengthMm,
+        );
+        const newFloorPeak = computePeakRunningFloorLoadKgPerM(
+          computeFloorLoadPlacements(candidate),
+          container.innerLengthMm,
+        );
         if (
           newFloorPeak <= Math.max(container.unitLengthLoadKgPerM, oldFloorPeak) + WEIGHT_CMP_EPSILON &&
           computeEcc(candidate) < computeEcc(balancedPlaced)

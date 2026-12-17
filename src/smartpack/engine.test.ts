@@ -334,6 +334,79 @@ describe('smartpack pure engine (Node environment)', () => {
     expect(getHardConstraintFailures(pairExact.checks)).toHaveLength(0);
   });
 
+  it('transfers upper/overhanging pallet weight through the support graph before computing floor load peaks (R7-P0-6)', () => {
+    const c20 = SEED_CONTAINERS.find((c) => c.code === '20GP')!;
+    const makePallet = (
+      unitId: string,
+      posXMm: number,
+      sizeXMm: number,
+      grossWeightKg: number,
+      posZMm = 0,
+    ): Placement3D => ({
+      unitId,
+      unitCode: `PLT-${unitId}`,
+      unitName: 'Test Pallet',
+      partSummary: 'Part',
+      orderId: 'ord-1',
+      orderNo: 'O-1',
+      loadStepNo: 1,
+      posXMm,
+      posYMm: 0,
+      posZMm,
+      sizeXMm,
+      sizeYMm: 1000,
+      sizeZMm: 900,
+      rotated90: false,
+      layerNo: posZMm > 0 ? 2 : 1,
+      grossWeightKg,
+      bearingLevel: 'A',
+      isHazmat: false,
+    });
+
+    // Single support overhang: 3,500 kg bottom pallet (1m span) alone carries a 1,090 kg
+    // overhanging upper pallet (1,100 mm long, 1,000 mm overlapping the bottom).
+    // Naive per-item spreading gave 3,500 + 1,090 × (1000/1100) = 4,490.91 kg/m (PASS);
+    // transferring the full upper weight onto the floor pallet gives 4,590 kg/m > 4,500 (FAIL).
+    const overhang = evaluateContainer(
+      [makePallet('bottom', 1000, 1000, 3500, 0), makePallet('top', 1000, 1100, 1090, 900)],
+      c20,
+      SEED_LOADING_RULE,
+      SEED_REPACK_CONFIG,
+    );
+    expect(overhang.checks.floorPeakKgPerM).toBe(4590);
+    expect(overhang.checks.items.find((i) => i.code === 'FLOOR_LOAD')?.status).toBe('FAIL');
+    expect(getHardConstraintFailures(overhang.checks).map((f) => f.code)).toContain('FLOOR_LOAD');
+
+    // Multi-support split: upper 1,000 kg straddles two floor pallets (A: 0–500 mm, B: 500–1,000 mm,
+    // upper: 250–750 mm), so equal 250×1000 mm² overlaps split 500 kg / 500 kg.
+    const makeStraddle = (baseWeightKg: number): Placement3D[] => [
+      makePallet('baseA', 0, 500, baseWeightKg, 0),
+      makePallet('baseB', 500, 500, baseWeightKg, 0),
+      makePallet('upper', 250, 500, 1000, 900),
+    ];
+    // A and B each carry 1,700 + 500 = 2,200 kg over 500 mm; the 1 m window [0, 1000] spans
+    // both pallets → 2,200 + 2,200 = 4,400 kg/m, under the 4,500 kg/m limit PASS.
+    const straddlePass = evaluateContainer(
+      makeStraddle(1700),
+      c20,
+      SEED_LOADING_RULE,
+      SEED_REPACK_CONFIG,
+    );
+    expect(straddlePass.checks.floorPeakKgPerM).toBe(4400);
+    expect(straddlePass.checks.items.find((i) => i.code === 'FLOOR_LOAD')?.status).toBe('PASS');
+
+    // Same geometry with 2,000 kg base pallets → (2,000 + 500) × 2 = 5,000 kg/m > 4,500 FAIL.
+    const straddleFail = evaluateContainer(
+      makeStraddle(2000),
+      c20,
+      SEED_LOADING_RULE,
+      SEED_REPACK_CONFIG,
+    );
+    expect(straddleFail.checks.floorPeakKgPerM).toBe(5000);
+    expect(straddleFail.checks.items.find((i) => i.code === 'FLOOR_LOAD')?.status).toBe('FAIL');
+    expect(getHardConstraintFailures(straddleFail.checks).map((f) => f.code)).toContain('FLOOR_LOAD');
+  });
+
   it('compares highway axle ratio at raw precision and keeps display rounding separate (R3-P0-4)', () => {
     const c40 = SEED_CONTAINERS.find((c) => c.code === '40GP')!;
     const rowXs = [3416, 5516, 7616];
