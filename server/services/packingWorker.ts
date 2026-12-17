@@ -42,14 +42,16 @@ export interface PackingRunner {
 }
 
 function resolveWorkerScript(): { file: string; useTsx: boolean } {
+  const tsPath = path.resolve(process.cwd(), 'server/services/packingWorkerEntry.ts');
+  const isTestRuntime = Boolean(process.env.VITEST) || process.env.NODE_ENV === 'test';
+  if (isTestRuntime && fs.existsSync(tsPath)) {
+    return { file: tsPath, useTsx: true };
+  }
   const builtPath = path.resolve(process.cwd(), 'dist-server/packingWorkerEntry.mjs');
   if (fs.existsSync(builtPath)) {
     return { file: builtPath, useTsx: false };
   }
-  return {
-    file: path.resolve(process.cwd(), 'server/services/packingWorkerEntry.ts'),
-    useTsx: true,
-  };
+  return { file: tsPath, useTsx: true };
 }
 
 function runWorker<T>(input: PackingWorkerInput, timeoutMs: number): Promise<T> {
