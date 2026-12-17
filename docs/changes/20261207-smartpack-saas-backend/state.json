@@ -5,8 +5,8 @@
   "phase": "fix",
   "reviewRound": 4,
   "maxReviewRounds": 5,
-  "currentSlice": "R4-P0-2",
-  "retries": 1,
+  "currentSlice": "R4-P0-3",
+  "retries": 0,
   "maxRetriesPerSlice": 2,
   "gateCommand": "npm run typecheck && npm test && npm run build && npm run build:server",
   "milestones": [
@@ -97,9 +97,9 @@
     {
       "id": "R4-P0-2",
       "milestone": "R4-P0",
-      "status": "pending",
+      "status": "done",
       "commit": null,
-      "lastError": "(node:30396) [THREE_CJS_DEPRECATED] DeprecationWarning: `require(\"three\")` is deprecated and will be removed.\nReplace `const THREE = require(\"three\")` with `import * as THREE from \"three\"`.\n(Use `node --trace-deprecation ...` to show where the warning was created)\n(node:30402) [THREE_CJS_DEPRECATED] DeprecationWarning: `require(\"three\")` is deprecated and will be removed.\nReplace `const THREE = require(\"three\")` with `import * as THREE from \"three\"`.\n(Use `node --trace-deprecation ...` to show where the warning was created)\n(node:30421) [THREE_CJS_DEPRECATED] DeprecationWarning: `require(\"three\")` is deprecated and will be removed.\nReplace `const THREE = require(\"three\")` with `import * as THREE from \"three\"`.\n(Use `node --trace-deprecation ...` to show where the warning was created)\n\n⎯⎯⎯⎯⎯⎯⎯ Failed Tests 1 ⎯⎯⎯⎯⎯⎯⎯\n\n FAIL  server/routes/auth.concurrency.integration.test.ts > Live PostgreSQL atomic refresh rotation & password-change token revocation (R2-P1-4) > a refresh blocked behind a committed password change fails instead of issuing a successor (R3-P0-2)\nAssertionError: expected 200 to be 401 // Object.is equality\n\n- Expected\n+ Received\n\n- 401\n+ 200\n\n ❯ server/routes/auth.concurrency.integration.test.ts:272:39\n    270|         const refreshRes = await refreshPromise;\n    271|\n    272|         expect(refreshRes.statusCode).toBe(401);\n       |                                       ^\n    273|         expect(refreshRes.json().error.code).toBe('REFRESH_EXPIRED');\n    274|         // The losing rotation must not leave a successor behind.\n\n⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[1/1]⎯"
+      "lastError": null
     },
     {
       "id": "R4-P0-3",
@@ -131,5 +131,5 @@
     }
   ],
   "blockedReason": null,
-  "updatedAt": "2026-12-17T09:31:30+08:00"
+  "updatedAt": "2026-12-17T09:41:37+08:00"
 }

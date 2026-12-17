@@ -265,3 +265,10 @@
 - **真实门禁验证**：`npm run typecheck && npm test && npm run build && npm run build:server` 失败 · Commit：`c5809ef`
 - **踩坑 / 新约束**：    272|         expect(refreshRes.statusCode).toBe(401); |        |                                       ^ |     273|         expect(refreshRes.json().error.code).toBe('REFRESH_EXPIRED'); |     274|         // The losing rotation must not leave a successor behind. |  | ⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[1/1]⎯
 - **下一棒入口**：下一棒冷启动重做 `R4-P0-2`
+
+### [2026-12-17 09:41] 棒次 #36｜阶段：fix｜切片：R4-P0-2
+- **结果**：`completed`
+- **本棒完成与改动文件**：由 `claude` 完成 `R4-P0-2`（耗时 589s，日志：`/tmp/long-run-logs/cargo-load-planner/20261207-smartpack-saas-backend/20261217-093130-iter-03-R4-P0-2.log`）
+- **真实门禁验证**：`npm run typecheck && npm test && npm run build && npm run build:server` 通过 · Commit：`pending-commit`
+- **踩坑 / 新约束**：无
+- **下一棒入口**：进入 `R4-P0-3`

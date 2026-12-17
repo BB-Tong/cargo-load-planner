@@ -510,6 +510,15 @@ export function sequencePlacementsBySupport(placements: Placement3D[]): Placemen
   return ordered;
 }
 
+/**
+ * Sequence placements by support dependency and number them sequentially.
+ * Shared by the browser draft bridge, local step CSV, print preview and any
+ * one-off output so every entry point presents the same construction order.
+ */
+export function sequencePlacementsWithSteps(placements: Placement3D[]): Placement3D[] {
+  return sequencePlacementsBySupport(placements).map((p, idx) => ({ ...p, loadStepNo: idx + 1 }));
+}
+
 /** Real-time hard constraint validation for 3D drag / manual editing */
 export function validateUnitMove(
   candidate: Placement3D,
@@ -1682,10 +1691,7 @@ export function buildContainerStepsCsv(
           ],
     ),
   );
-  const orderedPlacements = container.placements
-    .map((p, idx) => ({ p, idx }))
-    .sort((a, b) => a.p.loadStepNo - b.p.loadStepNo || a.idx - b.idx)
-    .map(({ p }) => p);
+  const orderedPlacements = sequencePlacementsWithSteps(container.placements);
   for (const p of orderedPlacements) {
     const dims = `${p.sizeXMm}×${p.sizeYMm}×${p.sizeZMm}`;
     const orient = isEn

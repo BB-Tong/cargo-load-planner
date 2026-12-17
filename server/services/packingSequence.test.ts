@@ -122,4 +122,52 @@ describe('server draft revalidation support-aware construction order (R3-P0-5b)'
     expect(placements.map((p) => p.unitId)).toEqual(['indep', 'lower2', 'upper2']);
     expect(placements.map((p) => p.loadStepNo)).toEqual([1, 2, 3]);
   });
+
+  it('returns both supporters before an upper pallet resting across two floor pallets in server drafts and CSV (R4-P0-2)', () => {
+    const supportA = makeUnit('support-a', 'A', 400, 1000);
+    const supportB = makeUnit('support-b', 'A', 400, 1000);
+    const upper: LoadingUnit = {
+      ...makeUnit('upper2', 'B', 600, 100),
+      lengthMm: 2200,
+      heightMm: 800,
+    };
+
+    const result = revalidateDraftContainers({
+      draftContainers: [
+        {
+          id: 'ctn-seq-3',
+          containerCode: '20GP',
+          // Client sends upper first; support B sits deeper than upper's door edge.
+          placements: [
+            { unitId: upper.id, posXMm: 200, posYMm: 0, posZMm: 1000 },
+            { unitId: supportB.id, posXMm: 1200, posYMm: 0, posZMm: 0 },
+            { unitId: supportA.id, posXMm: 0, posYMm: 0, posZMm: 0 },
+          ],
+        },
+      ],
+      planUnitIds: [supportA.id, supportB.id, upper.id],
+      units: [supportA, supportB, upper],
+      containerSpecs: SEED_CONTAINERS,
+      rule: SEED_LOADING_RULE,
+      repack: SEED_REPACK_CONFIG,
+      strategySnapshot: DEFAULT_STRATEGY,
+    });
+
+    const placements = result.containers[0].placements;
+    expect(placements.map((p) => p.unitId)).toEqual(['support-a', 'support-b', 'upper2']);
+    expect(placements.map((p) => p.loadStepNo)).toEqual([1, 2, 3]);
+
+    const csv = buildContainerStepsCsv(result.containers[0], [order.orderNo]);
+    const rows = csv.content
+      .replace(/^﻿/, '')
+      .split('\n')
+      .slice(4)
+      .filter((line) => /^\d+,/.test(line));
+    expect(rows.map((line) => line.split(',')[2])).toEqual([
+      'PLT-support-a',
+      'PLT-support-b',
+      'PLT-upper2',
+    ]);
+    expect(rows.map((line) => line.split(',')[0])).toEqual(['1', '2', '3']);
+  });
 });

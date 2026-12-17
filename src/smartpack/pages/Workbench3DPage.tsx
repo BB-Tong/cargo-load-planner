@@ -26,7 +26,7 @@ import { PlanVersionsModal } from '../components/PlanVersionsModal';
 import { SmartPackViewport } from '../components/SmartPackViewport';
 import { exportContainerStepsCsv } from '../csvDownload';
 import { loadDraftFromSession } from '../draftRecovery';
-import { validateUnitMove } from '../engine';
+import { sequencePlacementsWithSteps, validateUnitMove } from '../engine';
 import {
   getEffectiveOperationalContainers,
   isEffectiveOperationalContainer,
@@ -47,6 +47,17 @@ export function selectMatchedWorkbenchDraft(params: {
   if (!currentPlan || !editorDraft || editorDraft.planId !== currentPlan.id) return null;
   if (!editorDraft.containers.every((c) => c.planId === currentPlan.id)) return null;
   return editorDraft;
+}
+
+/**
+ * Ordered placements for the print preview / step list (R4-P0-2). Uses the
+ * same support-aware construction sequence as the server and local CSV so a
+ * supporting pallet is never printed after the pallet it carries.
+ */
+export function sequencedContainerPlacements(
+  placements: SolvedContainer['placements'],
+): SolvedContainer['placements'] {
+  return sequencePlacementsWithSteps(placements);
 }
 
 export function Workbench3DPage() {
@@ -179,13 +190,18 @@ export function Workbench3DPage() {
     matchedDraft.activeContainerId,
   );
   const containerSpec = containers.find((c) => c.code === activeCtn?.containerCode) ?? containers[0];
-  const selectedPlacement = activeCtn?.placements.find((p) => p.unitId === matchedDraft.selectedUnitId) ?? null;
+  const sequencedActivePlacements = activeCtn ? sequencedContainerPlacements(activeCtn.placements) : [];
+  const selectedPlacement =
+    sequencedActivePlacements.find((p) => p.unitId === matchedDraft.selectedUnitId) ?? null;
 
   const placedInDraftIds = new Set(effectiveContainers.flatMap((c) => c.placements.map((p) => p.unitId)));
   const unplannedUnits = units.filter((u) => currentPlan.orderIds.includes(u.orderId) && !placedInDraftIds.has(u.id));
   const activePrintCtn = printCtn
     ? effectiveContainers.find((c) => c.id === printCtn.id && c.planId === currentPlan.id) ?? null
     : null;
+  const sequencedPrintPlacements = activePrintCtn
+    ? sequencedContainerPlacements(activePrintCtn.placements)
+    : [];
 
   const handleExportSteps = () => {
     if (!activeCtn || !isEffectiveOperationalContainer(activeCtn)) return;
@@ -689,7 +705,7 @@ export function Workbench3DPage() {
                   </tr>
                 </thead>
                 <tbody>
-                  {activeCtn.placements.map((p) => (
+                  {sequencedActivePlacements.map((p) => (
                     <tr
                       key={p.unitId}
                       onClick={() => setEditorSelectedUnit(p.unitId)}
@@ -989,7 +1005,7 @@ export function Workbench3DPage() {
                   </tr>
                 </thead>
                 <tbody>
-                  {activePrintCtn.placements.map((p) => (
+                  {sequencedPrintPlacements.map((p) => (
                     <tr key={p.unitId}>
                       <td className="num border border-line-strong px-2 py-1.5 font-mono font-bold">{p.loadStepNo}</td>
                       <td className="num border border-line-strong px-2 py-1.5 font-mono">{p.unitCode}</td>

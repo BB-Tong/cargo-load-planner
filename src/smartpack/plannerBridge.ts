@@ -2,7 +2,7 @@ import { lineIdOfUnit, unitIdOf } from '../domain/geometry';
 import { createVehicle } from '../domain/presets';
 import { defaultSettings } from '../domain/settings';
 import type { CargoLine, Customer, ItemSpec, Orientation, PackagingKind, Placement, Plan, Stop, Vehicle } from '../domain/types';
-import { evaluateContainer, type StrategyPolicySnapshot } from './engine';
+import { evaluateContainer, sequencePlacementsWithSteps, type StrategyPolicySnapshot } from './engine';
 import type {
   BearingLevel,
   ContainerTypeSpec,
@@ -221,7 +221,7 @@ export function extractDraftFromPlannerPlan(params: {
 
   const nextContainers: SolvedContainer[] = prevContainers.map((c) => {
     const spec = containerSpecs.find((s) => s.code === c.containerCode) ?? containerSpecs[0];
-    const nextPlacements: Placement3D[] = [];
+    const rawPlacements: Placement3D[] = [];
 
     for (const pl of Object.values(plannerPlan.placements)) {
       if (pl.vehicleId !== c.id) continue;
@@ -235,7 +235,7 @@ export function extractDraftFromPlannerPlan(params: {
       const sizeYMm = rotated90 ? u.lengthMm : u.widthMm;
       const sizeZMm = u.heightMm;
 
-      nextPlacements.push({
+      rawPlacements.push({
         unitId: u.id,
         unitCode: u.unitCode,
         unitName: u.unitName,
@@ -260,13 +260,13 @@ export function extractDraftFromPlannerPlan(params: {
       });
     }
 
-    nextPlacements.sort(
-      (a, b) => a.posXMm - b.posXMm || a.posZMm - b.posZMm || a.posYMm - b.posYMm || b.grossWeightKg - a.grossWeightKg,
-    );
-    nextPlacements.forEach((p, idx) => {
-      p.loadStepNo = idx + 1;
+    // Support-aware construction sequence (R4-P0-2): keep the same order as the
+    // server CSV / 3D replay instead of sorting by raw X (which could emit an
+    // upper pallet before the supporter it rests on).
+    const nextPlacements = sequencePlacementsWithSteps(rawPlacements);
+    for (const p of nextPlacements) {
       if (p.isHazmat) p.braceNote = '危险品靠门区隔离，严禁上方压货';
-    });
+    }
 
     const evalRes = evaluateContainer(
       nextPlacements,
