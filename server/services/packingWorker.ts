@@ -148,6 +148,140 @@ export function computePlanMetrics(
   };
 }
 
+/**
+ * Complete server-side job-output qualification shared by the step CSV export route
+ * (R5-P0-2). Reuses revalidateDraftContainers for per-pallet physical validation over
+ * effective containers (including dangling pallets left after a support was removed),
+ * then enforces participating-pallet completeness (no unplaced pallets).
+ *
+ * `operationalSelected` marks a selected/partially-voided plan that still owns active
+ * occupancy: pallets released by voided containers are no longer participating, so the
+ * remaining effective containers retain their operational export permission.
+ */
+export function qualifyContainerJobOutput(params: {
+  containers: SolvedContainer[];
+  planId?: string;
+  operationalSelected: boolean;
+  planUnplacedCount: number;
+  planUnplacedUnitIds: string[];
+  units: LoadingUnit[];
+  containerSpecs: ContainerTypeSpec[];
+  rule: LoadingRuleConfig;
+  repack: RepackConfig;
+  strategySnapshot: LoadingStrategy;
+  oceanRules?: OceanDestRule[];
+  orders?: Array<Pick<KdOrder, 'id' | 'destCountry' | 'shippingLine'>>;
+  fallbackDestCountry?: string;
+}): void {
+  const voidedPlacementIds = new Set(
+    params.containers
+      .filter((c) => c.status === 'VOIDED')
+      .flatMap((c) => c.placements.map((p) => p.unitId)),
+  );
+  const allPlacementIds = params.containers.flatMap((c) => c.placements.map((p) => p.unitId));
+  const effectivePlacementIds = params.containers
+    .filter((c) => c.status !== 'VOIDED')
+    .flatMap((c) => c.placements.map((p) => p.unitId));
+  const eligibleStoredUnplaced = params.operationalSelected
+    ? params.planUnplacedUnitIds.filter((id) => !voidedPlacementIds.has(id))
+    : params.planUnplacedUnitIds;
+  const planUnitIds = Array.from(
+    new Set(
+      params.operationalSelected
+        ? [...effectivePlacementIds, ...eligibleStoredUnplaced]
+        : [...allPlacementIds, ...eligibleStoredUnplaced],
+    ),
+  );
+
+  // Per-pallet physical validation over effective containers only, using the same
+  // validateUnitMove verdict as revalidateDraftContainers. Voided containers and
+  // container-level checks are deliberately skipped here: stored checks gate hard
+  // constraints separately, and dangling-pallet detection must not depend on them.
+  const unitMap = new Map(params.units.map((u) => [u.id, u]));
+  const allowedUnitSet = new Set(planUnitIds);
+  const seenUnitIds = new Set<string>();
+  for (const ctn of params.containers) {
+    if (ctn.status === 'VOIDED') continue;
+    const spec = params.containerSpecs.find((s) => s.code === ctn.containerCode);
+    if (!spec) {
+      throw new AppHttpError(400, 'INVALID_CONTAINER_CODE', `未知的柜型代码：${ctn.containerCode}`);
+    }
+    const normalizedPlacements: Placement3D[] = ctn.placements.map((p) => {
+      if (!Number.isFinite(p.posXMm) || !Number.isFinite(p.posYMm) || !Number.isFinite(p.posZMm)) {
+        throw new AppHttpError(422, 'INVALID_PLACEMENT_COORDINATES', `托盘 ${p.unitId} 包含非法坐标`);
+      }
+      const authUnit = unitMap.get(p.unitId);
+      if (!authUnit || !allowedUnitSet.has(p.unitId)) {
+        throw new AppHttpError(422, 'UNKNOWN_UNIT', `托盘 ${p.unitId} 不属于当前方案`);
+      }
+      if (seenUnitIds.has(p.unitId)) {
+        throw new AppHttpError(422, 'DUPLICATE_UNIT', `托盘 ${authUnit.unitCode} 在多个柜中重复出现`);
+      }
+      seenUnitIds.add(p.unitId);
+      const rotated = Boolean(p.rotated90) && authUnit.allowYaw90;
+      return {
+        unitId: authUnit.id,
+        unitCode: authUnit.unitCode,
+        unitName: authUnit.unitName,
+        partSummary: authUnit.partSummary,
+        orderId: authUnit.orderId,
+        orderNo: authUnit.orderNo,
+        loadStepNo: p.loadStepNo,
+        posXMm: Math.round(p.posXMm),
+        posYMm: Math.round(p.posYMm),
+        posZMm: Math.round(p.posZMm),
+        sizeXMm: rotated ? authUnit.widthMm : authUnit.lengthMm,
+        sizeYMm: rotated ? authUnit.lengthMm : authUnit.widthMm,
+        sizeZMm: authUnit.heightMm,
+        rotated90: rotated,
+        layerNo: p.layerNo,
+        grossWeightKg: authUnit.grossWeightKg,
+        bearingLevel: authUnit.bearingLevel,
+        ...(authUnit.maxLoadOnTopKg !== undefined ? { maxLoadOnTopKg: authUnit.maxLoadOnTopKg } : {}),
+        isHazmat: authUnit.isHazmat,
+        ...(authUnit.hazmatClass ? { hazmatClass: authUnit.hazmatClass } : {}),
+      };
+    });
+    for (const placement of normalizedPlacements) {
+      const check = validateUnitMove(
+        placement,
+        normalizedPlacements,
+        spec,
+        params.rule,
+        params.repack,
+        params.strategySnapshot.crossPalletSupport,
+      );
+      if (!check.ok) {
+        throw new AppHttpError(
+          422,
+          'PHYSICAL_VALIDATION_FAILED',
+          `第 ${ctn.containerSeq} 柜托盘 ${placement.unitCode} 违反物理约束：${check.reasons[0]}`,
+          { containerId: ctn.id, unitId: placement.unitId, reasons: check.reasons },
+        );
+      }
+    }
+  }
+
+  const effectivePlaced = new Set(effectivePlacementIds);
+  const unplacedUnitIds = Array.from(new Set(planUnitIds.filter((id) => !effectivePlaced.has(id))));
+  if (unplacedUnitIds.length > 0) {
+    throw new AppHttpError(
+      422,
+      'UNPLACED_UNITS_REMAIN',
+      `方案仍有 ${unplacedUnitIds.length} 个托盘未装入有效作业柜，禁止导出作业步骤卡`,
+      { unplacedCount: unplacedUnitIds.length, unplacedUnitIds },
+    );
+  }
+  if (!params.operationalSelected && params.planUnplacedCount > 0) {
+    throw new AppHttpError(
+      422,
+      'UNPLACED_UNITS_REMAIN',
+      `方案仍有 ${params.planUnplacedCount} 个托盘未装入有效作业柜，禁止导出作业步骤卡`,
+      { unplacedCount: params.planUnplacedCount, unplacedUnitIds: [] },
+    );
+  }
+}
+
 export interface DraftPlacementInput {
   unitId: string;
   posXMm: number;

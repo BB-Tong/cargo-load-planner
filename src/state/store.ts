@@ -2,7 +2,7 @@ import { produce, type Draft } from 'immer';
 import { create } from 'zustand';
 import { createSeedPlan } from '../data/seed';
 import { stopColor } from '../domain/colors';
-import { allowedOrientations, lineIdOfUnit, orientedSize, unitIdOf } from '../domain/geometry';
+import { allowedOrientations, footprintOverlap, isBulk, lineIdOfUnit, orientedSize, placementBox, unitIdOf } from '../domain/geometry';
 import { uid } from '../domain/ids';
 import { createVehicle } from '../domain/presets';
 import { defaultSettings } from '../domain/settings';
@@ -266,6 +266,55 @@ function normaliseSequences(d: Draft<Plan>) {
   [...d.stops].sort((a, b) => a.sequence - b.sequence).forEach((s, i) => (s.sequence = i + 1));
 }
 
+const SUPPORT_CONTACT_TOL_M = 0.02;
+const SUPPORT_AREA_EPS_M2 = 1e-6;
+
+/**
+ * Removes the requested units and any remaining pallets left without a valid lower
+ * supporter (transitively), so unloading a bottom pallet cannot leave a floating pallet
+ * in the vehicle. Uses the same support-contact semantics as the rules engine.
+ */
+export function removePlacementsWithDependents(d: Draft<Plan>, requestedIds: Iterable<Id>): void {
+  const specByLine = new Map(d.lines.map((line) => [line.id, line.spec]));
+  const removed = new Set<Id>();
+  for (const id of requestedIds) {
+    if (d.placements[id]) removed.add(id);
+  }
+  let changed = true;
+  while (changed) {
+    changed = false;
+    const boxes = new Map<Id, ReturnType<typeof placementBox>>();
+    for (const [unitId, placement] of Object.entries(d.placements)) {
+      if (removed.has(unitId)) continue;
+      const spec = specByLine.get(lineIdOfUnit(unitId));
+      if (!spec || isBulk(spec)) continue;
+      boxes.set(unitId, placementBox(placement, spec));
+    }
+    for (const [unitId, box] of boxes) {
+      if (box.min.z <= d.settings.overlapTolerance) continue;
+      const placement = d.placements[unitId];
+      let supported = false;
+      for (const [otherId, other] of boxes) {
+        if (otherId === unitId) continue;
+        if (d.placements[otherId].vehicleId !== placement.vehicleId) continue;
+        if (
+          other.min.z < box.min.z &&
+          Math.abs(box.min.z - other.max.z) <= SUPPORT_CONTACT_TOL_M &&
+          footprintOverlap(box, other) > SUPPORT_AREA_EPS_M2
+        ) {
+          supported = true;
+          break;
+        }
+      }
+      if (!supported) {
+        removed.add(unitId);
+        changed = true;
+      }
+    }
+  }
+  for (const unitId of removed) delete d.placements[unitId];
+}
+
 function createEmptySessionPlan(): Plan {
   const emptyVehicle = createVehicle('container-40hc', 'empty-session-vehicle');
   emptyVehicle.name = '';
@@ -514,7 +563,7 @@ export const useStore = create<StoreState>()((set, get) => {
     },
     unplaceUnits: (unitIds) =>
       commit('Remove from vehicle', (d) => {
-        for (const id of unitIds) delete d.placements[id];
+        removePlacementsWithDependents(d, unitIds);
       }),
     assignCompartment: (unitId, vehicleId, compartmentId) =>
       commit('Fill compartment', (d) => {

@@ -3238,6 +3238,155 @@ describe('plans solver worker, 3D revalidation, versioning, rollback & RBAC', ()
     }
   }, 20_000);
 
+  it('blocks steps.csv for unplaced or physically dangling candidates and keeps selected partial-void containers operable (R5-P0-2)', async () => {
+    const env = loadEnv({ NODE_ENV: 'test' });
+    const { pool, plans, units, readyOrder } = createPlansTestPool(users);
+    const runner: PackingRunner = createWorkerPackingRunner();
+    const app = await buildApp({ env, pool, logger: false, packingRunner: runner });
+    try {
+      const plannerToken = await signAccessToken(
+        { sub: plannerId, orgId, role: 'LOAD_PLANNER', username: 'planner_aion' },
+        env.JWT_SECRET,
+      );
+      const opToken = await signAccessToken(
+        { sub: operatorId, orgId, role: 'OPERATOR', username: 'operator_aion' },
+        env.JWT_SECRET,
+      );
+      const solveRes = await app.inject({
+        method: 'POST',
+        url: '/api/v1/plans/solve',
+        headers: { authorization: `Bearer ${plannerToken}` },
+        payload: { orderIds: [readyOrder.id], strategy: DEFAULT_STRATEGY },
+      });
+      expect(solveRes.statusCode).toBe(201);
+      const solvedPlans = solveRes.json().plans as LoadingPlanCandidate[];
+      const solvedPlan =
+        solvedPlans.find((p) => p.isRecommended && p.containers.length >= 2) ??
+        solvedPlans.find((p) => p.isRecommended) ??
+        solvedPlans.find((p) => p.containers.length >= 2)!;
+      expect(solvedPlan).toBeDefined();
+      const storedPlan = plans.find((p) => p.id === solvedPlan.id)!;
+      const originalContainers = structuredClone(storedPlan.containers_json);
+      const originalUnplacedCount = storedPlan.unplaced_count;
+      const originalUnplacedIds = structuredClone(storedPlan.unplaced_unit_ids);
+      const originalTotalContainers = storedPlan.total_containers;
+      const baseCtn = (originalContainers as SolvedContainer[])[0];
+
+      // 1. Candidate with an unplaced participating pallet is blocked from step CSV export.
+      storedPlan.unplaced_count = 1;
+      storedPlan.unplaced_unit_ids = ['unit-unplaced-probe'];
+      const unplacedRes = await app.inject({
+        method: 'GET',
+        url: `/api/v1/plans/${storedPlan.id}/containers/${encodeURIComponent(baseCtn.id)}/steps.csv`,
+        headers: { authorization: `Bearer ${plannerToken}` },
+      });
+      expect(unplacedRes.statusCode).toBe(422);
+      expect(unplacedRes.json().error.code).toBe('UNPLACED_UNITS_REMAIN');
+      expect(unplacedRes.json().error.details).toMatchObject({
+        unplacedCount: 1,
+        unplacedUnitIds: ['unit-unplaced-probe'],
+      });
+
+      // Count-only legacy indicator must also block export.
+      storedPlan.unplaced_count = 1;
+      storedPlan.unplaced_unit_ids = [];
+      const countOnlyRes = await app.inject({
+        method: 'GET',
+        url: `/api/v1/plans/${storedPlan.id}/containers/${encodeURIComponent(baseCtn.id)}/steps.csv`,
+        headers: { authorization: `Bearer ${plannerToken}` },
+      });
+      expect(countOnlyRes.statusCode).toBe(422);
+      expect(countOnlyRes.json().error.code).toBe('UNPLACED_UNITS_REMAIN');
+
+      storedPlan.unplaced_count = originalUnplacedCount;
+      storedPlan.unplaced_unit_ids = originalUnplacedIds;
+
+      // 2. A dangling pallet (support removed) has no container hard-constraint failure but
+      // must still be rejected by the per-pallet physical validation shared with the browser.
+      const danglingUnit = units.find(
+        (u) =>
+          u.order_id === readyOrder.id &&
+          u.length_mm <= 2000 &&
+          u.width_mm <= 2000 &&
+          u.height_mm <= 1200,
+      )!;
+      expect(danglingUnit).toBeDefined();
+      const danglingCtn: SolvedContainer = {
+        ...baseCtn,
+        placements: [
+          {
+            unitId: danglingUnit.id,
+            unitCode: danglingUnit.unit_code,
+            unitName: danglingUnit.unit_name,
+            partSummary: danglingUnit.part_summary,
+            orderId: danglingUnit.order_id,
+            orderNo: danglingUnit.order_no,
+            loadStepNo: 1,
+            posXMm: 100,
+            posYMm: 0,
+            posZMm: 1000,
+            sizeXMm: danglingUnit.length_mm,
+            sizeYMm: danglingUnit.width_mm,
+            sizeZMm: danglingUnit.height_mm,
+            rotated90: false,
+            layerNo: 2,
+            grossWeightKg: danglingUnit.gross_weight_kg,
+            bearingLevel: danglingUnit.bearing_level,
+            isHazmat: false,
+          },
+        ],
+        unitCount: 1,
+        cargoWeightKg: danglingUnit.gross_weight_kg,
+      };
+      storedPlan.containers_json = [danglingCtn];
+      storedPlan.total_containers = 1;
+      const danglingRes = await app.inject({
+        method: 'GET',
+        url: `/api/v1/plans/${storedPlan.id}/containers/${encodeURIComponent(danglingCtn.id)}/steps.csv`,
+        headers: { authorization: `Bearer ${plannerToken}` },
+      });
+      expect(danglingRes.statusCode).toBe(422);
+      expect(danglingRes.json().error.code).toBe('PHYSICAL_VALIDATION_FAILED');
+      expect(JSON.stringify(danglingRes.json().error.details)).toContain('悬空');
+
+      storedPlan.containers_json = originalContainers;
+      storedPlan.total_containers = originalTotalContainers;
+      storedPlan.unplaced_count = originalUnplacedCount;
+      storedPlan.unplaced_unit_ids = originalUnplacedIds;
+
+      // 3. Selected plan partially voided keeps remaining effective container operable.
+      if (solvedPlan.containers.length >= 2) {
+        const selectRes = await app.inject({
+          method: 'POST',
+          url: `/api/v1/plans/${solvedPlan.id}/select`,
+          headers: { authorization: `Bearer ${plannerToken}` },
+          payload: { expectedVersion: Number(storedPlan.version) },
+        });
+        expect(selectRes.statusCode).toBe(200);
+        const selectedPlan = selectRes.json().plan as LoadingPlanCandidate;
+        const voidRes = await app.inject({
+          method: 'POST',
+          url: `/api/v1/plans/${solvedPlan.id}/void-containers`,
+          headers: { authorization: `Bearer ${plannerToken}` },
+          payload: { containerIds: [selectedPlan.containers[0].id], expectedVersion: selectedPlan.version },
+        });
+        expect(voidRes.statusCode).toBe(200);
+        const activeCtn = (voidRes.json().plan as LoadingPlanCandidate).containers.find(
+          (c) => c.status !== 'VOIDED',
+        )!;
+        expect(activeCtn).toBeDefined();
+        const activeRes = await app.inject({
+          method: 'GET',
+          url: `/api/v1/plans/${solvedPlan.id}/containers/${encodeURIComponent(activeCtn.id)}/steps.csv`,
+          headers: { authorization: `Bearer ${opToken}` },
+        });
+        expect(activeRes.statusCode).toBe(200);
+      }
+    } finally {
+      await app.close();
+    }
+  }, 20_000);
+
   it('enforces plan hazmat isolation and no-merge strategy on repack, draft save and select (R3-P0-8)', async () => {
     const env = loadEnv({ NODE_ENV: 'test' });
     const { pool, orders, units, plans, readyOrder, aionItOrder } = createPlansTestPool(users);

@@ -1,6 +1,7 @@
 import { Forklift, Redo2, RotateCw, Trash2, Undo2 } from 'lucide-react';
 import { useEffect, useMemo, useRef } from 'react';
 import { lineIdOfUnit } from '../../domain/geometry';
+import { t } from '../../i18n';
 import { Viewport } from '../../scene/Viewport';
 import { useStore, type ViewMode } from '../../state/store';
 import { Button, IconButton } from '../../ui/common/Button';
@@ -8,7 +9,7 @@ import { SegmentedControl } from '../../ui/common/fields';
 import { PlanView } from '../../ui/shell/PlanView';
 import { SimulationPanel } from '../../ui/shell/SimulationPanel';
 import { useLoadSimulation } from '../../ui/shell/navigation';
-import { reevaluateContainersWithOceanRules } from '../engine';
+import { reevaluateContainersWithOceanRules, validateUnitMove } from '../engine';
 import { getEffectiveOperationalContainers } from '../operationalContainers';
 import { extractDraftFromPlannerPlan, smartpackToPlannerPlan } from '../plannerBridge';
 import { useSmartPackStore } from '../store';
@@ -60,6 +61,60 @@ export function syncSmartPackPlanToNativeStore(params: {
     nativeState.setActiveVehicle(params.activeContainerId);
   }
   return true;
+}
+
+/**
+ * Attaches per-pallet physical validation findings to effective containers after a native
+ * 3D edit (R5-P0-2). Container-level evaluateContainer checks alone cannot detect a pallet
+ * left hanging after its supporting pallet moved away; keeping the same per-pallet
+ * validateUnitMove verdict as the server makes print/step CSV gating read the same reason.
+ */
+export function annotatePhysicalValidation(
+  containers: SolvedContainer[],
+  containerSpecs: ContainerTypeSpec[],
+  loadingRule: LoadingRuleConfig,
+  repackConfig: RepackConfig,
+  strategySnapshot: LoadingPlanCandidate['strategySnapshot'],
+): SolvedContainer[] {
+  return containers.map((container) => {
+    if (container.status === 'VOIDED') return container;
+    const spec = containerSpecs.find((cs) => cs.code === container.containerCode) ?? containerSpecs[0];
+    if (!spec) return container;
+    const reasons: string[] = [];
+    for (const placement of container.placements) {
+      const check = validateUnitMove(
+        placement,
+        container.placements,
+        spec,
+        loadingRule,
+        repackConfig,
+        strategySnapshot.crossPalletSupport,
+      );
+      if (!check.ok) {
+        reasons.push(`${placement.unitCode}：${check.reasons.join('；')}`);
+      }
+    }
+    const baseItems = container.checks.items.filter((item) => item.code !== 'PHYSICAL_VALIDATION');
+    if (reasons.length === 0) {
+      return { ...container, checks: { ...container.checks, items: baseItems } };
+    }
+    return {
+      ...container,
+      checks: {
+        ...container.checks,
+        items: [
+          ...baseItems,
+          {
+            code: 'PHYSICAL_VALIDATION',
+            label: t('sp.check.PHYSICAL_VALIDATION'),
+            actualText: reasons.join('；'),
+            thresholdText: t('sp.check.PHYSICAL_VALIDATION_THRESHOLD'),
+            status: 'FAIL' as const,
+          },
+        ],
+      },
+    };
+  });
 }
 
 /**
@@ -235,16 +290,22 @@ export function SmartPackViewport({
           repackConfig,
           strategySnapshot: plan.strategySnapshot,
         });
-        const reevaluatedContainers = reevaluateContainersWithOceanRules({
-          containers: extracted.containers,
+        const reevaluatedContainers = annotatePhysicalValidation(
+          reevaluateContainersWithOceanRules({
+            containers: extracted.containers,
+            containerSpecs,
+            orders,
+            oceanRules,
+            loadingRule,
+            repackConfig,
+            fallbackDestCountry: plan.destCountry,
+            strategySnapshot: plan.strategySnapshot,
+          }),
           containerSpecs,
-          orders,
-          oceanRules,
           loadingRule,
           repackConfig,
-          fallbackDestCountry: plan.destCountry,
-          strategySnapshot: plan.strategySnapshot,
-        });
+          plan.strategySnapshot,
+        );
         // Update signature so our own write doesn't trigger a redundant replacePlan loop
         lastPushedSignature.current = JSON.stringify({
           planId: plan.id,

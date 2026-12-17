@@ -43,6 +43,7 @@ import {
 import { recordAuditLog } from '../services/audit';
 import {
   computePlanMetrics,
+  qualifyContainerJobOutput,
   revalidateDraftContainers,
   type PackingRunner,
 } from '../services/packingWorker';
@@ -2289,6 +2290,35 @@ export function registerPlanRoutes(
             },
           );
         }
+        // R5-P0-2: complete job-output qualification shared with browser print/local CSV.
+        // Per-pallet physical validation runs over effective containers (catching dangling
+        // pallets after a support is removed) and participating-pallet completeness blocks
+        // unplaced candidates, while an operational selected/partially-voided plan keeps
+        // permission for its remaining effective containers.
+        const operationalSelected =
+          plan.plan_status === 'SELECTED' ||
+          (plan.plan_status === 'PARTIAL_VOID' &&
+            (await planHasOperationalOccupancy(client, auth.organizationId, plan.id)));
+        const [master, planOrders, planUnits] = await Promise.all([
+          loadMasterContext(client, auth.organizationId),
+          loadOrdersForPlan(client, auth.organizationId, plan.order_ids),
+          loadUnitsForOrders(client, auth.organizationId, plan.order_ids),
+        ]);
+        qualifyContainerJobOutput({
+          containers: plan.containers_json,
+          planId: plan.id,
+          operationalSelected,
+          planUnplacedCount: plan.unplaced_count,
+          planUnplacedUnitIds: plan.unplaced_unit_ids,
+          units: planUnits,
+          containerSpecs: master.containerSpecs,
+          rule: master.loadingRule,
+          repack: master.repackConfig,
+          strategySnapshot: plan.strategy_snapshot_json,
+          oceanRules: master.oceanRules,
+          orders: planOrders,
+          fallbackDestCountry: plan.dest_country,
+        });
         return buildContainerStepsCsv(ctn, plan.order_nos, lang);
       });
 

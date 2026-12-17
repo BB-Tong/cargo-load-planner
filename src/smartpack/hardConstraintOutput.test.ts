@@ -1,12 +1,31 @@
 import { describe, expect, it } from 'vitest';
-import { evaluateContainer } from './engine';
-import { getPlanHardConstraintBlockers } from './pages/Workbench3DPage';
-import { SEED_CONTAINERS, SEED_LOADING_RULE, SEED_REPACK_CONFIG } from './seedData';
-import type { ContainerCheckReport, Placement3D, SolvedContainer } from './types';
+import { evaluateContainer, getHardConstraintFailures as getHardConstraintFailuresForTest } from './engine';
+import {
+  getPlanHardConstraintBlockers,
+  getPlanJobOutputQualification,
+  isOperationalSelectedPlan,
+} from './pages/Workbench3DPage';
+import {
+  DEFAULT_STRATEGY,
+  SEED_CONTAINERS,
+  SEED_LOADING_RULE,
+  SEED_REPACK_CONFIG,
+} from './seedData';
+import type {
+  BearingLevel,
+  ContainerCheckReport,
+  LoadingPlanCandidate,
+  Placement3D,
+  SolvedContainer,
+} from './types';
 
 const c20 = SEED_CONTAINERS.find((c) => c.code === '20GP')!;
 
-function makePlacement(unitId: string, grossWeightKg: number): Placement3D {
+function makePlacement(
+  unitId: string,
+  grossWeightKg: number,
+  overrides: Partial<Placement3D> = {},
+): Placement3D {
   return {
     unitId,
     unitCode: `PLT-${unitId}`,
@@ -26,6 +45,7 @@ function makePlacement(unitId: string, grossWeightKg: number): Placement3D {
     grossWeightKg,
     bearingLevel: 'A',
     isHazmat: false,
+    ...overrides,
   };
 }
 
@@ -96,5 +116,174 @@ describe('Workbench hard-constraint output gating (R4-P0-3)', () => {
         makeContainer('ctn-voided', 2, failingChecks, 'VOIDED'),
       ]),
     ).toHaveLength(0);
+  });
+});
+
+
+function makeContainerWithPlacements(
+  id: string,
+  placements: Placement3D[],
+  status: SolvedContainer['status'] = 'WAIT_OP',
+  containerSeq = 1,
+): SolvedContainer {
+  const checks = evaluateContainer(
+    placements,
+    c20,
+    SEED_LOADING_RULE,
+    SEED_REPACK_CONFIG,
+    undefined,
+    undefined,
+    DEFAULT_STRATEGY,
+  ).checks;
+  return {
+    id,
+    planId: 'plan-support',
+    orderId: 'ord-floor',
+    orderNo: 'ORD-FLOOR',
+    virtualCtnNo: null,
+    containerSeq,
+    containerCode: '20GP',
+    status,
+    hasHazmat: false,
+    unitCount: placements.length,
+    cargoWeightKg: placements.reduce((sum, p) => sum + p.grossWeightKg, 0),
+    volumeLoadPct: 20,
+    usedVolumeM3: 5,
+    placements,
+    checks,
+  };
+}
+
+function candidatePlan(
+  containers: SolvedContainer[],
+  overrides: Partial<LoadingPlanCandidate> = {},
+): Pick<LoadingPlanCandidate, 'id' | 'planStatus' | 'containers' | 'unplacedCount' | 'unplacedUnitIds'> {
+  return {
+    id: 'plan-support',
+    planStatus: 'CANDIDATE',
+    containers,
+    unplacedCount: 0,
+    unplacedUnitIds: [],
+    ...overrides,
+  };
+}
+
+describe('job output qualification blocks dangling and unplaced pallets (R5-P0-2)', () => {
+  const context = {
+    containerSpecs: SEED_CONTAINERS,
+    loadingRule: SEED_LOADING_RULE,
+    repackConfig: SEED_REPACK_CONFIG,
+    strategySnapshot: DEFAULT_STRATEGY,
+  };
+
+  it('flags a pallet left dangling after its support is removed even when container hard checks pass', () => {
+    const support = makePlacement('support', 200, {
+      unitCode: 'PLT-SUPPORT',
+      posXMm: 100,
+      posYMm: 0,
+      posZMm: 0,
+      sizeZMm: 1000,
+      bearingLevel: 'A' as BearingLevel,
+      maxLoadOnTopKg: 1000,
+    });
+    const upper = makePlacement('upper', 300, {
+      unitCode: 'PLT-UPPER',
+      posXMm: 100,
+      posYMm: 0,
+      posZMm: 1000,
+      sizeZMm: 800,
+      bearingLevel: 'B' as BearingLevel,
+      maxLoadOnTopKg: 0,
+    });
+
+    const intact = makeContainerWithPlacements('ctn-intact', [support, upper]);
+    expect(getHardConstraintFailuresForTest(intact.checks)).toHaveLength(0);
+    expect(getPlanHardConstraintBlockers([intact], context)).toHaveLength(0);
+
+    const dangling = makeContainerWithPlacements('ctn-dangling', [upper]);
+    // Container-level evaluateContainer does not flag dangling support.
+    expect(getHardConstraintFailuresForTest(dangling.checks)).toHaveLength(0);
+
+    const blockers = getPlanHardConstraintBlockers([dangling], context);
+    expect(blockers).toHaveLength(1);
+    expect(blockers[0].failures.some((f) => f.code === 'PHYSICAL_VALIDATION')).toBe(true);
+    expect(blockers[0].failures.map((f) => f.actualText).join(' ')).toContain('悬空');
+
+    // Context-free structural qualification and the full plan qualification both block.
+    expect(getPlanHardConstraintBlockers([dangling])[0].failures.map((f) => f.actualText).join(' ')).toContain('悬空');
+    const qualification = getPlanJobOutputQualification({
+      plan: candidatePlan([dangling]),
+      containers: [dangling],
+      context,
+    });
+    expect(qualification.blocked).toBe(true);
+    expect(qualification.blockers).toHaveLength(1);
+  });
+
+  it('blocks candidates with unplaced participating pallets but keeps partially voided selected containers operable', () => {
+    const pallet = makePlacement('p1', 200, { unitCode: 'PLT-P1' });
+    const active = makeContainerWithPlacements('ctn-active', [pallet], 'WAIT_OP', 1);
+    const voided = makeContainerWithPlacements(
+      'ctn-voided',
+      [makePlacement('p2', 200, { unitCode: 'PLT-P2' })],
+      'VOIDED',
+      2,
+    );
+
+    // Candidate with unplaced pallet metadata -> blocked.
+    const unplacedCandidate = getPlanJobOutputQualification({
+      plan: candidatePlan([active], { unplacedCount: 1, unplacedUnitIds: ['p-missing'] }),
+      containers: [active],
+      context,
+    });
+    expect(unplacedCandidate.blocked).toBe(true);
+    expect(unplacedCandidate.unplacedUnitIds).toEqual(['p-missing']);
+
+    // Candidate whose only unplaced indicator is the count (no ids) -> blocked.
+    expect(
+      getPlanJobOutputQualification({
+        plan: candidatePlan([active], { unplacedCount: 2, unplacedUnitIds: [] }),
+        containers: [active],
+        context,
+      }).blocked,
+    ).toBe(true);
+
+    // Candidate partially voided is not operational: released pallet in the voided container blocks.
+    const candidatePartial = getPlanJobOutputQualification({
+      plan: candidatePlan([active, voided], { planStatus: 'PARTIAL_VOID' }),
+      containers: [active],
+      operationalSelected: false,
+      context,
+    });
+    expect(candidatePartial.blocked).toBe(true);
+    expect(candidatePartial.unplacedUnitIds).toEqual(['p2']);
+
+    // Selected plan partially voided keeps permission for remaining effective container even though
+    // the released pallet id is recorded in unplacedUnitIds.
+    const selectedPartialPlan = candidatePlan([active, voided], {
+      planStatus: 'PARTIAL_VOID',
+      unplacedCount: 1,
+      unplacedUnitIds: ['p2'],
+    });
+    expect(isOperationalSelectedPlan(selectedPartialPlan, [{ currentPlanId: 'plan-support' }])).toBe(true);
+    const selectedPartial = getPlanJobOutputQualification({
+      plan: selectedPartialPlan,
+      containers: [active],
+      operationalSelected: true,
+      context,
+    });
+    expect(selectedPartial.blocked).toBe(false);
+    expect(selectedPartial.unplacedCount).toBe(0);
+
+    // Removing a participating pallet to the dock blocks the draft output.
+    const draftContainer = makeContainerWithPlacements('ctn-active', []);
+    const draftRemoved = getPlanJobOutputQualification({
+      plan: candidatePlan([active]),
+      containers: [draftContainer],
+      removedUnits: [{ id: 'p1' }],
+      context,
+    });
+    expect(draftRemoved.blocked).toBe(true);
+    expect(draftRemoved.unplacedUnitIds).toEqual(['p1']);
   });
 });

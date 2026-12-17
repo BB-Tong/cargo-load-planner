@@ -18,7 +18,7 @@ import {
   X,
 } from 'lucide-react';
 import { useEffect, useState } from 'react';
-import { useI18n, type MessageKey } from '../../i18n';
+import { t, useI18n, type MessageKey } from '../../i18n';
 import { Button } from '../../ui/common/Button';
 import { Card } from '../../ui/common/Card';
 import { SegmentedControl } from '../../ui/common/fields';
@@ -27,14 +27,28 @@ import { PlanVersionsModal } from '../components/PlanVersionsModal';
 import { SmartPackViewport } from '../components/SmartPackViewport';
 import { exportContainerStepsCsv } from '../csvDownload';
 import { loadDraftFromSession } from '../draftRecovery';
-import { getHardConstraintFailures, sequencePlacementsWithSteps, validateUnitMove } from '../engine';
+import {
+  SUPPORT_CONTACT_TOL_MM,
+  SUPPORT_FLOOR_TOL_MM,
+  SUPPORT_MIN_OVERLAP_MM2,
+  getHardConstraintFailures,
+  sequencePlacementsWithSteps,
+  validateUnitMove,
+} from '../engine';
 import {
   getEffectiveOperationalContainers,
   isEffectiveOperationalContainer,
   resolveEffectiveActiveContainer,
 } from '../operationalContainers';
 import { isSelectBlockedByUnsavedDraft, useSmartPackStore, type Editor3DDraft } from '../store';
-import type { LoadingPlanCandidate, SolvedContainer } from '../types';
+import type {
+  ContainerTypeSpec,
+  LoadingPlanCandidate,
+  LoadingRuleConfig,
+  LoadingUnit,
+  RepackConfig,
+  SolvedContainer,
+} from '../types';
 
 export function selectMatchedWorkbenchDraft(params: {
   hydrated: boolean;
@@ -68,25 +82,212 @@ export interface PlanHardConstraintBlocker {
   failures: SolvedContainer['checks']['items'];
 }
 
+export interface PlanContainerValidationContext {
+  containerSpecs: ContainerTypeSpec[];
+  loadingRule: LoadingRuleConfig;
+  repackConfig: RepackConfig;
+  strategySnapshot?: LoadingPlanCandidate['strategySnapshot'];
+}
+
+const PHYSICAL_VALIDATION_CODE = 'PHYSICAL_VALIDATION';
+
+function makePhysicalFailure(actualText: string): SolvedContainer['checks']['items'][number] {
+  return {
+    code: PHYSICAL_VALIDATION_CODE,
+    label: t('sp.check.PHYSICAL_VALIDATION'),
+    actualText,
+    thresholdText: t('sp.check.PHYSICAL_VALIDATION_THRESHOLD'),
+    status: 'FAIL',
+  };
+}
+
+function overlapAreaMm2(
+  a: { minX: number; maxX: number; minY: number; maxY: number },
+  b: { minX: number; maxX: number; minY: number; maxY: number },
+): number {
+  const ox = Math.max(0, Math.min(a.maxX, b.maxX) - Math.max(a.minX, b.minX));
+  const oy = Math.max(0, Math.min(a.maxY, b.maxY) - Math.max(a.minY, b.minY));
+  return ox * oy;
+}
+
+/** Context-free structural support check used when no container spec/rule context is available. */
+function structuralSupportReasons(placements: SolvedContainer['placements']): string[] {
+  const reasons: string[] = [];
+  for (const p of placements) {
+    if (p.posZMm <= SUPPORT_FLOOR_TOL_MM) continue;
+    let supported = false;
+    for (const other of placements) {
+      if (other.unitId === p.unitId) continue;
+      if (Math.abs(other.posZMm + other.sizeZMm - p.posZMm) > SUPPORT_CONTACT_TOL_MM) continue;
+      const area = overlapAreaMm2(
+        { minX: p.posXMm, maxX: p.posXMm + p.sizeXMm, minY: p.posYMm, maxY: p.posYMm + p.sizeYMm },
+        {
+          minX: other.posXMm,
+          maxX: other.posXMm + other.sizeXMm,
+          minY: other.posYMm,
+          maxY: other.posYMm + other.sizeYMm,
+        },
+      );
+      if (area > SUPPORT_MIN_OVERLAP_MM2) {
+        supported = true;
+        break;
+      }
+    }
+    if (!supported) reasons.push(`${p.unitCode}：悬空无有效下层支撑物`);
+  }
+  return reasons;
+}
+
 /**
- * Hard-constraint blockers for a candidate plan (R4-P0-3). A candidate with any
- * hard-constraint failure (e.g. FLOOR_LOAD=FAIL) is excluded from recommendation,
- * printing and step CSV export; voided containers are ignored.
+ * Per-pallet physical validation using the same `validateUnitMove` verdict as the server
+ * draft revalidation (R5-P0-2). Falls back to checking structural support when no
+ * container spec/loading rule context is supplied, and preserves an already annotated
+ * PHYSICAL_VALIDATION failure from the 3D draft bridge.
+ */
+export function getContainerPhysicalFailures(
+  container: SolvedContainer,
+  context?: PlanContainerValidationContext,
+): SolvedContainer['checks']['items'] {
+  if (context) {
+    const spec =
+      context.containerSpecs.find((s) => s.code === container.containerCode) ??
+      context.containerSpecs[0];
+    if (spec) {
+      const reasons: string[] = [];
+      for (const placement of container.placements) {
+        const check = validateUnitMove(
+          placement,
+          container.placements,
+          spec,
+          context.loadingRule,
+          context.repackConfig,
+          context.strategySnapshot?.crossPalletSupport ?? true,
+        );
+        if (!check.ok) {
+          reasons.push(`${placement.unitCode}：${check.reasons.join('；')}`);
+        }
+      }
+      return reasons.length > 0 ? [makePhysicalFailure(reasons.join('；'))] : [];
+    }
+  }
+  const annotated = container.checks.items.filter(
+    (item) => item.code === PHYSICAL_VALIDATION_CODE && item.status === 'FAIL',
+  );
+  if (annotated.length > 0) return annotated;
+  const structural = structuralSupportReasons(container.placements);
+  return structural.length > 0 ? [makePhysicalFailure(structural.join('；'))] : [];
+}
+
+/**
+ * Hard-constraint and per-pallet physical blockers for a candidate plan (R4-P0-3 / R5-P0-2).
+ * A candidate with any hard-constraint failure (e.g. FLOOR_LOAD=FAIL) or a per-pallet physical
+ * violation (e.g. a pallet left hanging after its supporter was removed) is excluded from
+ * recommendation, printing and step CSV export; voided containers are ignored.
  */
 export function getPlanHardConstraintBlockers(
   containers: SolvedContainer[],
+  context?: PlanContainerValidationContext,
 ): PlanHardConstraintBlocker[] {
   return getEffectiveOperationalContainers(containers)
-    .map((container) => ({
-      containerId: container.id,
-      containerSeq: container.containerSeq,
-      containerCode: container.containerCode,
-      failures: getHardConstraintFailures(container.checks),
-    }))
+    .map((container) => {
+      const hard = getHardConstraintFailures(container.checks);
+      const physical = getContainerPhysicalFailures(container, context);
+      const failures = [...hard, ...physical];
+      return {
+        containerId: container.id,
+        containerSeq: container.containerSeq,
+        containerCode: container.containerCode,
+        failures,
+      };
+    })
     .filter((entry) => entry.failures.length > 0);
 }
 
+export interface PlanJobOutputQualification {
+  blockers: PlanHardConstraintBlocker[];
+  unplacedUnitIds: string[];
+  unplacedCount: number;
+  blocked: boolean;
+}
+
+/**
+ * Complete browser-side job-output qualification shared by print preview and local step CSV
+ * (R5-P0-2): effective container status, container hard constraints, per-pallet physical
+ * validation, and participating-pallet completeness (no unplaced pallets). A selected plan
+ * that was partially voided keeps permission for its remaining effective containers, because
+ * units released by voided containers are no longer participating.
+ */
+export function isOperationalSelectedPlan(
+  plan: Pick<LoadingPlanCandidate, 'id' | 'planStatus'>,
+  units: Array<Pick<LoadingUnit, 'currentPlanId'>> = [],
+): boolean {
+  if (plan.planStatus === 'SELECTED') return true;
+  if (plan.planStatus !== 'PARTIAL_VOID') return false;
+  return units.some((unit) => unit.currentPlanId === plan.id);
+}
+
+export function getPlanJobOutputQualification(params: {
+  plan: Pick<
+    LoadingPlanCandidate,
+    'planStatus' | 'containers' | 'unplacedCount' | 'unplacedUnitIds'
+  > &
+    Partial<Pick<LoadingPlanCandidate, 'id'>>;
+  containers: SolvedContainer[];
+  removedUnits?: Array<Pick<LoadingUnit, 'id'>>;
+  context?: PlanContainerValidationContext;
+  operationalSelected?: boolean;
+  units?: Array<Pick<LoadingUnit, 'currentPlanId'>>;
+}): PlanJobOutputQualification {
+  const effectiveContainers = getEffectiveOperationalContainers(params.containers);
+  const blockers = getPlanHardConstraintBlockers(effectiveContainers, params.context);
+  const operationalSelected =
+    params.operationalSelected ??
+    isOperationalSelectedPlan(
+      { id: params.plan.id ?? '', planStatus: params.plan.planStatus },
+      params.units ?? [],
+    );
+  const placed = new Set(
+    effectiveContainers.flatMap((container) =>
+      container.placements.map((placement) => placement.unitId),
+    ),
+  );
+  const participating = new Set<string>();
+  if (operationalSelected) {
+    for (const container of effectiveContainers) {
+      for (const placement of container.placements) participating.add(placement.unitId);
+    }
+    for (const unit of params.removedUnits ?? []) participating.add(unit.id);
+  } else {
+    for (const container of params.containers) {
+      for (const placement of container.placements) participating.add(placement.unitId);
+    }
+    for (const container of params.plan.containers) {
+      for (const placement of container.placements) participating.add(placement.unitId);
+    }
+    for (const unit of params.removedUnits ?? []) participating.add(unit.id);
+    for (const unitId of params.plan.unplacedUnitIds ?? []) participating.add(unitId);
+  }
+  const unplacedUnitIds = Array.from(participating).filter((unitId) => !placed.has(unitId));
+  const countOnlyUnplaced =
+    !operationalSelected &&
+    params.plan.unplacedCount > 0 &&
+    unplacedUnitIds.length === 0;
+  const unplacedCount =
+    unplacedUnitIds.length > 0
+      ? unplacedUnitIds.length
+      : countOnlyUnplaced
+        ? params.plan.unplacedCount
+        : 0;
+  return {
+    blockers,
+    unplacedUnitIds,
+    unplacedCount,
+    blocked: blockers.length > 0 || unplacedCount > 0,
+  };
+}
+
 const HARD_CHECK_LABEL_KEYS: Record<string, MessageKey> = {
+  [PHYSICAL_VALIDATION_CODE]: 'sp.check.PHYSICAL_VALIDATION',
   VGM: 'sp.check.VGM',
   PAYLOAD: 'sp.check.PAYLOAD',
   FLOOR_LOAD: 'sp.check.FLOOR_LOAD',
@@ -211,10 +412,22 @@ export function Workbench3DPage() {
     currentPlan.planStatus === 'VOIDED';
   const canEditPlan = canWriteRole && !isLockedStatus;
   const effectiveContainers = getEffectiveOperationalContainers(matchedDraft.containers);
-  const planHardBlockers = getPlanHardConstraintBlockers(effectiveContainers);
-  const jobOutputBlocked = planHardBlockers.length > 0;
-  const blockerReasons = planHardBlockers
-    .map((b) =>
+  const currentValidationContext: PlanContainerValidationContext = {
+    containerSpecs: containers,
+    loadingRule,
+    repackConfig,
+    strategySnapshot: currentPlan.strategySnapshot,
+  };
+  const planQualification = getPlanJobOutputQualification({
+    plan: currentPlan,
+    containers: matchedDraft.containers,
+    removedUnits: matchedDraft.removedUnits,
+    context: currentValidationContext,
+    operationalSelected: isOperationalSelectedPlan(currentPlan, units),
+  });
+  const jobOutputBlocked = planQualification.blocked;
+  const blockerReasons = [
+    ...planQualification.blockers.map((b) =>
       t('sp.workbench.blockerItem', {
         seq: b.containerSeq,
         containerCode: b.containerCode,
@@ -225,16 +438,27 @@ export function Workbench3DPage() {
           )
           .join('、'),
       }),
-    )
-    .join('；');
-  const hasRecommendedCandidate = displayPlans.some(
-    (p) =>
-      p.isRecommended &&
-      p.unplacedCount === 0 &&
-      getPlanHardConstraintBlockers(
-        p.id === currentPlan.id ? matchedDraft.containers : p.containers,
-      ).length === 0,
-  );
+    ),
+    ...(planQualification.unplacedCount > 0
+      ? [t('sp.workbench.unplacedBlockers', { count: planQualification.unplacedCount })]
+      : []),
+  ].join('；');
+  const hasRecommendedCandidate = displayPlans.some((p) => {
+    if (!p.isRecommended) return false;
+    const isCurrent = p.id === currentPlan.id;
+    return !getPlanJobOutputQualification({
+      plan: p,
+      containers: isCurrent ? matchedDraft.containers : p.containers,
+      removedUnits: isCurrent ? matchedDraft.removedUnits : [],
+      context: {
+        containerSpecs: containers,
+        loadingRule,
+        repackConfig,
+        strategySnapshot: p.strategySnapshot ?? currentPlan.strategySnapshot,
+      },
+      operationalSelected: isOperationalSelectedPlan(p, units),
+    }).blocked;
+  });
   const noFeasibleDiagnostics = currentPlan.ruleHits
     .filter((h) => h.stepNo === 10 && h.action.startsWith('无可行方案：'))
     .map((h) => h.action);
