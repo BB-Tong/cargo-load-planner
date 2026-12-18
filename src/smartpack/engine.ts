@@ -724,6 +724,59 @@ function overlapAreaMm2(
   return ox * oy;
 }
 
+interface SupportPoint {
+  x: number;
+  y: number;
+}
+
+/** Cross-product tolerance (mm²) for boundary-inclusive support-hull containment. */
+const SUPPORT_HULL_CROSS_EPS = 1e-6;
+
+/** Andrew monotone chain convex hull, returned counter-clockwise. */
+function computeConvexHull(points: SupportPoint[]): SupportPoint[] {
+  const sorted = [...points]
+    .sort((a, b) => a.x - b.x || a.y - b.y)
+    .filter((p, i, arr) => i === 0 || p.x !== arr[i - 1].x || p.y !== arr[i - 1].y);
+  if (sorted.length <= 2) return sorted;
+  const cross = (o: SupportPoint, a: SupportPoint, b: SupportPoint) =>
+    (a.x - o.x) * (b.y - o.y) - (a.y - o.y) * (b.x - o.x);
+  const lower: SupportPoint[] = [];
+  for (const p of sorted) {
+    while (lower.length >= 2 && cross(lower[lower.length - 2], lower[lower.length - 1], p) <= 0) lower.pop();
+    lower.push(p);
+  }
+  const upper: SupportPoint[] = [];
+  for (let i = sorted.length - 1; i >= 0; i--) {
+    const p = sorted[i];
+    while (upper.length >= 2 && cross(upper[upper.length - 2], upper[upper.length - 1], p) <= 0) upper.pop();
+    upper.push(p);
+  }
+  lower.pop();
+  upper.pop();
+  return lower.concat(upper);
+}
+
+/** Boundary-inclusive point-in-convex-hull test (hull from `computeConvexHull`). */
+function convexHullContainsPoint(hull: SupportPoint[], point: SupportPoint): boolean {
+  if (hull.length === 0) return false;
+  if (hull.length === 1) return Math.hypot(point.x - hull[0].x, point.y - hull[0].y) <= SUPPORT_HULL_CROSS_EPS;
+  if (hull.length === 2) {
+    const [a, b] = hull;
+    const cross = (b.x - a.x) * (point.y - a.y) - (b.y - a.y) * (point.x - a.x);
+    if (Math.abs(cross) > SUPPORT_HULL_CROSS_EPS) return false;
+    const dot = (point.x - a.x) * (b.x - a.x) + (point.y - a.y) * (b.y - a.y);
+    const lenSq = (b.x - a.x) ** 2 + (b.y - a.y) ** 2;
+    return dot >= -SUPPORT_HULL_CROSS_EPS && dot <= lenSq + SUPPORT_HULL_CROSS_EPS;
+  }
+  for (let i = 0; i < hull.length; i++) {
+    const a = hull[i];
+    const b = hull[(i + 1) % hull.length];
+    const cross = (b.x - a.x) * (point.y - a.y) - (b.y - a.y) * (point.x - a.x);
+    if (cross < -SUPPORT_HULL_CROSS_EPS) return false;
+  }
+  return true;
+}
+
 /**
  * Shared support-contact boundaries (mm / mm²). Validation, support-load
  * computation and construction sequencing all use the same limits so every
@@ -999,7 +1052,14 @@ export function validateUnitMove(
     const areaSelf = candidate.sizeXMm * candidate.sizeYMm;
     let supportedArea = 0;
     const validSupporters: Placement3D[] = [];
+    const contactRects: Array<{ minX: number; maxX: number; minY: number; maxY: number }> = [];
     for (const sup of supporters) {
+      const contactRect = {
+        minX: Math.max(candidate.posXMm, sup.posXMm),
+        maxX: Math.min(candidate.posXMm + candidate.sizeXMm, sup.posXMm + sup.sizeXMm),
+        minY: Math.max(candidate.posYMm, sup.posYMm),
+        maxY: Math.min(candidate.posYMm + candidate.sizeYMm, sup.posYMm + sup.sizeYMm),
+      };
       const ov = overlapAreaMm2(
         { minX: candidate.posXMm, maxX: candidate.posXMm + candidate.sizeXMm, minY: candidate.posYMm, maxY: candidate.posYMm + candidate.sizeYMm },
         { minX: sup.posXMm, maxX: sup.posXMm + sup.sizeXMm, minY: sup.posYMm, maxY: sup.posYMm + sup.sizeYMm },
@@ -1007,6 +1067,7 @@ export function validateUnitMove(
       if (ov > SUPPORT_MIN_OVERLAP_MM2) {
         supportedArea += ov;
         validSupporters.push(sup);
+        contactRects.push(contactRect);
       }
     }
 
@@ -1019,6 +1080,23 @@ export function validateUnitMove(
       const supportRatio = (supportedArea / Math.max(1, areaSelf)) * 100;
       if (supportRatio < repack.minSupportRatioPct - 0.5) {
         reasons.push(`支承率 ${supportRatio.toFixed(1)}% 低于阈值 ${repack.minSupportRatioPct}%`);
+      }
+      // Single-support and cross-pallet support share one static-stability rule:
+      // the upper pallet's CoG projection must lie inside the convex hull of the
+      // effective contact regions (boundary inclusive).
+      const cogX = candidate.posXMm + candidate.sizeXMm / 2;
+      const cogY = candidate.posYMm + candidate.sizeYMm / 2;
+      const contactCorners: SupportPoint[] = [];
+      for (const r of contactRects) {
+        contactCorners.push(
+          { x: r.minX, y: r.minY },
+          { x: r.maxX, y: r.minY },
+          { x: r.maxX, y: r.maxY },
+          { x: r.minX, y: r.maxY },
+        );
+      }
+      if (!convexHullContainsPoint(computeConvexHull(contactCorners), { x: cogX, y: cogY })) {
+        reasons.push('上托重心投影未落在有效接触支撑凸包内');
       }
       for (const sup of validSupporters) {
         if (sup.isHazmat) {
@@ -1033,12 +1111,10 @@ export function validateUnitMove(
             reasons.push(`违反「大不压小」约束：超出下层 ${sup.unitCode} 承载面悬挑限值`);
           }
         }
-        const cx = candidate.posXMm + candidate.sizeXMm / 2;
-        const cy = candidate.posYMm + candidate.sizeYMm / 2;
         const sx = sup.posXMm + sup.sizeXMm / 2;
         const sy = sup.posYMm + sup.sizeYMm / 2;
         const shortSide = Math.min(sup.sizeXMm, sup.sizeYMm);
-        const offsetPct = (Math.hypot(cx - sx, cy - sy) / Math.max(1, shortSide)) * 100;
+        const offsetPct = (Math.hypot(cogX - sx, cogY - sy) / Math.max(1, shortSide)) * 100;
         if (validSupporters.length === 1 && offsetPct > repack.maxCenterOffsetPct + 1) {
           reasons.push(`支承对中度偏移 ${offsetPct.toFixed(1)}% 超过 ${repack.maxCenterOffsetPct}%`);
         }

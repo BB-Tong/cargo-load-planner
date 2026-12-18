@@ -991,6 +991,149 @@ describe('pallet load-on-top support validation (R3-P0-5a)', () => {
     expect(accepted.ok).toBe(true);
   });
 
+  it('rejects upper pallet CoG projection outside the effective contact convex hull on both sides of the 50% boundary', () => {
+    const repack50 = { ...SEED_REPACK_CONFIG, minSupportRatioPct: 50, maxCenterOffsetPct: 50 };
+
+    // Cross-pallet: two bottom pallets supply 196,000 + 300,000 = 496,000 mm² of
+    // contact under a 1,000 × 1,000 mm upper pallet → 49.6% (passes 50% - 0.5pp).
+    // Contact union spans x ∈ [3000, 3496] mm, y ∈ [0, 1000] mm; hull right edge = 3,496 mm.
+    const leftBottom = placement({
+      unitId: 'hull-left',
+      posXMm: 3000,
+      posYMm: 0,
+      posZMm: 0,
+      sizeXMm: 196,
+      sizeYMm: 1000,
+      sizeZMm: 1000,
+      bearingLevel: 'A',
+      maxLoadOnTopKg: 2000,
+    });
+    const rightBottom = placement({
+      unitId: 'hull-right',
+      posXMm: 3196,
+      posYMm: 0,
+      posZMm: 0,
+      sizeXMm: 300,
+      sizeYMm: 1000,
+      sizeZMm: 1000,
+      bearingLevel: 'A',
+      maxLoadOnTopKg: 2000,
+    });
+    const upperAt = (posXMm: number): Placement3D =>
+      placement({
+        unitId: 'hull-upper',
+        posXMm,
+        posYMm: 0,
+        posZMm: 1000,
+        sizeXMm: 1000,
+        sizeYMm: 1000,
+        sizeZMm: 1000,
+        bearingLevel: 'B',
+        grossWeightKg: 500,
+      });
+
+    // CoG x = 3,500 mm beyond the 3,496 mm hull edge → unstable despite 49.6% contact.
+    const upperOutside = upperAt(3000);
+    const outside = validateUnitMove(
+      upperOutside,
+      [leftBottom, rightBottom, upperOutside],
+      c20,
+      SEED_LOADING_RULE,
+      repack50,
+      true,
+    );
+    expect(outside.ok).toBe(false);
+    expect(outside.reasons).toContain('上托重心投影未落在有效接触支撑凸包内');
+    expect(outside.reasons.some((r) => r.includes('支承率'))).toBe(false);
+
+    // CoG x = 3,496 mm exactly on the hull edge (boundary inclusive) → accepted.
+    const upperBoundary = upperAt(2996);
+    const boundary = validateUnitMove(
+      upperBoundary,
+      [leftBottom, rightBottom, upperBoundary],
+      c20,
+      SEED_LOADING_RULE,
+      repack50,
+      true,
+    );
+    expect(boundary.ok).toBe(true);
+
+    // CoG x = 3,495 mm just inside the hull → accepted.
+    const upperInside = upperAt(2995);
+    const inside = validateUnitMove(
+      upperInside,
+      [leftBottom, rightBottom, upperInside],
+      c20,
+      SEED_LOADING_RULE,
+      repack50,
+      true,
+    );
+    expect(inside.ok).toBe(true);
+
+    // Single support uses the same hull rule: contact x ∈ [0, 1000] mm, hull edge = 1,000 mm.
+    const singleSupport = placement({
+      unitId: 'hull-single',
+      posXMm: 0,
+      posYMm: 0,
+      posZMm: 0,
+      sizeXMm: 1000,
+      sizeYMm: 1000,
+      sizeZMm: 1000,
+      bearingLevel: 'A',
+      maxLoadOnTopKg: 2000,
+    });
+    const singleAt = (posXMm: number): Placement3D =>
+      placement({
+        unitId: 'hull-single-upper',
+        posXMm,
+        posYMm: 0,
+        posZMm: 1000,
+        sizeXMm: 1000,
+        sizeYMm: 1000,
+        sizeZMm: 1000,
+        bearingLevel: 'B',
+        grossWeightKg: 500,
+      });
+
+    // CoG x = 1,005 mm > 1,000 mm; contact 495,000 mm² = 49.5% and offset 50.5% both pass.
+    const singleOutsideUpper = singleAt(505);
+    const singleOutside = validateUnitMove(
+      singleOutsideUpper,
+      [singleSupport, singleOutsideUpper],
+      c20,
+      SEED_LOADING_RULE,
+      repack50,
+      true,
+    );
+    expect(singleOutside.ok).toBe(false);
+    expect(singleOutside.reasons).toContain('上托重心投影未落在有效接触支撑凸包内');
+    expect(singleOutside.reasons.some((r) => r.includes('支承率') || r.includes('支承对中度偏移'))).toBe(false);
+
+    // CoG x = 1,000 mm on the hull edge → accepted.
+    const singleBoundaryUpper = singleAt(500);
+    const singleBoundary = validateUnitMove(
+      singleBoundaryUpper,
+      [singleSupport, singleBoundaryUpper],
+      c20,
+      SEED_LOADING_RULE,
+      repack50,
+      true,
+    );
+    expect(singleBoundary.ok).toBe(true);
+
+    // CoG x = 999 mm just inside hull → accepted.
+    const singleInsideUpper = singleAt(499);
+    const singleInside = validateUnitMove(
+      singleInsideUpper,
+      [singleSupport, singleInsideUpper],
+      c20,
+      SEED_LOADING_RULE,
+      repack50,
+      true,
+    );
+    expect(singleInside.ok).toBe(true);
+  });
+
   it('accumulates transitive load through stacked layers', () => {
     const bottom = placement({
       unitId: 'bottom',
