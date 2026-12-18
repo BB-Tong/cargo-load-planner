@@ -7,7 +7,13 @@ import {
   ConstructionPrintSheet,
   SMARTPACK_PRINT_HOST_CLASS,
   SMARTPACK_PRINT_HOST_ID,
+  buildFormalPrintSession,
   ensureSmartPackPrintHost,
+  reconcilePrintResponseForCurrentView,
+  resolvePrintableHostSession,
+  type FormalPrintSession,
+  type PlanOutputPrintData,
+  type PlanOutputServerEligibility,
   type SmartPackPrintHostDocument,
   type SmartPackPrintHostElement,
 } from './pages/Workbench3DPage';
@@ -81,6 +87,45 @@ function makeContainer(
     placements,
     checks: { ...evaluation.checks, braceSuggestions },
   };
+}
+
+function eligibleVerdict(
+  containerId: string,
+  overrides: Partial<PlanOutputServerEligibility> = {},
+): PlanOutputServerEligibility {
+  return {
+    eligible: true,
+    planId: 'plan-print',
+    containerId,
+    planVersion: 3,
+    versionMatch: true,
+    blockers: [],
+    ...overrides,
+  };
+}
+
+function printDataFor(container: SolvedContainer): PlanOutputPrintData {
+  return {
+    planId: 'plan-print',
+    planNo: 'PLAN-PRINT-01',
+    planVersion: 3,
+    orderNos: ['ORD-PRINT'],
+    containerId: container.id,
+    container,
+  };
+}
+
+function openFormalPreview(container: SolvedContainer): FormalPrintSession {
+  const result = buildFormalPrintSession({
+    planId: 'plan-print',
+    containerId: container.id,
+    expectedVersion: 3,
+    eligibility: eligibleVerdict(container.id),
+    printData: printDataFor(container),
+  });
+  expect(result.allowed).toBe(true);
+  expect(result.session).not.toBeNull();
+  return result.session!;
 }
 
 interface FakePrintHostElement extends SmartPackPrintHostElement {
@@ -317,5 +362,279 @@ describe('independent SmartPack print host outside #root (R8-P0-1)', () => {
     // Server qualification endpoint returns the qualified print payload alongside eligibility.
     expect(plansSource).toContain('ContainerJobOutputPrintData');
     expect(plansSource).toContain('printData: qualification.printData');
+  });
+});
+
+describe('preview isolation from print media and transient authorized print host (R9-P0-1)', () => {
+  it('keeps the print host empty while only the formal preview is open', () => {
+    const container = makeContainer('ctn-isolated', [makePlacement('u-iso', 'PLT-ISO-01')]);
+    const preview = openFormalPreview(container);
+
+    // Browser menu / Ctrl/Cmd+P while the preview is open: no authorized print session
+    // exists and no trigger is active, so the host stays empty (nothing printable).
+    expect(
+      resolvePrintableHostSession({
+        previewSession: preview,
+        authorizedSession: null,
+        printing: false,
+        jobOutputBlocked: false,
+      }),
+    ).toBeNull();
+    expect(
+      resolvePrintableHostSession({
+        previewSession: preview,
+        authorizedSession: null,
+        printing: true,
+        jobOutputBlocked: false,
+      }),
+    ).toBeNull();
+
+    // A dangling authorization for a different preview identity must not mount either.
+    const otherPreview: FormalPrintSession = { ...preview, containerId: 'ctn-other' };
+    expect(
+      resolvePrintableHostSession({
+        previewSession: otherPreview,
+        authorizedSession: preview,
+        printing: true,
+        jobOutputBlocked: false,
+      }),
+    ).toBeNull();
+
+    // Blocked job output and a closed preview both prevent mounting.
+    expect(
+      resolvePrintableHostSession({
+        previewSession: preview,
+        authorizedSession: preview,
+        printing: true,
+        jobOutputBlocked: true,
+      }),
+    ).toBeNull();
+    expect(
+      resolvePrintableHostSession({
+        previewSession: null,
+        authorizedSession: preview,
+        printing: true,
+        jobOutputBlocked: false,
+      }),
+    ).toBeNull();
+  });
+
+  it('blocks browser-direct and button printing when the previewed container is concurrently voided', () => {
+    const container = makeContainer('ctn-void', [makePlacement('u-void', 'PLT-VOID-01')]);
+    const preview = openFormalPreview(container);
+    const request = {
+      token: 2,
+      planId: 'plan-print',
+      containerId: container.id,
+      expectedVersion: 3,
+    };
+    const current = {
+      planId: 'plan-print',
+      planVersion: 3,
+      draftDirty: false,
+      containers: [container],
+    };
+
+    // Another session voided the container after the preview opened; the print button's
+    // same-version/same-container re-check gets an ineligible verdict and no print payload.
+    const voided = eligibleVerdict(container.id, {
+      eligible: false,
+      blockers: [{ code: 'CONTAINER_VOIDED', message: '货柜已作废' }],
+    });
+    const result = reconcilePrintResponseForCurrentView({
+      request,
+      latestToken: 2,
+      current,
+      eligibility: voided,
+      printData: null,
+    });
+    expect(result).toEqual({
+      accepted: true,
+      allowed: false,
+      reasons: '货柜已作废',
+      session: null,
+    });
+    expect(
+      resolvePrintableHostSession({
+        previewSession: preview,
+        authorizedSession: result.session,
+        printing: true,
+        jobOutputBlocked: false,
+      }),
+    ).toBeNull();
+    // Browser direct print of the already-open preview remains isolated as well.
+    expect(
+      resolvePrintableHostSession({
+        previewSession: preview,
+        authorizedSession: null,
+        printing: false,
+        jobOutputBlocked: false,
+      }),
+    ).toBeNull();
+  });
+
+  it('blocks browser-direct and button printing when a candidate pallet was concurrently modified', () => {
+    const container = makeContainer('ctn-edit', [makePlacement('u-edit', 'PLT-EDIT-01')]);
+    const preview = openFormalPreview(container);
+    const editedContainer = makeContainer('ctn-edit', [
+      makePlacement('u-edit', 'PLT-EDIT-01', { maxLoadOnTopKg: 0 }),
+    ]);
+    const request = {
+      token: 3,
+      planId: 'plan-print',
+      containerId: container.id,
+      expectedVersion: 3,
+    };
+
+    // Concurrent pallet safety edit makes the current candidate ineligible on the server.
+    const edited = eligibleVerdict(container.id, {
+      eligible: false,
+      blockers: [
+        {
+          code: 'PHYSICAL_VALIDATION',
+          message: '托盘重量 1200 kg 超出上压限值 1000 kg',
+        },
+      ],
+    });
+    const result = reconcilePrintResponseForCurrentView({
+      request,
+      latestToken: 3,
+      current: {
+        planId: 'plan-print',
+        planVersion: 3,
+        draftDirty: false,
+        containers: [editedContainer],
+      },
+      eligibility: edited,
+      printData: printDataFor(editedContainer),
+    });
+    expect(result.accepted).toBe(true);
+    expect(result.allowed).toBe(false);
+    expect(result.session).toBeNull();
+    expect(result.reasons).toContain('1200 kg');
+    expect(
+      resolvePrintableHostSession({
+        previewSession: preview,
+        authorizedSession: result.session,
+        printing: true,
+        jobOutputBlocked: false,
+      }),
+    ).toBeNull();
+    // A stale local edit (dirty draft) also rejects the late print response.
+    const dirtyResult = reconcilePrintResponseForCurrentView({
+      request,
+      latestToken: 3,
+      current: {
+        planId: 'plan-print',
+        planVersion: 3,
+        draftDirty: true,
+        containers: [editedContainer],
+      },
+      eligibility: eligibleVerdict(container.id),
+      printData: printDataFor(container),
+    });
+    expect(dirtyResult.accepted).toBe(false);
+    expect(dirtyResult.session).toBeNull();
+    expect(
+      resolvePrintableHostSession({
+        previewSession: preview,
+        authorizedSession: dirtyResult.session,
+        printing: true,
+        jobOutputBlocked: false,
+      }),
+    ).toBeNull();
+  });
+
+  it('mounts the authorized snapshot only during the print trigger and clears it afterwards', () => {
+    const container = makeContainer('ctn-print', [makePlacement('u-print', 'PLT-PRINT-01')]);
+    const preview = openFormalPreview(container);
+    const request = {
+      token: 4,
+      planId: 'plan-print',
+      containerId: container.id,
+      expectedVersion: 3,
+    };
+    const result = reconcilePrintResponseForCurrentView({
+      request,
+      latestToken: 4,
+      current: {
+        planId: 'plan-print',
+        planVersion: 3,
+        draftDirty: false,
+        containers: [container],
+      },
+      eligibility: eligibleVerdict(container.id),
+      printData: printDataFor(container),
+    });
+    expect(result.accepted).toBe(true);
+    expect(result.allowed).toBe(true);
+    expect(result.session).not.toBeNull();
+
+    // During the trigger the authorized snapshot is mounted to the print host.
+    const mounted = resolvePrintableHostSession({
+      previewSession: preview,
+      authorizedSession: result.session,
+      printing: true,
+      jobOutputBlocked: false,
+    });
+    expect(mounted).toBe(result.session);
+    expect(mounted?.container.id).toBe(container.id);
+    expect(mounted?.draftPreview).toBe(false);
+
+    // After window.print()/afterprint cleanup clears the host session, nothing remains
+    // printable even though the preview dialog is still open.
+    expect(
+      resolvePrintableHostSession({
+        previewSession: preview,
+        authorizedSession: null,
+        printing: false,
+        jobOutputBlocked: false,
+      }),
+    ).toBeNull();
+  });
+
+  it('isolates the preview dialog in print CSS and gates the portal on the authorized host session', () => {
+    const root = process.cwd();
+    const workbenchSource = fs.readFileSync(
+      path.resolve(root, 'src/smartpack/pages/Workbench3DPage.tsx'),
+      'utf8',
+    );
+    const css = fs.readFileSync(path.resolve(root, 'src/index.css'), 'utf8');
+
+    // Preview dialog is marked and hidden from print media; the independent host is
+    // created lazily and an empty host prints nothing.
+    expect(workbenchSource).toContain('smartpack-print-preview');
+    const printStart = css.search(/@media print\s*\{/);
+    expect(printStart).toBeGreaterThan(0);
+    const printBlock = css.slice(printStart);
+    expect(printBlock).toMatch(/\.smartpack-print-preview\s*\{\s*display:\s*none\s*!important;/);
+    expect(printBlock).toMatch(/\.smartpack-print-only:empty\s*\{\s*display:\s*none;/);
+
+    // The portal consumes the authorized host session, never the open preview session.
+    const portalIndex = workbenchSource.indexOf('createPortal(');
+    expect(portalIndex).toBeGreaterThan(0);
+    const portalBlock = workbenchSource.slice(portalIndex - 250, portalIndex + 400);
+    expect(portalBlock).toContain('printableHostSession');
+    expect(portalBlock).not.toContain('activePrintSession.container');
+    expect(workbenchSource).not.toContain('activePrintSession && !jobOutputBlocked && printHostTarget');
+
+    // The host is only mounted for an explicit trigger and is cleaned up after printing.
+    expect(workbenchSource).toContain("window.addEventListener('afterprint'");
+    expect(workbenchSource).toContain("window.removeEventListener('afterprint'");
+    expect(workbenchSource).toContain('setPrintHostSession(null)');
+
+    const handlerStart = workbenchSource.indexOf('const handlePrintFormalSheet');
+    const handlerEnd = workbenchSource.indexOf('const handleRotateSelected', handlerStart);
+    expect(handlerStart).toBeGreaterThan(0);
+    expect(handlerEnd).toBeGreaterThan(handlerStart);
+    const handler = workbenchSource.slice(handlerStart, handlerEnd);
+    expect(handler).not.toContain('window.print()');
+    const blockedCheck = handler.indexOf('if (!result.allowed || !result.session)');
+    const mountCalls = handler.indexOf('setPrintHostSession(result.session)');
+    expect(blockedCheck).toBeGreaterThan(-1);
+    expect(mountCalls).toBeGreaterThan(blockedCheck);
+    // Draft previews are also mounted transiently instead of printing the preview directly.
+    expect(handler).toContain('setPrintHostSession(session)');
+    expect(handler).toContain('setPrintTriggerNonce');
   });
 });

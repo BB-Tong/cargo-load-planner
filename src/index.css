@@ -72,8 +72,18 @@ body {
     display: none !important;
   }
 
+  /* R9-P0-1: the on-screen preview dialog is never a print source; only the transient
+     authorized sheet in the independent host may print. An empty host prints nothing. */
+  .smartpack-print-preview {
+    display: none !important;
+  }
+
   .print-only {
     display: block;
+  }
+
+  .smartpack-print-only:empty {
+    display: none;
   }
 
   .smartpack-print-sheet {

@@ -586,6 +586,29 @@ export function evaluatePlanPrintGate(params: {
   };
 }
 
+/**
+ * R9-P0-1: an on-screen preview session must never reach the print host by itself.
+ * Only an explicitly triggered, already-qualified print authorization with the exact same
+ * plan/container/version identity may temporarily mount a sheet into the print-only host.
+ * A browser-menu or Ctrl/Cmd+P print while the preview is open therefore sees an empty
+ * host and cannot bypass the button's same-version, same-container server re-check.
+ */
+export function resolvePrintableHostSession(params: {
+  previewSession: FormalPrintSession | null;
+  authorizedSession: FormalPrintSession | null;
+  printing: boolean;
+  jobOutputBlocked: boolean;
+}): FormalPrintSession | null {
+  const { previewSession, authorizedSession, printing, jobOutputBlocked } = params;
+  if (jobOutputBlocked || !printing || !authorizedSession || !previewSession) return null;
+  const matchesPreview =
+    previewSession.planId === authorizedSession.planId &&
+    previewSession.containerId === authorizedSession.containerId &&
+    previewSession.planVersion === authorizedSession.planVersion &&
+    previewSession.draftPreview === authorizedSession.draftPreview;
+  return matchesPreview ? authorizedSession : null;
+}
+
 export interface PlanOutputPrintData {
   planId: string;
   planNo?: string;
@@ -853,7 +876,15 @@ export function Workbench3DPage() {
   const [printSession, setPrintSession] = useState<FormalPrintSession | null>(null);
   const [printCheckPending, setPrintCheckPending] = useState(false);
   const [printTriggerPending, setPrintTriggerPending] = useState(false);
-  const [pendingPrintSession, setPendingPrintSession] = useState<FormalPrintSession | null>(null);
+  // R9-P0-1: the print host is populated only for an explicitly authorized print trigger
+  // (after the same-version/same-container server re-check for formal sheets) and cleared
+  // as soon as printing finishes. Merely opening the preview leaves the host empty.
+  const [printHostSession, setPrintHostSession] = useState<FormalPrintSession | null>(null);
+  const [printTriggerNonce, setPrintTriggerNonce] = useState(0);
+  const printedNonceRef = useRef(0);
+  const printableHostMountedRef = useRef<{ session: FormalPrintSession; nonce: number } | null>(
+    null,
+  );
   const printRequestTokenRef = useRef(0);
   const printViewRef = useRef<CurrentPrintViewSnapshot>({
     planId: '',
@@ -906,13 +937,36 @@ export function Workbench3DPage() {
     containers: matchedDraft?.containers ?? [],
   };
 
-  // R8-P0-2: only print after the re-verified server print snapshot has rendered into
-  // the independent print host.
+  // Reset on every render; the main render body below sets it only when the transient
+  // authorized sheet has actually been committed into the print host.
+  printableHostMountedRef.current = null;
+
+  // R9-P0-1: print only after the explicitly authorized snapshot has rendered into the
+  // independent print host, then immediately unmount it (also on the browser's afterprint).
   useEffect(() => {
-    if (!pendingPrintSession) return;
+    if (!printHostSession || printTriggerNonce === 0) return;
+    const mounted = printableHostMountedRef.current;
+    if (
+      !mounted ||
+      mounted.session !== printHostSession ||
+      mounted.nonce !== printTriggerNonce
+    ) {
+      // Preview closed, blocked or superseded before the host mounted: never print stale content.
+      setPrintHostSession(null);
+      return;
+    }
+    if (printedNonceRef.current === printTriggerNonce) return;
+    printedNonceRef.current = printTriggerNonce;
+    const cleanup = () => {
+      setPrintHostSession((current) => (current === printHostSession ? null : current));
+    };
+    window.addEventListener('afterprint', cleanup);
     window.print();
-    setPendingPrintSession(null);
-  }, [pendingPrintSession]);
+    cleanup();
+    return () => {
+      window.removeEventListener('afterprint', cleanup);
+    };
+  }, [printHostSession, printTriggerNonce]);
 
   if (!scopeReady) {
     return (
@@ -1052,8 +1106,19 @@ export function Workbench3DPage() {
       ? printSession
       : null;
   const activePrintCtn = activePrintSession?.container ?? null;
-  const printHostTarget =
-    activePrintSession && !jobOutputBlocked ? ensureSmartPackPrintHost(document) : null;
+  // R9-P0-1: only a button-triggered, server-re-qualified print may populate the
+  // independent print host; an open preview stays inside the hidden #root dialog.
+  const printableHostSession = resolvePrintableHostSession({
+    previewSession: activePrintSession,
+    authorizedSession: printHostSession,
+    printing: printTriggerNonce > 0,
+    jobOutputBlocked,
+  });
+  printableHostMountedRef.current =
+    printableHostSession && printHostSession
+      ? { session: printableHostSession, nonce: printTriggerNonce }
+      : null;
+  const printHostTarget = printableHostSession ? ensureSmartPackPrintHost(document) : null;
 
   const handleRevalidateSelection = async () => {
     if (!currentPlan || revalidatingSelection) return;
@@ -1114,6 +1179,8 @@ export function Workbench3DPage() {
       showToast(t('sp.toast.jobOutputBlocked', { reasons: blockerReasons }), 'err');
       return;
     }
+    // A new preview must never inherit a previously authorized print-host mount.
+    setPrintHostSession(null);
     const baseGateParams = {
       planId: currentPlan.id,
       containerId: ctn.id,
@@ -1186,7 +1253,10 @@ export function Workbench3DPage() {
     const session = activePrintSession;
     if (!session) return;
     if (session.draftPreview) {
-      window.print();
+      // Draft previews are explicitly marked offline drafts; mount them transiently for
+      // printing and clear them once printing completes (R9-P0-1).
+      setPrintHostSession(session);
+      setPrintTriggerNonce((nonce) => nonce + 1);
       return;
     }
     if (printTriggerPending) return;
@@ -1224,8 +1294,10 @@ export function Workbench3DPage() {
         showToast(t('sp.toast.jobOutputBlocked', { reasons: result.reasons }), 'err');
         return;
       }
-      setPrintSession(result.session);
-      setPendingPrintSession(result.session);
+      // R9-P0-1: mount the server-re-qualified snapshot briefly; the print effect unmounts
+      // it once the browser print dialog finishes, so no formal sheet lingers in print media.
+      setPrintHostSession(result.session);
+      setPrintTriggerNonce((nonce) => nonce + 1);
     } catch (err) {
       if (request.token !== printRequestTokenRef.current) return;
       showToast(
@@ -2081,9 +2153,9 @@ export function Workbench3DPage() {
         </div>
       )}
 
-      {/* Modal 4: Printable Instructions */}
+      {/* Modal 4: Printable Instructions (on-screen preview only; isolated from print media) */}
       {activePrintSession && activePrintCtn && !jobOutputBlocked && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4">
+        <div className="smartpack-print-preview fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4">
           <Card className="w-full max-w-4xl p-6">
             <div className="flex items-center justify-between border-b border-line pb-3">
               <h3 className="text-base font-semibold text-ink">
@@ -2099,7 +2171,13 @@ export function Workbench3DPage() {
                 >
                   打印 / 导出 PDF
                 </Button>
-                <button onClick={() => setPrintSession(null)} className="rounded p-1 text-muted hover:bg-black/5">
+                <button
+                  onClick={() => {
+                    setPrintSession(null);
+                    setPrintHostSession(null);
+                  }}
+                  className="rounded p-1 text-muted hover:bg-black/5"
+                >
                   <X className="h-4 w-4" />
                 </button>
               </div>
@@ -2115,13 +2193,14 @@ export function Workbench3DPage() {
         </div>
       )}
 
-      {/* R8-P0-1: formal construction sheet lives outside #root so @media print { #root: none } does not hide it. */}
-      {activePrintSession && !jobOutputBlocked && printHostTarget
+      {/* R8-P0-1 / R9-P0-1: only the transient, explicitly authorized print snapshot is
+          portalled to the independent host outside #root, and only while printing. */}
+      {printableHostSession && printHostTarget
         ? createPortal(
             <ConstructionPrintSheet
-              container={activePrintSession.container}
-              orderNos={activePrintSession.orderNos}
-              draftPreview={activePrintSession.draftPreview}
+              container={printableHostSession.container}
+              orderNos={printableHostSession.orderNos}
+              draftPreview={printableHostSession.draftPreview}
             />,
             printHostTarget,
           )
