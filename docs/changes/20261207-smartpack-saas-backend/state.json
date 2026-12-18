@@ -1,11 +1,11 @@
 {
   "epic": "20261207-smartpack-saas-backend",
   "branch": "feat/smartpack-kd",
-  "currentMilestone": "R9-P0",
-  "phase": "human_gate",
+  "currentMilestone": "R10-P0-P1",
+  "phase": "fix",
   "reviewRound": 10,
-  "maxReviewRounds": 10,
-  "currentSlice": null,
+  "maxReviewRounds": 11,
+  "currentSlice": "R10-P0-1",
   "retries": 0,
   "maxRetriesPerSlice": 2,
   "gateCommand": "npm run typecheck && npm test && npm run build && npm run build:server",
@@ -49,6 +49,12 @@
     {
       "id": "R9-P0",
       "title": "第 9 轮最后 2 项 P0 阻断项清零",
+      "status": "done",
+      "humanGateApproved": true
+    },
+    {
+      "id": "R10-P0-P1",
+      "title": "第 10 轮最后 1 项 P0 与 7 项高优先级 P1 集中清零",
       "status": "in_progress",
       "humanGateApproved": false
     }
@@ -333,8 +339,64 @@
       "status": "done",
       "commit": "3dd9e2a",
       "lastError": null
+    },
+    {
+      "id": "R10-P0-1",
+      "milestone": "R10-P0-P1",
+      "status": "pending",
+      "commit": null,
+      "lastError": null
+    },
+    {
+      "id": "R10-P1-1",
+      "milestone": "R10-P0-P1",
+      "status": "pending",
+      "commit": null,
+      "lastError": null
+    },
+    {
+      "id": "R10-P1-2",
+      "milestone": "R10-P0-P1",
+      "status": "pending",
+      "commit": null,
+      "lastError": null
+    },
+    {
+      "id": "R10-P1-3",
+      "milestone": "R10-P0-P1",
+      "status": "pending",
+      "commit": null,
+      "lastError": null
+    },
+    {
+      "id": "R10-P1-4",
+      "milestone": "R10-P0-P1",
+      "status": "pending",
+      "commit": null,
+      "lastError": null
+    },
+    {
+      "id": "R10-P1-5",
+      "milestone": "R10-P0-P1",
+      "status": "pending",
+      "commit": null,
+      "lastError": null
+    },
+    {
+      "id": "R10-P1-6",
+      "milestone": "R10-P0-P1",
+      "status": "pending",
+      "commit": null,
+      "lastError": null
+    },
+    {
+      "id": "R10-P1-7",
+      "milestone": "R10-P0-P1",
+      "status": "pending",
+      "commit": null,
+      "lastError": null
     }
   ],
   "blockedReason": null,
-  "updatedAt": "2026-12-18T15:39:09+08:00"
+  "updatedAt": "2026-12-18T15:44:30+08:00"
 }
