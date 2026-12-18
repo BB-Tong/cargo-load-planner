@@ -1598,12 +1598,12 @@ export function Workbench3DPage() {
           <div className="flex items-center gap-2 font-medium">
             <AlertTriangle className="h-4 w-4 shrink-0" />
             <span>
-              版本冲突：{activeConflict.message}
-              {matchedDraft.dirty ? '（您当前的 3D 修改已自动备份至浏览器草稿）' : ''}
+              {t('sp.workbench.versionConflict', { message: activeConflict.message })}
+              {matchedDraft.dirty ? t('sp.workbench.versionConflictLocalBackup') : ''}
             </span>
           </div>
           <Button size="sm" variant="danger" onClick={() => dismissConflictAndReload()}>
-            刷新为服务端最新
+            {t('sp.workbench.refreshToLatest')}
           </Button>
         </div>
       )}
@@ -1614,11 +1614,18 @@ export function Workbench3DPage() {
           <div className="flex items-center gap-2 font-medium">
             <AlertTriangle className="h-4 w-4 shrink-0" />
             <span>
-              检测到 {new Date(recoveredDraft.savedAt).toLocaleString()} 的未保存 3D 本地草稿
-              {recoveredDraft.baseVersion !== currentVersionNo
-                ? `（草稿基于 v${recoveredDraft.baseVersion}，服务端当前为 v${currentVersionNo}）`
-                : `（基于 v${recoveredDraft.baseVersion}）`}
-              ，是否恢复？
+              {t('sp.workbench.draftRecoveryDetected', {
+                savedAt: new Date(recoveredDraft.savedAt).toLocaleString(),
+                versionDetail:
+                  recoveredDraft.baseVersion !== currentVersionNo
+                    ? t('sp.workbench.draftRecoveryVersionStale', {
+                        baseVersion: recoveredDraft.baseVersion,
+                        currentVersionNo,
+                      })
+                    : t('sp.workbench.draftRecoveryVersionCurrent', {
+                        baseVersion: recoveredDraft.baseVersion,
+                      }),
+              })}
             </span>
           </div>
           <div className="flex items-center gap-2">
@@ -1630,7 +1637,7 @@ export function Workbench3DPage() {
                 setDismissedDraftPlanIds((prev) => [...prev, currentPlan.id]);
               }}
             >
-              忽略并清除
+              {t('sp.workbench.draftRecoveryDiscard')}
             </Button>
             <Button
               size="sm"
@@ -1640,7 +1647,7 @@ export function Workbench3DPage() {
                 setDismissedDraftPlanIds((prev) => [...prev, currentPlan.id]);
               }}
             >
-              恢复本地草稿
+              {t('sp.workbench.draftRecoveryRestore')}
             </Button>
           </div>
         </div>
@@ -1963,13 +1970,13 @@ export function Workbench3DPage() {
           <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
             <SegmentedControl<'inside' | 'removed' | 'unplanned'>
               size="sm"
-              label="明细切换"
+              label={t('sp.workbench.detailSwitchLabel')}
               value={bottomTab}
               onChange={setBottomTab}
               options={[
-                { value: 'inside', label: `柜内步骤明细 (${activeCtn.placements.length})` },
-                { value: 'removed', label: `货台暂存 / 已移除 (${matchedDraft.removedUnits.length})` },
-                { value: 'unplanned', label: `订单未装柜明细 (${unplannedUnits.length})` },
+                { value: 'inside', label: t('sp.workbench.detailTabInside', { count: activeCtn.placements.length }) },
+                { value: 'removed', label: t('sp.workbench.detailTabRemoved', { count: matchedDraft.removedUnits.length }) },
+                { value: 'unplanned', label: t('sp.workbench.detailTabUnplanned', { count: unplannedUnits.length }) },
               ]}
             />
             <span className="num font-mono text-xs text-muted">
@@ -2104,8 +2111,8 @@ export function Workbench3DPage() {
                 <Card key={p.id} className={`p-4 text-xs ${p.id === currentPlan.id ? '!border-accent ring-2 ring-accent/25' : ''}`}>
                   <div className="flex items-center justify-between">
                     <span className="font-mono font-semibold text-ink">{p.planNo}</span>
-                    {effectiveRecommendedPlan?.id === p.id && <span className="rounded bg-ok-soft px-2 py-0.5 text-[10px] font-semibold text-ok">系统推荐</span>}
-                    {p.vetoFlag && <span className="rounded bg-bad-soft px-2 py-0.5 text-[10px] font-semibold text-bad">触发否决</span>}
+                    {effectiveRecommendedPlan?.id === p.id && <span className="rounded bg-ok-soft px-2 py-0.5 text-[10px] font-semibold text-ok">{t('sp.workbench.badgeSystemRecommended')}</span>}
+                    {p.vetoFlag && <span className="rounded bg-bad-soft px-2 py-0.5 text-[10px] font-semibold text-bad">{t('sp.workbench.badgeVetoTriggered')}</span>}
                   </div>
                   <div className="mt-1 font-medium text-ink-soft">{p.strategyLabel}</div>
                   <div className="mt-3 space-y-1.5 rounded-lg bg-canvas p-3 font-mono">

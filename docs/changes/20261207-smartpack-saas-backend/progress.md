@@ -657,3 +657,10 @@
 - **真实门禁验证**：`npm run typecheck` 通过（退出码 0；本次仅改状态文档，未触碰业务代码） · Commit：`pending-commit`
 - **踩坑 / 新约束**：无
 - **下一棒入口**：`P1-1`（工作台 i18n）；`P1-1`~`P1-4` 与实库/容器门禁将由 Orca 侧 Task 依次执行。
+
+### [2026-12-18 23:15] 棒次 #92｜阶段：fix｜切片：P1-1
+- **结果**：`completed`
+- **本棒完成与改动文件**：将 `src/smartpack/pages/Workbench3DPage.tsx` 中四处硬编码中文（版本冲突提示与刷新按钮、草稿恢复提示与忽略/恢复按钮、明细切换 label 与三个页签 label、系统推荐/触发否决徽标）迁入 `src/i18n/zh.ts` 与 `src/i18n/en.ts` 同键词典并改为 `t(...)` 调用，插值参数（冲突消息、时间戳、草稿基于版本与服务端当前版本、三个页签数量）双语化；新增 `src/smartpack/workbenchCopy.test.ts` 覆盖英文 locale 走词典与插值正确性及源码无硬编码 CJK 断言。
+- **真实门禁验证**：`npm run typecheck`（退出码 0）&& `npm test`（退出码 0，48 passed / 6 skipped，554 tests passed / 39 skipped）&& `npm run build`（退出码 0）&& `npm run build:server`（退出码 0）通过 · Commit：`pending-commit`
+- **踩坑 / 新约束**：无
+- **下一棒入口**：`P1-2`
