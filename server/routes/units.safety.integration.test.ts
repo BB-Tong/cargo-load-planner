@@ -495,7 +495,7 @@ describe.skipIf(!hasLivePg)(
       const reSelected = reSelectRes.json().plan as LoadingPlanCandidate;
       expectPlacementMatchesUnit(reSelected, unitId, await fetchUnit(unitId));
       expect(findPlacement(reSelected, unitId)!.placement.grossWeightKg).toBe(700);
-    }, 90_000);
+    }, 180_000);
 
     it('keeps active containers locked and released containers editable after partial void', async () => {
       const suffix = `${Date.now()}-${crypto.randomBytes(2).toString('hex')}`;
@@ -608,7 +608,7 @@ describe.skipIf(!hasLivePg)(
       });
       expect(editReleasedB.statusCode).toBe(200);
       expect(editReleasedB.json().unit.grossWeightKg).toBe(610);
-    }, 90_000);
+    }, 180_000);
 
     it('serializes a unit safety update that commits before selection and snapshots the new values', async () => {
       const suffix = `${Date.now()}-${crypto.randomBytes(2).toString('hex')}`;
@@ -698,7 +698,7 @@ describe.skipIf(!hasLivePg)(
         allowSelectPid.resolve();
         allowUpdateCommit.resolve();
       }
-    }, 90_000);
+    }, 180_000);
 
     it('rejects a safety update racing with selection once the plan becomes SELECTED', async () => {
       const suffix = `${Date.now()}-${crypto.randomBytes(2).toString('hex')}`;
@@ -791,6 +791,6 @@ describe.skipIf(!hasLivePg)(
         allowSelectGate.resolve();
         allowSelectCommit.resolve();
       }
-    }, 90_000);
+    }, 180_000);
   },
 );

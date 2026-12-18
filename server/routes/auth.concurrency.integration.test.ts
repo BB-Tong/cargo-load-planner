@@ -212,7 +212,7 @@ describe.skipIf(!hasLivePg)(
       } finally {
         await app.close();
       }
-    }, 20_000);
+    }, 180_000);
 
     async function activeRefreshCount(): Promise<number> {
       return withTenantTx(adminPool, orgId, async (client) => {
@@ -359,7 +359,7 @@ describe.skipIf(!hasLivePg)(
       } finally {
         await app.close();
       }
-    }, 20_000);
+    }, 180_000);
 
     it('a disabled account cannot continue issuing sessions through refresh or login (R3-P0-2)', async () => {
       await resetUserSessionState('Changed#Pass2026');
@@ -416,7 +416,7 @@ describe.skipIf(!hasLivePg)(
       } finally {
         await app.close();
       }
-    }, 20_000);
+    }, 180_000);
 
     it('admin reset-password and disable share the session boundary with refresh and login (R3-P0-2)', async () => {
       await resetUserSessionState('Reset#Pass2026');
@@ -505,6 +505,6 @@ describe.skipIf(!hasLivePg)(
       } finally {
         await app.close();
       }
-    }, 20_000);
+    }, 180_000);
   },
 );

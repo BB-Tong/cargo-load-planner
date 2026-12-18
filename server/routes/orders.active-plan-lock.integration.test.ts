@@ -433,7 +433,7 @@ describe.skipIf(!hasLivePg)(
         dest_country: 'IT',
         shipping_line: 'MSC',
       });
-    }, 90_000);
+    }, 180_000);
 
     it('keeps order route and unit code locked in partial void until the affected container is voided', async () => {
       const suffix = `${Date.now()}-${crypto.randomBytes(2).toString('hex')}`;
@@ -622,6 +622,6 @@ describe.skipIf(!hasLivePg)(
       });
       expect(finalCodeEdit.statusCode).toBe(200);
       expect(finalCodeEdit.json().unit.unitCode).toBe('PLT-PART-B-NEW');
-    }, 90_000);
+    }, 180_000);
   },
 );

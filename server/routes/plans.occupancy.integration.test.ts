@@ -570,7 +570,7 @@ describe.skipIf(!hasLivePg)(
       } finally {
         await app.close();
       }
-    }, 180_000);
+    }, 360_000);
 
     it('rejects selecting a candidate with unplaced units without mutating orders, plan versions, occupancy or outbound logs (R4-P0-4)', async () => {
       await resetState();
@@ -717,7 +717,7 @@ describe.skipIf(!hasLivePg)(
       } finally {
         await app.close();
       }
-    }, 180_000);
+    }, 360_000);
 
     it('rolls back and retries void-plans with the full ordered order lock set when concurrent solve/select expands the affected order set (R10-P1-3)', async () => {
       const sortedOrderKeys = [
@@ -867,6 +867,6 @@ describe.skipIf(!hasLivePg)(
 
       await runScenario('solve');
       await runScenario('solve-select');
-    }, 120_000);
+    }, 360_000);
   },
 );

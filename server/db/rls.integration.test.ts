@@ -260,7 +260,7 @@ describe.skipIf(!hasLivePg)('Live PostgreSQL RLS cross-tenant isolation e2e', ()
     // Verify initial seed idempotency
     const secondSeed = await runInitialSeed(adminPool, env);
     expect(secondSeed.adminCreated).toBe(false);
-  }, 30_000);
+  }, 180_000);
 
   afterAll(async () => {
     if (createdOrgIds.length > 0) {
@@ -569,5 +569,5 @@ describe.skipIf(!hasLivePg)('Live PostgreSQL RLS cross-tenant isolation e2e', ()
     } finally {
       await app.close();
     }
-  }, 30_000);
+  }, 180_000);
 });

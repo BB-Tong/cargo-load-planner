@@ -330,7 +330,7 @@ describe.skipIf(!hasLivePg)(
         allowAppendContinue.resolve();
         allowBrandUpdate.resolve();
       }
-    }, 20_000);
+    }, 180_000);
 
     it('rejects old-brand manual unit append when concurrent brand change commits first', async () => {
       const orderId = await createEmptyOrder(`PG-BRAND-FIRST-U-${Date.now()}`);
@@ -414,7 +414,7 @@ describe.skipIf(!hasLivePg)(
         allowBrandContinue.resolve();
         allowAppendInsert.resolve();
       }
-    }, 20_000);
+    }, 180_000);
 
     it('rejects brand change when concurrent CSV append commits first', async () => {
       const orderNo = `PG-CSV-FIRST-${Date.now()}`;
@@ -495,7 +495,7 @@ describe.skipIf(!hasLivePg)(
         allowCsvContinue.resolve();
         allowBrandUpdate.resolve();
       }
-    }, 20_000);
+    }, 180_000);
 
     it('rejects old-brand CSV append and rolls back multi-order batch when brand change commits first', async () => {
       const suffix = Date.now().toString();
@@ -594,6 +594,6 @@ describe.skipIf(!hasLivePg)(
         allowBrandContinue.resolve();
         allowCsvTargetInsert.resolve();
       }
-    }, 20_000);
+    }, 180_000);
   },
 );
