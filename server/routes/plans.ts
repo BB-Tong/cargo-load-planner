@@ -600,20 +600,29 @@ function assertParticipationScopeFresh(
 
 type MasterContext = Awaited<ReturnType<typeof loadMasterContext>>;
 
-function canonicalJson(value: unknown): string {
+/**
+ * Locale-independent code-unit string order, matching the pure engine's canonical signature
+ * key ordering (`src/smartpack/engine.ts:316-320`). `localeCompare` without an explicit
+ * collator follows the host default locale, so browser and server hosts can disagree.
+ */
+export function compareCodeUnits(a: string, b: string): number {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
+export function canonicalJson(value: unknown): string {
   if (value === undefined) return 'null';
   if (value === null || typeof value !== 'object') return JSON.stringify(value);
   if (Array.isArray(value)) return `[${value.map(canonicalJson).join(',')}]`;
   const entries = Object.entries(value as Record<string, unknown>)
     .filter(([, v]) => v !== undefined)
-    .sort(([a], [b]) => a.localeCompare(b));
+    .sort(([a], [b]) => compareCodeUnits(a, b));
   return `{${entries.map(([k, v]) => `${JSON.stringify(k)}:${canonicalJson(v)}`).join(',')}}`;
 }
 
-function masterInputsFingerprint(master: Pick<MasterContext, 'containerSpecs' | 'oceanRules' | 'loadingRule' | 'repackConfig'>): string {
+export function masterInputsFingerprint(master: Pick<MasterContext, 'containerSpecs' | 'oceanRules' | 'loadingRule' | 'repackConfig'>): string {
   return canonicalJson({
-    containerSpecs: [...master.containerSpecs].sort((a, b) => a.code.localeCompare(b.code)),
-    oceanRules: [...master.oceanRules].sort((a, b) => String(a.id).localeCompare(String(b.id))),
+    containerSpecs: [...master.containerSpecs].sort((a, b) => compareCodeUnits(a.code, b.code)),
+    oceanRules: [...master.oceanRules].sort((a, b) => compareCodeUnits(String(a.id), String(b.id))),
     loadingRule: master.loadingRule,
     repackConfig: master.repackConfig,
   });

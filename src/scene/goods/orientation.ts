@@ -1,6 +1,7 @@
 import { Matrix4 } from 'three';
 import { ORIENTATION_AXES } from '../../domain/geometry';
 import type { Dims, Orientation, Vec3 } from '../../domain/types';
+import { CARGO_TO_THREE_MATRIX, THREE_TO_CARGO_MATRIX, toThree } from '../coords';
 
 /**
  * Instance transforms for goods models. A model is built in the unrotated item frame (three.js axes:
@@ -10,10 +11,6 @@ import type { Dims, Orientation, Vec3 } from '../../domain/types';
  */
 
 const AXIS_INDEX: Record<keyof Dims, number> = { l: 0, w: 1, h: 2 };
-
-/** cargo (x, y, z) -> three (x, z, -y), as in scene/coords.ts. */
-const CARGO_TO_THREE = new Matrix4().set(1, 0, 0, 0, 0, 0, 1, 0, 0, -1, 0, 0, 0, 0, 0, 1);
-const THREE_TO_CARGO = CARGO_TO_THREE.clone().invert();
 
 interface OrientationTransform {
   /** Rotation in three.js space. */
@@ -35,7 +32,7 @@ const TRANSFORMS: OrientationTransform[] = ORIENTATION_AXES.map((axes) => {
   const flipY = det < 0;
   if (flipY) r[1][perm[1]] = -1;
   const cargo = new Matrix4().set(r[0][0], r[0][1], r[0][2], 0, r[1][0], r[1][1], r[1][2], 0, r[2][0], r[2][1], r[2][2], 0, 0, 0, 0, 1);
-  const rotation = new Matrix4().multiplyMatrices(CARGO_TO_THREE, cargo).multiply(THREE_TO_CARGO);
+  const rotation = new Matrix4().multiplyMatrices(CARGO_TO_THREE_MATRIX, cargo).multiply(THREE_TO_CARGO_MATRIX);
   return { rotation, negative: [false, flipY, false], axes: [axes[0], axes[1], axes[2]] };
 });
 
@@ -51,9 +48,10 @@ export function goodsInstanceMatrix(orient: Orientation, dims: Dims, pos: Vec3, 
   const tx = pos.x + (t.negative[0] ? dims[t.axes[0]] : 0);
   const ty = pos.y + (t.negative[1] ? dims[t.axes[1]] : 0);
   const tz = pos.z + (t.negative[2] ? dims[t.axes[2]] : 0);
+  const [txThree, tyThree, tzThree] = toThree(tx, ty, tz);
   out.copy(t.rotation);
-  out.elements[12] = tx;
-  out.elements[13] = tz;
-  out.elements[14] = -ty;
+  out.elements[12] = txThree;
+  out.elements[13] = tyThree;
+  out.elements[14] = tzThree;
   return out;
 }

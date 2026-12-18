@@ -19,6 +19,7 @@ import type {
 } from '../../src/smartpack/types';
 import { evaluateContainer, getHardConstraintFailures, resolveOceanDestRuleForContainer } from '../../src/smartpack/engine';
 import { buildApp } from '../app';
+import { canonicalJson, compareCodeUnits, masterInputsFingerprint } from './plans';
 import { signAccessToken, type AppRoleCode } from '../auth/jwt';
 import { loadEnv } from '../config/env';
 import type { DbClient, DbPool, QueryResultLike } from '../db/pool';
@@ -435,7 +436,7 @@ function createPlansTestPool(users: MockUser[]) {
       const targetOrderId = String(values[1]);
       const rows = plans
         .filter((p) => (p.order_ids as string[]).includes(targetOrderId) && p.plan_status !== 'VOIDED')
-        .sort((a, b) => String(a.id).localeCompare(String(b.id)));
+        .sort((a, b) => compareCodeUnits(String(a.id), String(b.id)));
       return { rows: rows as T[], rowCount: rows.length };
     }
     if (q.includes('FROM loading_plans WHERE organization_id = $1 AND brand_code = ANY($2::text[])')) {
@@ -6167,4 +6168,65 @@ describe('plans solver worker, 3D revalidation, versioning, rollback & RBAC', ()
       await app.close();
     }
   }, 20_000);
+});
+
+describe('server canonical ordering is independent of host locale (P3-5)', () => {
+  const samples = ['a', 'B', 'z', 'Z', 'ä', 'é', '中', '10', '2', '_', '-', 'AION', 'aion', 'a_b', 'aB'];
+
+  it('compares strings by code unit, matching JS default sort and disagreeing with locale collators', () => {
+    const expected = [...samples].sort();
+    expect([...samples].sort(compareCodeUnits)).toEqual(expected);
+    expect(compareCodeUnits('same', 'same')).toBe(0);
+    expect(compareCodeUnits('a', 'b')).toBe(-1);
+    expect(compareCodeUnits('b', 'a')).toBe(1);
+
+    // Locale collators reorder these samples relative to code-unit order, so the test distinguishes the two.
+    expect(new Intl.Collator('de').compare('z', 'ä')).toBeGreaterThan(0);
+    expect(compareCodeUnits('z', 'ä')).toBeLessThan(0);
+    expect(new Intl.Collator('en').compare('a', 'B')).toBeLessThan(0);
+    expect(compareCodeUnits('a', 'B')).toBeGreaterThan(0);
+    expect(new Intl.Collator('tr').compare('a', 'B')).toBeLessThan(0);
+    expect(compareCodeUnits('a', 'B')).toBeGreaterThan(0);
+  });
+
+  it('keeps canonicalJson and masterInputsFingerprint identical when the host localeCompare changes', () => {
+    const value = { z: 1, a: { y: 2, ä: 4, B: 3, 中: 5 }, M: [{ b: 1, a: 2 }] };
+    const master = {
+      containerSpecs: [...SEED_CONTAINERS].reverse(),
+      oceanRules: [...SEED_OCEAN_RULES].reverse(),
+      loadingRule: SEED_LOADING_RULE,
+      repackConfig: SEED_REPACK_CONFIG,
+    };
+    const baselineJson = canonicalJson(value);
+    const baselineFingerprint = masterInputsFingerprint(master);
+    expect(baselineJson).toBe('{"M":[{"a":2,"b":1}],"a":{"B":3,"y":2,"ä":4,"中":5},"z":1}');
+
+    // Input order must not affect the canonical output: specs and rules are sorted by code unit.
+    expect(
+      masterInputsFingerprint({
+        ...master,
+        containerSpecs: [...master.containerSpecs].reverse(),
+        oceanRules: [...master.oceanRules].reverse(),
+      }),
+    ).toBe(baselineFingerprint);
+
+    // Different host locales: reversed localeCompare and a throwing localeCompare must not affect ordering.
+    const original = String.prototype.localeCompare;
+    try {
+      String.prototype.localeCompare = function (this: string, that: string) {
+        return original.call(that, this);
+      } as typeof String.prototype.localeCompare;
+      expect(canonicalJson(value)).toBe(baselineJson);
+      expect(masterInputsFingerprint(master)).toBe(baselineFingerprint);
+      expect([...samples].sort(compareCodeUnits)).toEqual([...samples].sort());
+
+      String.prototype.localeCompare = (() => {
+        throw new Error('host localeCompare must not be used by canonical ordering');
+      }) as typeof String.prototype.localeCompare;
+      expect(canonicalJson(value)).toBe(baselineJson);
+      expect(masterInputsFingerprint(master)).toBe(baselineFingerprint);
+    } finally {
+      String.prototype.localeCompare = original;
+    }
+  });
 });

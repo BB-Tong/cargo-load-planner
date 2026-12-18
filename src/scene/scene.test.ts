@@ -5,8 +5,21 @@ import { BUILT_IN_TEMPLATES } from '../data/templates';
 import { allowedOrientations, boxesOverlap, ORIENTATION_AXES, orientedSize, placementBox } from '../domain/geometry';
 import { createVehicle } from '../domain/presets';
 import type { ItemSpec, Orientation, Plan } from '../domain/types';
-import { boxToThree, setThree, spanCentreToThree, threeToCargo, toThree, vecToThree, writeThree } from './coords';
+import {
+  boxToThree,
+  CARGO_TO_THREE_MATRIX,
+  setThree,
+  spanCentreToThree,
+  THREE_TO_CARGO_MATRIX,
+  threeToCargo,
+  toThree,
+  vecToThree,
+  writeThree,
+} from './coords';
+import coordsSource from './coords.ts?raw';
 import dragControllerSource from './DragController.tsx?raw';
+import dropControllerSource from './DropController.tsx?raw';
+import orientationSource from './goods/orientation.ts?raw';
 import lightingSource from './Lighting.tsx?raw';
 import viewportSource from './Viewport.tsx?raw';
 import {
@@ -139,6 +152,82 @@ describe('coords', () => {
     expect(centre).toEqual([cx, 0, -cy]);
     expect(threeToCargo(new Vector3(...centre))).toEqual({ x: cx, y: cy, z: 0 });
     expect(spanCentreToThree(min, max, 1.5)).toEqual([cx, 1.5, -cy]);
+  });
+});
+
+describe('coords Matrix4 boundary, DropController and goods orientation conversions (P3-5)', () => {
+  const points: Array<[number, number, number]> = [
+    [0, 0, 0],
+    [1.2, 0.5, 0.3],
+    [-2, 3.5, 1.2],
+    [5.8, 2.3, 0],
+  ];
+
+  it('maps cargo points through CARGO_TO_THREE_MATRIX identically to toThree / vecToThree and back', () => {
+    const roundTrip = new Matrix4().multiplyMatrices(THREE_TO_CARGO_MATRIX, CARGO_TO_THREE_MATRIX);
+    const identity = new Matrix4();
+    for (let i = 0; i < 16; i++) expect(roundTrip.elements[i]).toBeCloseTo(identity.elements[i], 12);
+    expect(CARGO_TO_THREE_MATRIX.determinant()).toBeCloseTo(1, 12);
+
+    for (const [x, y, z] of points) {
+      const mapped = new Vector3(x, y, z).applyMatrix4(CARGO_TO_THREE_MATRIX);
+      const expected = vecToThree({ x, y, z });
+      expect(mapped.x).toBeCloseTo(expected.x, 12);
+      expect(mapped.y).toBeCloseTo(expected.y, 12);
+      expect(mapped.z).toBeCloseTo(expected.z, 12);
+      expect(mapped.z).toBeCloseTo(toThree(x, y, z)[2], 12);
+
+      const back = mapped.applyMatrix4(THREE_TO_CARGO_MATRIX);
+      expect(back.x).toBeCloseTo(x, 12);
+      expect(back.y).toBeCloseTo(y, 12);
+      expect(back.z).toBeCloseTo(z, 12);
+      expect(threeToCargo(new Vector3(...toThree(x, y, z)))).toEqual({ x, y, z });
+    }
+
+    // Orientation 0 is the cargo-frame identity, so the coords matrices cancel out.
+    expect(orientationRotation(0).elements).toEqual(new Matrix4().elements);
+  });
+
+  it('keeps DropController body / label / hull mappings identical to the legacy hand-written -y flip', () => {
+    const boxes = [
+      { min: { x: 0, y: 0, z: 0 }, max: { x: 1.2, y: 0.8, z: 1 } },
+      { min: { x: -2, y: 1.5, z: 0.25 }, max: { x: 3.4, y: 2.7, z: 2 } },
+    ];
+    for (const box of boxes) {
+      const bx = (box.min.x + box.max.x) / 2;
+      const by = (box.min.y + box.max.y) / 2;
+
+      // applyFrame: setThree(body.position, bx, by, frame.box.min.z) === legacy (bx, min.z, -by)
+      const body = setThree(new Vector3(), bx, by, box.min.z);
+      expect(body.toArray()).toEqual([bx, box.min.z, -by]);
+      expect(body.toArray()).toEqual(toThree(bx, by, box.min.z));
+
+      // labelPositionOf: toThree(bx, by, frame.box.max.z + 0.15) === legacy [bx, max.z + 0.15, -by]
+      expect(toThree(bx, by, box.max.z + 0.15)).toEqual([bx, box.max.z + 0.15, -by]);
+
+      // hullPosition: toThree(cx, cy, (box.min.z + box.max.z) / 2) === legacy [cx, avg z, -cy]
+      const hull = toThree(bx, by, (box.min.z + box.max.z) / 2);
+      expect(hull).toEqual([bx, (box.min.z + box.max.z) / 2, -by]);
+      expect(threeToCargo(new Vector3(...hull))).toEqual({ x: bx, y: by, z: (box.min.z + box.max.z) / 2 });
+    }
+  });
+
+  it('routes DropController and goods orientation conversions through coords.ts only', () => {
+    expect(dropControllerSource).toContain('setThree(body.position, bx, by, frame.box.min.z)');
+    expect(dropControllerSource).toContain('return toThree(bx, by, frame.box.max.z + 0.15)');
+    expect(dropControllerSource).toContain('toThree(cx, cy, (box.min.z + box.max.z) / 2)');
+    expect(dropControllerSource).not.toMatch(/\.position\.set\([^;\n]*-[A-Za-z]/);
+    expect(dropControllerSource).not.toMatch(/,\s*-\s*(?:by|cy)\b/);
+
+    expect(orientationSource).not.toMatch(/new Matrix4\(\)\.set\(\s*1,\s*0,\s*0,\s*0,\s*0,\s*0,\s*1/);
+    expect(orientationSource).not.toMatch(/elements\[14\]\s*=\s*-/);
+    expect(orientationSource).toContain('CARGO_TO_THREE_MATRIX');
+    expect(orientationSource).toContain('THREE_TO_CARGO_MATRIX');
+    expect(orientationSource).toContain('toThree(tx, ty, tz)');
+    expect(orientationSource).toContain("from '../coords'");
+
+    expect(coordsSource).toContain('export const CARGO_TO_THREE_MATRIX');
+    expect(coordsSource).toContain('export const THREE_TO_CARGO_MATRIX');
   });
 });
 

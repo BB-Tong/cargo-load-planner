@@ -1,4 +1,4 @@
-import { Vector3 } from 'three';
+import { Matrix4, Vector3 } from 'three';
 import type { Box } from '../domain/geometry';
 import type { Vec3 } from '../domain/types';
 
@@ -15,6 +15,17 @@ export type CargoAxis = 0 | 1 | 2;
 
 /** three.js position tuple of a cargo point. */
 export const toThree = (x: number, y: number, z: number): [number, number, number] => [x, z, -y];
+
+/** Matrix4 form of `toThree`: maps cargo-space points (x, y, z) to three.js (x, z, -y). */
+export const CARGO_TO_THREE_MATRIX = new Matrix4().set(
+  1, 0, 0, 0,
+  0, 0, 1, 0,
+  0, -1, 0, 0,
+  0, 0, 0, 1,
+);
+
+/** Matrix4 form of `threeToCargo`: inverse of `CARGO_TO_THREE_MATRIX`. */
+export const THREE_TO_CARGO_MATRIX = CARGO_TO_THREE_MATRIX.clone().invert();
 
 /** Writes the three.js position of a cargo point into `out`. */
 export function setThree(out: Vector3, x: number, y: number, z: number): Vector3 {

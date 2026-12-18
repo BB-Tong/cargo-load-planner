@@ -10,7 +10,7 @@ import { validateMove } from '../rules';
 import { useStore } from '../state/store';
 import { CARGO_TEMPLATE_MIME, CARGO_UNIT_MIME, isCargoDrag, type TemplateDragData } from '../ui/common/dragTypes';
 import { addCargoToVehicle } from '../ui/data/placement';
-import { boxToThree, toThree } from './coords';
+import { boxToThree, setThree, toThree } from './coords';
 import { DynamicSceneLabel, ghostMaterials, pointerToCargoPlane } from './DragController';
 import { dragCandidate, dragContext } from './dragMath';
 import { markNextPlacement } from './dropIn';
@@ -365,7 +365,7 @@ export function DropGhostView({ preview: controller, color }: { preview: DropPre
       const bx = (frame.box.min.x + frame.box.max.x) / 2;
       const by = (frame.box.min.y + frame.box.max.y) / 2;
       body.visible = true;
-      body.position.set(bx, frame.box.min.z, -by);
+      setThree(body.position, bx, by, frame.box.min.z);
     }
   }, []);
 
@@ -380,7 +380,7 @@ export function DropGhostView({ preview: controller, color }: { preview: DropPre
     if (!frame) return [0, 0, 0];
     const bx = (frame.box.min.x + frame.box.max.x) / 2;
     const by = (frame.box.min.y + frame.box.max.y) / 2;
-    return [bx, frame.box.max.z + 0.15, -by];
+    return toThree(bx, by, frame.box.max.z + 0.15);
   }, [controller]);
 
   if (!active) return null;
@@ -389,7 +389,7 @@ export function DropGhostView({ preview: controller, color }: { preview: DropPre
   const cx = (box.min.x + box.max.x) / 2;
   const cy = (box.min.y + box.max.y) / 2;
   const s = orientedSize(spec.dims, candidate.orient);
-  const hullPosition: [number, number, number] = [cx, (box.min.z + box.max.z) / 2, -cy];
+  const hullPosition: [number, number, number] = toThree(cx, cy, (box.min.z + box.max.z) / 2);
   const hullScaleValue: [number, number, number] = [box.max.x - box.min.x + 0.06, box.max.z - box.min.z + 0.06, box.max.y - box.min.y + 0.06];
   return (
     <group>
