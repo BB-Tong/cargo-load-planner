@@ -162,6 +162,24 @@ describe('page-bound session identity isolation (R4-P0-1)', () => {
       if (url.includes('/auth/me')) {
         return jsonResponse(200, { user: userA, pageSessionToken: meToken });
       }
+      if (url.includes('/orders/import-template')) {
+        return new Response('order_no,brand_code\n', {
+          status: 200,
+          headers: {
+            'Content-Type': 'text/csv; charset=utf-8',
+            'Content-Disposition': 'attachment; filename="SmartPack_Orders_Units_Template.csv"',
+          },
+        });
+      }
+      if (url.includes('/steps.csv')) {
+        return new Response('step,detail\n', {
+          status: 200,
+          headers: {
+            'Content-Type': 'text/csv; charset=utf-8',
+            'Content-Disposition': "attachment; filename*=UTF-8''steps-%E6%AD%A5%E9%AA%A4.csv",
+          },
+        });
+      }
       if (url.includes('/orders')) {
         return jsonResponse(200, { orders: [], items: [], units: [] });
       }
@@ -178,11 +196,45 @@ describe('page-bound session identity isolation (R4-P0-1)', () => {
     await client.ordersApi.list();
     const ordersCall = fetchMock.mock.calls.find(([u]) => String(u).includes('/orders'))!;
     expect(headerFromInit(ordersCall[1] as RequestInit).get(client.PAGE_SESSION_HEADER)).toBe('token-a');
-    expect(client.plansApi.stepsCsvUrl('plan-1', 'ctn-1')).toBe(
-      `/api/v1/plans/plan-1/containers/ctn-1/steps.csv?pageSession=${encodeURIComponent('token-a')}`,
+
+    // R10-P1-6: downloads carry the page session in the dedicated header, never in the URL.
+    const templateFile = await client.requestFile('/api/v1/orders/import-template');
+    const templateCall = fetchMock.mock.calls.find(([u]) =>
+      String(u).includes('/orders/import-template'),
+    )!;
+    expect(String(templateCall[0])).toBe('/api/v1/orders/import-template');
+    expect(String(templateCall[0])).not.toContain('pageSession');
+    expect(headerFromInit(templateCall[1] as RequestInit).get(client.PAGE_SESSION_HEADER)).toBe(
+      'token-a',
     );
-    expect(client.ordersApi.templateUrl()).toBe(
-      `/api/v1/orders/import-template?pageSession=${encodeURIComponent('token-a')}`,
+    expect(templateFile.filename).toBe('SmartPack_Orders_Units_Template.csv');
+
+    await client.ordersApi.downloadTemplate();
+    const templateDownloadCall = fetchMock.mock.calls
+      .filter(([u]) => String(u).includes('/orders/import-template'))
+      .at(-1)!;
+    expect(String(templateDownloadCall[0])).toBe('/api/v1/orders/import-template');
+
+    const stepsFile = await client.requestFile(
+      '/api/v1/plans/plan-1/containers/ctn-1/steps.csv',
+    );
+    const stepsCall = fetchMock.mock.calls.find(([u]) => String(u).includes('/steps.csv'))!;
+    expect(String(stepsCall[0])).toBe('/api/v1/plans/plan-1/containers/ctn-1/steps.csv');
+    expect(String(stepsCall[0])).not.toContain('pageSession');
+    expect(headerFromInit(stepsCall[1] as RequestInit).get(client.PAGE_SESSION_HEADER)).toBe(
+      'token-a',
+    );
+    expect(stepsFile.filename).toBe('steps-步骤.csv');
+
+    await client.plansApi.downloadStepsCsv('plan-1', 'ctn-1');
+    const stepsDownloadCall = fetchMock.mock.calls
+      .filter(([u]) => String(u).includes('/steps.csv'))
+      .at(-1)!;
+    expect(String(stepsDownloadCall[0])).toBe(
+      '/api/v1/plans/plan-1/containers/ctn-1/steps.csv',
+    );
+    expect(headerFromInit(stepsDownloadCall[1] as RequestInit).get(client.PAGE_SESSION_HEADER)).toBe(
+      'token-a',
     );
 
     const storedAfterLogin = JSON.parse(

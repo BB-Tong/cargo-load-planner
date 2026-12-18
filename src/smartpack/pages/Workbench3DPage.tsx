@@ -1144,7 +1144,7 @@ export function Workbench3DPage() {
     }
   };
 
-  const handleExportSteps = () => {
+  const handleExportSteps = async () => {
     if (!activeCtn || !isEffectiveOperationalContainer(activeCtn)) return;
     if (jobOutputBlocked) {
       showToast(t('sp.toast.jobOutputBlocked', { reasons: blockerReasons }), 'err');
@@ -1166,12 +1166,11 @@ export function Workbench3DPage() {
       showToast('当前草稿尚未保存至服务端，已导出带「草稿预览」标识的本地步骤卡（非正式施工指令）', 'warn');
       return;
     }
-    const link = document.createElement('a');
-    link.href = plansApi.stepsCsvUrl(currentPlan.id, activeCtn.id);
-    link.download = '';
-    document.body.appendChild(link);
-    link.click();
-    link.remove();
+    try {
+      await plansApi.downloadStepsCsv(currentPlan.id, activeCtn.id);
+    } catch (err) {
+      showToast(err instanceof ApiError ? err.message : t('sp.toast.exportStepsFailed'), 'err');
+    }
   };
 
   const handleOpenPrint = async (ctn: SolvedContainer) => {
@@ -1454,7 +1453,7 @@ export function Workbench3DPage() {
                 icon={<Download className="h-3.5 w-3.5" />}
                 disabled={jobOutputBlocked}
                 title={jobOutputBlocked ? blockerReasons : undefined}
-                onClick={handleExportSteps}
+                onClick={() => void handleExportSteps()}
               >
                 导出步骤卡
               </Button>

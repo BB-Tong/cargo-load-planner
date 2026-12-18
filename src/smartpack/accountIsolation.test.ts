@@ -109,6 +109,7 @@ vi.mock('./api/client', () => {
       rollbackVersion: mockApiState.plansRollbackVersion,
       stepsCsvUrl: (planId: string, containerId: string) =>
         `/api/v1/plans/${encodeURIComponent(planId)}/containers/${encodeURIComponent(containerId)}/steps.csv`,
+      downloadStepsCsv: vi.fn(async () => undefined),
     },
     integrationApi: {
       overview: mockApiState.integrationOverview,

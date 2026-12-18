@@ -785,20 +785,22 @@ describe('auth routes & scrypt password security', () => {
       expect(writeB.statusCode).toBe(400);
       expect(writeB.json().error.code).toBe('VALIDATION_ERROR');
 
-      // Anchor-navigated requests can carry the same page token in the query string.
+      // R10-P1-6: the signed page session is header-only; a query-string token alone
+      // must no longer authenticate downloads or any other business request.
       const queryReadB = await app.inject({
         method: 'GET',
         url: `/api/v1/admin/users?pageSession=${encodeURIComponent(bodyB.pageSessionToken)}`,
         headers: { cookie: cookiesB },
       });
-      expect(queryReadB.statusCode).toBe(200);
+      expect(queryReadB.statusCode).toBe(401);
+      expect(queryReadB.json().error.code).toBe('PAGE_SESSION_REQUIRED');
       const queryMismatch = await app.inject({
         method: 'GET',
         url: `/api/v1/admin/users?pageSession=${encodeURIComponent(bodyA.pageSessionToken)}`,
         headers: { cookie: cookiesB },
       });
       expect(queryMismatch.statusCode).toBe(401);
-      expect(queryMismatch.json().error.code).toBe('SESSION_IDENTITY_MISMATCH');
+      expect(queryMismatch.json().error.code).toBe('PAGE_SESSION_REQUIRED');
 
       // Identity probe returns the server-verified user and a fresh page session token
       // so the browser can detect a cross-tab account switch on reload.
@@ -958,6 +960,82 @@ describe('auth routes & scrypt password security', () => {
       applySetCookiesToJar(jar, refreshRes.cookies);
       expect(jar.has('sp_refresh_token')).toBe(false);
       expect(jar.has('sp_access_token')).toBe(false);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('requires the page session header for CSV template download and rejects query-string tokens (R10-P1-6)', async () => {
+    const orgId = '11111111-1111-4111-8111-111111111111';
+    const userId = '22222222-2222-4222-8222-222222222222';
+    const passHash = await hashPassword('Template@2026');
+    const env = loadEnv({ NODE_ENV: 'test' });
+    const pool = createAuthTestPool(orgId, [
+      {
+        id: userId,
+        organization_id: orgId,
+        username: 'planner_template',
+        display_name: 'Planner Template',
+        password_hash: passHash,
+        role_code: 'LOAD_PLANNER',
+        allowed_brands: ['GAC_AION'],
+        status: 'ACTIVE',
+        must_change_password: false,
+        last_login_at: null,
+        version: 1,
+        created_at: new Date().toISOString(),
+        updated_at: new Date().toISOString(),
+      },
+    ]);
+    const app = await buildApp({ env, pool, logger: false });
+
+    try {
+      const loginRes = await app.inject({
+        method: 'POST',
+        url: '/api/v1/auth/login',
+        payload: { username: 'planner_template', password: 'Template@2026' },
+      });
+      expect(loginRes.statusCode).toBe(200);
+      const pageSessionToken = loginRes.json().pageSessionToken as string;
+      const cookies = cookieHeaderFromRes(loginRes);
+
+      // No access token at all -> still 401.
+      const anonymous = await app.inject({
+        method: 'GET',
+        url: '/api/v1/orders/import-template',
+        headers: { [PAGE_SESSION_HEADER]: pageSessionToken },
+      });
+      expect(anonymous.statusCode).toBe(401);
+      expect(anonymous.json().error.code).toBe('UNAUTHORIZED');
+
+      // Valid cookie but no page session identifier -> rejected.
+      const missingHeader = await app.inject({
+        method: 'GET',
+        url: '/api/v1/orders/import-template',
+        headers: { cookie: cookies },
+      });
+      expect(missingHeader.statusCode).toBe(401);
+      expect(missingHeader.json().error.code).toBe('PAGE_SESSION_REQUIRED');
+
+      // Query-string page session is no longer accepted for downloads.
+      const queryOnly = await app.inject({
+        method: 'GET',
+        url: `/api/v1/orders/import-template?pageSession=${encodeURIComponent(pageSessionToken)}`,
+        headers: { cookie: cookies },
+      });
+      expect(queryOnly.statusCode).toBe(401);
+      expect(queryOnly.json().error.code).toBe('PAGE_SESSION_REQUIRED');
+
+      // Controlled download: cookie + page session header succeeds.
+      const ok = await app.inject({
+        method: 'GET',
+        url: '/api/v1/orders/import-template',
+        headers: { cookie: cookies, [PAGE_SESSION_HEADER]: pageSessionToken },
+      });
+      expect(ok.statusCode).toBe(200);
+      expect(ok.headers['content-type']).toContain('text/csv');
+      expect(String(ok.headers['content-disposition'])).toContain('attachment;');
+      expect(ok.body.length).toBeGreaterThan(0);
     } finally {
       await app.close();
     }

@@ -3,7 +3,7 @@ import path from 'node:path';
 import cookie from '@fastify/cookie';
 import Fastify from 'fastify';
 import { describe, expect, it } from 'vitest';
-import { buildApp } from './app';
+import { buildApp, sanitizeLogUrl } from './app';
 import { setAuthCookies } from './auth/jwt';
 import { buildPostgresUrl, loadEnv } from './config/env';
 import { withTenantTx, type DbClient, type DbPool } from './db/pool';
@@ -359,6 +359,84 @@ describe('Slice 1 server foundation', () => {
       const failRes = await app.inject({ method: 'GET', url: '/api/v1/health' });
       expect(failRes.statusCode).toBe(503);
       expect(failRes.json()).toMatchObject({ status: 'degraded', db: 'disconnected' });
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('redacts page-session/auth fields and query secrets from server logs (R10-P1-6)', async () => {
+    const env = loadEnv({ NODE_ENV: 'test' });
+    const pool: DbPool = {
+      async query<T = Record<string, unknown>>() {
+        return { rows: [{ ok: 1 }] as unknown as T[], rowCount: 1 };
+      },
+      async connect() {
+        throw new Error('unused');
+      },
+    };
+    const lines: string[] = [];
+    const loggerStream = {
+      write(msg: string) {
+        lines.push(msg);
+      },
+    };
+    const app = await buildApp({ env, pool, logger: true, loggerStream });
+    try {
+      const res = await app.inject({
+        method: 'GET',
+        url: '/api/v1/health?pageSession=query-page-secret&keep=visible&token=query-token-secret',
+        headers: {
+          authorization: 'Bearer bearer-secret-value',
+          cookie: 'sp_access_token=cookie-secret-value',
+          'x-sp-page-session': 'header-page-secret-value',
+        },
+      });
+      expect(res.statusCode).toBe(200);
+
+      // Probe structured log fields matching the configured redaction paths.
+      app.log.info(
+        {
+          password: 'password-secret-value',
+          newPassword: 'new-password-secret-value',
+          refreshToken: 'refresh-token-secret-value',
+          pageSessionToken: 'page-token-secret-value',
+          headers: {
+            authorization: 'Bearer nested-bearer-secret',
+            cookie: 'sp_access_token=nested-cookie-secret',
+            'x-sp-page-session': 'nested-page-secret',
+            'set-cookie': 'sp_refresh_token=nested-set-cookie-secret',
+          },
+        },
+        'redaction probe',
+      );
+      await new Promise((resolve) => setImmediate(resolve));
+
+      const output = lines.join('\n');
+      expect(output.length).toBeGreaterThan(0);
+      expect(output).toContain('keep=visible');
+      expect(output).toContain('[REDACTED]');
+      for (const secret of [
+        'query-page-secret',
+        'query-token-secret',
+        'bearer-secret-value',
+        'cookie-secret-value',
+        'header-page-secret-value',
+        'password-secret-value',
+        'new-password-secret-value',
+        'refresh-token-secret-value',
+        'page-token-secret-value',
+        'nested-bearer-secret',
+        'nested-cookie-secret',
+        'nested-page-secret',
+        'nested-set-cookie-secret',
+      ]) {
+        expect(output).not.toContain(secret);
+      }
+
+      expect(sanitizeLogUrl('/api/v1/x?pageSession=abc&keep=1&token=t')).toBe(
+        '/api/v1/x?pageSession=REDACTED&keep=1&token=REDACTED',
+      );
+      expect(sanitizeLogUrl('/api/v1/x')).toBe('/api/v1/x');
     } finally {
       await app.close();
     }

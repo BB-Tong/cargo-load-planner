@@ -765,6 +765,150 @@ export async function requestJson<T>(
   return data;
 }
 
+export interface DownloadedFile {
+  blob: Blob;
+  filename: string | null;
+  contentType: string | null;
+}
+
+function parseDownloadFilename(contentDisposition: string | null): string | null {
+  if (!contentDisposition) return null;
+  const utf8Match = /filename\*\s*=\s*UTF-8''([^;]+)/i.exec(contentDisposition);
+  if (utf8Match?.[1]) {
+    const raw = utf8Match[1].trim().replace(/^"|"$/g, '');
+    try {
+      return decodeURIComponent(raw);
+    } catch {
+      return raw;
+    }
+  }
+  const plainMatch = /filename\s*=\s*"?([^";]+)"?/i.exec(contentDisposition);
+  const plain = plainMatch?.[1]?.trim() ?? '';
+  return plain || null;
+}
+
+// R10-P1-6: signed page sessions must not travel in download URLs (browser
+// history, access logs, referrers). Controlled downloads fetch the file with
+// the same page-session header as JSON requests and rely on the Access Token
+// cookie, which the server continues to validate independently.
+export async function requestFile(path: string): Promise<DownloadedFile> {
+  const url = path.startsWith('/api/') ? path : `/api/v1${path}`;
+  const reqSessionEpoch = apiSessionEpoch;
+  const isSessionScoped = !isAuthEndpoint(url);
+
+  const doFetch = () => {
+    const attemptHeaders = new Headers();
+    if (isSessionScoped) {
+      const pageSessionToken = getPageSessionToken();
+      if (pageSessionToken) {
+        attemptHeaders.set(PAGE_SESSION_HEADER, pageSessionToken);
+      } else {
+        attemptHeaders.delete(PAGE_SESSION_HEADER);
+      }
+    }
+    return fetch(url, { method: 'GET', headers: attemptHeaders, credentials: 'include' });
+  };
+
+  let res: Response;
+  try {
+    res = await doFetch();
+  } catch {
+    throw new ApiError(0, 'NETWORK_ERROR', translateApiError('NETWORK_ERROR', 0));
+  }
+
+  if (isSessionScoped && apiSessionEpoch !== reqSessionEpoch) {
+    throw new ApiError(401, 'STALE_SESSION', translateApiError('UNAUTHORIZED', 401));
+  }
+
+  if (res.status === 401 && !isAuthEndpoint(url)) {
+    const peekedCode = await peekErrorCode(res);
+    if (isPageSessionErrorCode(peekedCode)) {
+      handlePageSessionIdentityMismatch();
+      throw await parseErrorResponse(res);
+    }
+    const outcome = await tryRefreshSession(reqSessionEpoch);
+    if (outcome === 'mismatch') {
+      throw new ApiError(
+        401,
+        'SESSION_IDENTITY_MISMATCH',
+        translateApiError('SESSION_IDENTITY_MISMATCH', 401),
+      );
+    }
+    if (apiSessionEpoch !== reqSessionEpoch) {
+      throw new ApiError(401, 'STALE_SESSION', translateApiError('UNAUTHORIZED', 401));
+    }
+    if (outcome === 'conflict') {
+      throw new ApiError(401, 'REFRESH_CONFLICT', translateApiError('REFRESH_CONFLICT', 401));
+    }
+    if (outcome === 'ok') {
+      try {
+        res = await doFetch();
+      } catch {
+        throw new ApiError(0, 'NETWORK_ERROR', translateApiError('NETWORK_ERROR', 0));
+      }
+      if (apiSessionEpoch !== reqSessionEpoch) {
+        throw new ApiError(401, 'STALE_SESSION', translateApiError('UNAUTHORIZED', 401));
+      }
+    } else {
+      const err = await parseErrorResponse(res);
+      if (apiSessionEpoch === reqSessionEpoch) {
+        clearStoredPageSessionBinding();
+        broadcastCrossTabSessionMessage({ type: 'logout' });
+        sessionExpiredHandler?.(err.message);
+      }
+      throw err;
+    }
+  }
+
+  if (!res.ok) {
+    const err = await parseErrorResponse(res);
+    if (isPageSessionErrorCode(err.code)) {
+      handlePageSessionIdentityMismatch();
+    }
+    throw err;
+  }
+
+  if (isSessionScoped && apiSessionEpoch !== reqSessionEpoch) {
+    throw new ApiError(401, 'STALE_SESSION', translateApiError('UNAUTHORIZED', 401));
+  }
+
+  const blob = await res.blob();
+  if (isSessionScoped && apiSessionEpoch !== reqSessionEpoch) {
+    throw new ApiError(401, 'STALE_SESSION', translateApiError('UNAUTHORIZED', 401));
+  }
+  return {
+    blob,
+    filename: parseDownloadFilename(res.headers.get('content-disposition')),
+    contentType: res.headers.get('content-type'),
+  };
+}
+
+function saveBlobInBrowser(blob: Blob, filename: string): void {
+  if (
+    typeof document === 'undefined' ||
+    typeof URL === 'undefined' ||
+    typeof URL.createObjectURL !== 'function'
+  ) {
+    return;
+  }
+  const objectUrl = URL.createObjectURL(blob);
+  try {
+    const link = document.createElement('a');
+    link.href = objectUrl;
+    link.download = filename;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+  } finally {
+    URL.revokeObjectURL(objectUrl);
+  }
+}
+
+export async function downloadFile(path: string, fallbackFilename: string): Promise<void> {
+  const file = await requestFile(path);
+  saveBlobInBrowser(file.blob, file.filename || fallbackFilename);
+}
+
 export const authApi = {
   login: (payload: { username: string; password: string; orgCode?: string }) =>
     requestJson<{ user: AuthUser; pageSessionToken?: string }>('/auth/login', {
@@ -913,12 +1057,8 @@ export const ordersApi = {
       { method: 'POST', body: fd },
     );
   },
-  templateUrl: () => {
-    const base = '/api/v1/orders/import-template';
-    const pageSessionToken = getPageSessionToken();
-    if (!pageSessionToken) return base;
-    return `${base}?pageSession=${encodeURIComponent(pageSessionToken)}`;
-  },
+  downloadTemplate: () =>
+    downloadFile('/api/v1/orders/import-template', 'SmartPack_Orders_Units_Template.csv'),
 };
 
 export const plansApi = {
@@ -973,12 +1113,11 @@ export const plansApi = {
       `/plans/${encodeURIComponent(planId)}/void-containers`,
       { method: 'POST', body: { containerIds, expectedVersion } },
     ),
-  stepsCsvUrl: (planId: string, containerId: string) => {
-    const base = `/api/v1/plans/${encodeURIComponent(planId)}/containers/${encodeURIComponent(containerId)}/steps.csv`;
-    const pageSessionToken = getPageSessionToken();
-    if (!pageSessionToken) return base;
-    return `${base}?pageSession=${encodeURIComponent(pageSessionToken)}`;
-  },
+  downloadStepsCsv: (planId: string, containerId: string) =>
+    downloadFile(
+      `/api/v1/plans/${encodeURIComponent(planId)}/containers/${encodeURIComponent(containerId)}/steps.csv`,
+      `steps-${containerId}.csv`,
+    ),
 };
 
 export const integrationApi = {

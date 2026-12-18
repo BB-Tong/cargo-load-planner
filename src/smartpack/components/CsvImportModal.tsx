@@ -1,16 +1,30 @@
 import { AlertCircle, Download, FileSpreadsheet, Upload } from 'lucide-react';
 import { useState } from 'react';
+import { t } from '../../i18n';
 import { Button } from '../../ui/common/Button';
 import { Modal } from '../../ui/common/Modal';
-import { ordersApi } from '../api/client';
+import { ApiError, ordersApi } from '../api/client';
 import { useSmartPackStore } from '../store';
 
 export function CsvImportModal({ open, onClose }: { open: boolean; onClose: () => void }) {
   const { thresholds, importOrdersCsv } = useSmartPackStore();
   const [file, setFile] = useState<File | null>(null);
   const [submitting, setSubmitting] = useState(false);
+  const [downloadingTemplate, setDownloadingTemplate] = useState(false);
   const [errMsg, setErrMsg] = useState<string | null>(null);
   const [rowErrors, setRowErrors] = useState<string[]>([]);
+
+  const handleDownloadTemplate = async () => {
+    setDownloadingTemplate(true);
+    setErrMsg(null);
+    try {
+      await ordersApi.downloadTemplate();
+    } catch (err) {
+      setErrMsg(err instanceof ApiError ? err.message : t('sp.toast.templateDownloadFailed'));
+    } finally {
+      setDownloadingTemplate(false);
+    }
+  };
 
   const handleUpload = async () => {
     if (!file) return;
@@ -63,14 +77,15 @@ export function CsvImportModal({ open, onClose }: { open: boolean; onClose: () =
               <b className="text-ink">{thresholds?.maxCsvRows ?? 1000} 行</b>（含品牌权限自动校验）
             </div>
           </div>
-          <a
-            href={ordersApi.templateUrl()}
-            download="SmartPack_Orders_Units_Template.csv"
-            className="inline-flex items-center gap-1.5 rounded-lg border border-line bg-card px-3 py-1.5 font-semibold text-accent-strong hover:bg-black/5"
+          <button
+            type="button"
+            disabled={downloadingTemplate}
+            onClick={() => void handleDownloadTemplate()}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-line bg-card px-3 py-1.5 font-semibold text-accent-strong hover:bg-black/5 disabled:opacity-60"
           >
             <Download className="h-3.5 w-3.5" />
             下载标准模板
-          </a>
+          </button>
         </div>
 
         <label className="block space-y-1.5">

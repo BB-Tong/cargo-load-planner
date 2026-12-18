@@ -1863,6 +1863,8 @@ export const en = {
   'sp.toast.createUnitFailed': 'Failed to add pallet unit',
   'sp.toast.csvImportOk': 'CSV import succeeded: added {orders} orders and {units} pallet units',
   'sp.toast.csvImportFailed': 'CSV import failed',
+  'sp.toast.templateDownloadFailed': 'Failed to download template',
+  'sp.toast.exportStepsFailed': 'Failed to export container steps CSV',
   'sp.toast.seedDemoOk': 'Demo data loaded: {orders} orders, {units} pallet units, {plans} plans',
   'sp.toast.seedDemoFailed': 'Failed to load demo data',
   'sp.toast.unitOverrideSaved': 'Saved manual bearing level and hazmat override',

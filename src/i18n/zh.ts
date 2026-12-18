@@ -1865,6 +1865,8 @@ export const zh: Record<MessageKey, string> = {
   'sp.toast.createUnitFailed': '新增托盘失败',
   'sp.toast.csvImportOk': 'CSV 导入成功：新增 {orders} 笔订单，共 {units} 个托盘',
   'sp.toast.csvImportFailed': 'CSV 导入失败',
+  'sp.toast.templateDownloadFailed': '模板下载失败',
+  'sp.toast.exportStepsFailed': '导出作业步骤表失败',
   'sp.toast.seedDemoOk': '演示数据加载成功：新增订单 {orders}、托盘 {units}、方案 {plans}',
   'sp.toast.seedDemoFailed': '加载演示数据失败',
   'sp.toast.unitOverrideSaved': '已保存托盘承重等级与危险品手工覆写',

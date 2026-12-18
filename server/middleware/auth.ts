@@ -162,17 +162,11 @@ export function createAuthGuards(env: AppEnv, pool: DbPool): AuthGuards {
     if (!routePath.startsWith('/api/v1/auth/')) {
       const rawHeader = req.headers[PAGE_SESSION_HEADER];
       const headerToken = Array.isArray(rawHeader) ? rawHeader[0] : rawHeader;
-      // Anchor-navigated downloads (e.g. steps.csv) cannot attach custom
-      // headers, so the same signed page token may travel in the query string.
-      const query = req.query as Record<string, unknown> | undefined;
-      const queryParam = query?.pageSession;
-      const queryToken =
-        typeof queryParam === 'string'
-          ? queryParam
-          : Array.isArray(queryParam) && typeof queryParam[0] === 'string'
-            ? queryParam[0]
-            : undefined;
-      const pageSessionToken = headerToken || queryToken;
+      // R10-P1-6: the signed page session must travel exclusively in the
+      // dedicated request header so it never lands in URLs or access logs.
+      // Downloads use controlled fetch requests with that header instead of
+      // anchor navigation with a query parameter.
+      const pageSessionToken = headerToken;
 
       if (cookieToken && !pageSessionToken) {
         throw new AppHttpError(401, 'PAGE_SESSION_REQUIRED', '页面会话标识缺失，请重新登录');
