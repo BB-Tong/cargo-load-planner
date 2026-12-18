@@ -17,7 +17,7 @@ import type {
   OceanDestRule,
   SolvedContainer,
 } from '../../src/smartpack/types';
-import { evaluateContainer, resolveOceanDestRuleForContainer } from '../../src/smartpack/engine';
+import { evaluateContainer, getHardConstraintFailures, resolveOceanDestRuleForContainer } from '../../src/smartpack/engine';
 import { buildApp } from '../app';
 import { signAccessToken, type AppRoleCode } from '../auth/jwt';
 import { loadEnv } from '../config/env';
@@ -1703,6 +1703,179 @@ describe('plans solver worker, 3D revalidation, versioning, rollback & RBAC', ()
       expect(selectRes.statusCode).toBe(200);
       expect((selectRes.json().plan as LoadingPlanCandidate).version).toBe(savedPlan.version! + 1);
       expect(storedPlan.plan_status).toBe('SELECTED');
+    } finally {
+      await app.close();
+    }
+  }, 20_000);
+
+  it('enforces conservative force/moment cross-pallet support bounds on save, select and formal output (R9-P0-2)', async () => {
+    const env = loadEnv({ NODE_ENV: 'test' });
+    const { pool, units, plans, readyOrder } = createPlansTestPool(users);
+    const runner: PackingRunner = createWorkerPackingRunner();
+    const app = await buildApp({ env, pool, logger: false, packingRunner: runner });
+
+    try {
+      const plannerToken = await signAccessToken(
+        { sub: plannerId, orgId, role: 'LOAD_PLANNER', username: 'planner_aion' },
+        env.JWT_SECRET,
+      );
+      const headers = { authorization: `Bearer ${plannerToken}` };
+
+      const solveRes = await app.inject({
+        method: 'POST',
+        url: '/api/v1/plans/solve',
+        headers,
+        payload: { orderIds: [readyOrder.id], strategy: DEFAULT_STRATEGY },
+      });
+      expect(solveRes.statusCode).toBe(201);
+      const plan = (solveRes.json().plans as LoadingPlanCandidate[])[0];
+      const storedPlan = plans.find((p) => p.id === plan.id)!;
+
+      const asymUnits = units.filter((u) => u.order_id === readyOrder.id).slice(0, 3);
+      expect(asymUnits).toHaveLength(3);
+      const dims: Array<[number, number, number]> = [
+        [1400, 1000, 1000],
+        [200, 1000, 1000],
+        [2000, 1000, 1000],
+      ];
+      asymUnits.forEach((u, idx) => {
+        u.length_mm = dims[idx][0];
+        u.width_mm = dims[idx][1];
+        u.height_mm = dims[idx][2];
+        u.allow_yaw_90 = false;
+        u.is_hazmat = false;
+        u.hazmat_class = null;
+        u.gross_weight_kg = idx === 2 ? 900 : 100;
+      });
+      asymUnits[0].bearing_level = 'A';
+      asymUnits[1].bearing_level = 'A';
+      asymUnits[2].bearing_level = 'B';
+      asymUnits[2].max_load_on_top_kg = 1000;
+
+      // Geometry: left [1500,2900], gap [2900,3300], right [3300,3500], upper [1500,3500].
+      // Upper CoG x = 2500 → left worst feasible load = 900 kg, right = 900 × 1000/1800 = 500 kg.
+      // Support coverage = (1400 + 200) / 2000 = 80% (passes the default 80% threshold minus 0.5pp).
+      const buildContainer = (leftLimitKg: number, rightLimitKg: number): SolvedContainer => {
+        asymUnits[0].max_load_on_top_kg = leftLimitKg;
+        asymUnits[1].max_load_on_top_kg = rightLimitKg;
+        const placements = asymUnits.map((u, idx) => ({
+          unitId: u.id,
+          unitCode: u.unit_code,
+          unitName: u.unit_name,
+          partSummary: u.part_summary,
+          orderId: u.order_id,
+          orderNo: u.order_no,
+          loadStepNo: idx + 1,
+          posXMm: idx === 1 ? 3300 : 1500,
+          posYMm: 676,
+          posZMm: idx === 2 ? 1000 : 0,
+          sizeXMm: u.length_mm,
+          sizeYMm: u.width_mm,
+          sizeZMm: u.height_mm,
+          rotated90: false,
+          grossWeightKg: u.gross_weight_kg,
+          bearingLevel: u.bearing_level as 'A' | 'B',
+          ...(u.max_load_on_top_kg !== null ? { maxLoadOnTopKg: u.max_load_on_top_kg } : {}),
+          isHazmat: false,
+          layerNo: idx === 2 ? 2 : 1,
+        }));
+        return {
+          ...plan.containers[0],
+          containerSeq: 1,
+          containerCode: '20GP',
+          orderId: readyOrder.id,
+          orderNo: readyOrder.orderNo,
+          status: 'WAIT_OP',
+          placements,
+          unitCount: placements.length,
+        };
+      };
+
+      // 150 kg on the right support would have passed the old area-share model (1/6 of old
+      // overlap allocation or 10% area share) but fails the 500 kg equilibrium upper bound.
+      storedPlan.containers_json = [buildContainer(900, 150)];
+      storedPlan.unplaced_unit_ids = [];
+      storedPlan.unplaced_count = 0;
+      const beforeReject = {
+        version: storedPlan.version,
+        currentVersionNo: storedPlan.current_version_no,
+        containers: JSON.stringify(storedPlan.containers_json),
+      };
+      const stepsUrl = `/api/v1/plans/${plan.id}/containers/${encodeURIComponent(
+        buildContainer(900, 150).id,
+      )}/steps.csv`;
+
+      const rejectSaveRes = await app.inject({
+        method: 'PUT',
+        url: `/api/v1/plans/${plan.id}/draft`,
+        headers,
+        payload: { containers: [buildContainer(900, 150)], expectedVersion: plan.version! },
+      });
+      expect(rejectSaveRes.statusCode).toBe(422);
+      expect(rejectSaveRes.json().error.code).toBe('PHYSICAL_VALIDATION_FAILED');
+      const saveReasons = JSON.stringify(rejectSaveRes.json().error.details.reasons);
+      expect(saveReasons).toContain('500.0kg');
+      expect(saveReasons).toContain('150kg');
+      expect(storedPlan.plan_status).toBe('CANDIDATE');
+      expect(storedPlan.version).toBe(beforeReject.version);
+      expect(storedPlan.current_version_no).toBe(beforeReject.currentVersionNo);
+      expect(JSON.stringify(storedPlan.containers_json)).toBe(beforeReject.containers);
+
+      // Selecting the under-rated asymmetric layout is rejected with the same physical errors.
+      const rejectSelectRes = await app.inject({
+        method: 'POST',
+        url: `/api/v1/plans/${plan.id}/select`,
+        headers,
+        payload: { expectedVersion: plan.version! },
+      });
+      expect(rejectSelectRes.statusCode).toBe(422);
+      expect(rejectSelectRes.json().error.code).toBe('PHYSICAL_VALIDATION_FAILED');
+      expect(storedPlan.plan_status).toBe('CANDIDATE');
+      expect(storedPlan.version).toBe(beforeReject.version);
+
+      // Formal step output rejects the candidate through the same shared support model.
+      const rejectCsvRes = await app.inject({ method: 'GET', url: stepsUrl, headers });
+      expect(rejectCsvRes.statusCode).toBe(422);
+      expect(rejectCsvRes.json().error.code).toBe('PHYSICAL_VALIDATION_FAILED');
+      expect(JSON.stringify(rejectCsvRes.json().error.details.reasons)).toContain('500.0kg');
+
+      // Exact critical limits (900 kg left, 500 kg right) are accepted on save and select.
+      storedPlan.containers_json = [buildContainer(900, 500)];
+      const saveRes = await app.inject({
+        method: 'PUT',
+        url: `/api/v1/plans/${plan.id}/draft`,
+        headers,
+        payload: { containers: [buildContainer(900, 500)], expectedVersion: plan.version! },
+      });
+      expect(saveRes.statusCode).toBe(200);
+      const savedPlan = saveRes.json().plan as LoadingPlanCandidate;
+
+      const selectRes = await app.inject({
+        method: 'POST',
+        url: `/api/v1/plans/${plan.id}/select`,
+        headers,
+        payload: { expectedVersion: savedPlan.version! },
+      });
+      expect(selectRes.statusCode).toBe(200);
+
+      // Selected formal output passes with the frozen conservative limits.
+      const selectedCsvRes = await app.inject({ method: 'GET', url: stepsUrl, headers });
+      expect(selectedCsvRes.statusCode).toBe(200);
+
+      // Tightening only the frozen support rating (150 kg) makes the selected formal output
+      // re-check fail with the same equilibrium-bound message; restoring it succeeds again.
+      const frozenSnapshot = (storedPlan.strategy_snapshot_json as Record<string, unknown>)
+        .operationalSnapshot as { units: LoadingUnit[] } | undefined;
+      expect(frozenSnapshot).toBeDefined();
+      const frozenRight = frozenSnapshot!.units.find((u) => u.id === asymUnits[1].id)!;
+      frozenRight.maxLoadOnTopKg = 150;
+      const frozenRejectRes = await app.inject({ method: 'GET', url: stepsUrl, headers });
+      expect(frozenRejectRes.statusCode).toBe(422);
+      expect(frozenRejectRes.json().error.code).toBe('PHYSICAL_VALIDATION_FAILED');
+      expect(JSON.stringify(frozenRejectRes.json().error.details.reasons)).toContain('500.0kg');
+      frozenRight.maxLoadOnTopKg = 500;
+      const restoredCsvRes = await app.inject({ method: 'GET', url: stepsUrl, headers });
+      expect(restoredCsvRes.statusCode).toBe(200);
     } finally {
       await app.close();
     }
@@ -4025,6 +4198,12 @@ describe('plans solver worker, 3D revalidation, versioning, rollback & RBAC', ()
       expect(solveRes.statusCode).toBe(201);
       const solvedPlans = solveRes.json().plans as LoadingPlanCandidate[];
       const candidate =
+        solvedPlans.find(
+          (p) =>
+            p.containers[0]?.placements.length &&
+            p.unplacedCount === 0 &&
+            p.containers.every((c) => getHardConstraintFailures(c.checks).length === 0),
+        ) ??
         solvedPlans.find((p) => p.containers[0]?.placements.length && p.unplacedCount === 0) ??
         solvedPlans.find((p) => p.containers[0]?.placements.length)!;
       expect(candidate).toBeDefined();

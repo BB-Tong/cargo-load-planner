@@ -2,6 +2,7 @@ import Papa from 'papaparse';
 import { describe, expect, it } from 'vitest';
 import {
   buildContainerStepsCsv,
+  computeFloorLoadPlacements,
   computeVolumeWeightedLoadPct,
   escapeCsvCell,
   evaluateContainer,
@@ -379,27 +380,29 @@ describe('smartpack pure engine (Node environment)', () => {
     expect(overhang.checks.items.find((i) => i.code === 'FLOOR_LOAD')?.status).toBe('FAIL');
     expect(getHardConstraintFailures(overhang.checks).map((f) => f.code)).toContain('FLOOR_LOAD');
 
-    // Multi-support split: upper 1,000 kg straddles two floor pallets (A: 0–500 mm, B: 500–1,000 mm,
-    // upper: 250–750 mm), so equal 250×1000 mm² overlaps split 500 kg / 500 kg.
+    // Multi-support straddle: upper 1,000 kg rests on two floor pallets
+    // (A: 0–500 mm, B: 500–1,000 mm, upper: 250–750 mm). Its centre of gravity is
+    // on the shared contact seam, so the conservative force/moment equilibrium
+    // upper bound allows either supporter to take the full 1,000 kg.
     const makeStraddle = (baseWeightKg: number): Placement3D[] => [
       makePallet('baseA', 0, 500, baseWeightKg, 0),
       makePallet('baseB', 500, 500, baseWeightKg, 0),
       makePallet('upper', 250, 500, 1000, 900),
     ];
-    // A and B each carry 1,700 + 500 = 2,200 kg over 500 mm; the 1 m window [0, 1000] spans
-    // both pallets → 2,200 + 2,200 = 4,400 kg/m, under the 4,500 kg/m limit PASS.
+    // A and B each carry up to 1,250 + 1,000 = 2,250 kg over 500 mm; the 1 m window
+    // [0, 1000] spans both pallets → 2,250 + 2,250 = 4,500 kg/m (exact critical limit) PASS.
     const straddlePass = evaluateContainer(
-      makeStraddle(1700),
+      makeStraddle(1250),
       c20,
       SEED_LOADING_RULE,
       SEED_REPACK_CONFIG,
     );
-    expect(straddlePass.checks.floorPeakKgPerM).toBe(4400);
+    expect(straddlePass.checks.floorPeakKgPerM).toBe(4500);
     expect(straddlePass.checks.items.find((i) => i.code === 'FLOOR_LOAD')?.status).toBe('PASS');
 
-    // Same geometry with 2,000 kg base pallets → (2,000 + 500) × 2 = 5,000 kg/m > 4,500 FAIL.
+    // Same geometry with 1,500 kg base pallets → (1,500 + 1,000) × 2 = 5,000 kg/m > 4,500 FAIL.
     const straddleFail = evaluateContainer(
-      makeStraddle(2000),
+      makeStraddle(1500),
       c20,
       SEED_LOADING_RULE,
       SEED_REPACK_CONFIG,
@@ -948,7 +951,7 @@ describe('pallet load-on-top support validation (R3-P0-5a)', () => {
     expect(overLimit.reasons.some((r) => r.includes('LOWC') && r.includes('601.0kg') && r.includes('600kg'))).toBe(true);
   });
 
-  it('splits load across multiple supporters by footprint overlap', () => {
+  it('uses conservative force/moment equilibrium upper bounds across multiple supporters', () => {
     const left = placement({
       unitId: 'sup-left',
       posYMm: 0,
@@ -970,6 +973,8 @@ describe('pallet load-on-top support validation (R3-P0-5a)', () => {
       bearingLevel: 'B',
       grossWeightKg: 600,
     });
+    // The upper CoG sits on the shared contact seam, so the worst feasible reaction
+    // on either supporter is the full 600 kg; both 250 kg limits are exceeded.
     const rejected = validateUnitMove(
       upper,
       [left, right, upper],
@@ -981,15 +986,189 @@ describe('pallet load-on-top support validation (R3-P0-5a)', () => {
     expect(rejected.ok).toBe(false);
     expect(rejected.reasons.filter((r) => r.includes('上压载荷'))).toHaveLength(2);
 
+    // Exact critical limits (600 kg each) accept the balanced/indeterminate seam.
     const accepted = validateUnitMove(
       upper,
-      [{ ...left, maxLoadOnTopKg: 300 }, { ...right, maxLoadOnTopKg: 300 }, upper],
+      [{ ...left, maxLoadOnTopKg: 600 }, { ...right, maxLoadOnTopKg: 600 }, upper],
       c20,
       SEED_LOADING_RULE,
       SEED_REPACK_CONFIG,
       true,
     );
     expect(accepted.ok).toBe(true);
+
+    // 599 kg on either side is already below the worst feasible upper bound.
+    const rejectedCritical = validateUnitMove(
+      upper,
+      [{ ...left, maxLoadOnTopKg: 599 }, { ...right, maxLoadOnTopKg: 600 }, upper],
+      c20,
+      SEED_LOADING_RULE,
+      SEED_REPACK_CONFIG,
+      true,
+    );
+    expect(rejectedCritical.ok).toBe(false);
+    expect(rejectedCritical.reasons.some((r) => r.includes('SUP-LEFT') && r.includes('600.0kg'))).toBe(true);
+  });
+
+  it('bounds asymmetric cross-pallet reactions from force and moment equilibrium (R9-P0-2)', () => {
+    const repack50 = { ...SEED_REPACK_CONFIG, minSupportRatioPct: 50, maxCenterOffsetPct: 50 };
+    // Upper spans 0–2,000 mm (CoG x = 1,000 mm) over contacts [0,1,000] and [1,800,2,000].
+    // Worst feasible reactions for a 900 kg upper:
+    //   left:  q = 1 (resultant at x = 1,000 inner edge)          → 900 kg
+    //   right: q = (1,000 − 0) / (1,800 − 0) = 5/9 (x = 1,800)    → 500 kg
+    // The old area-share model gave 750 kg / 150 kg (5:1) and under-estimated the right support.
+    const makeAsymmetric = (leftLimitKg: number, rightLimitKg: number): Placement3D[] => {
+      const left = placement({
+        unitId: 'asym-left',
+        posXMm: 0,
+        posYMm: 0,
+        sizeXMm: 1000,
+        sizeYMm: 1000,
+        bearingLevel: 'A',
+        maxLoadOnTopKg: leftLimitKg,
+      });
+      const right = placement({
+        unitId: 'asym-right',
+        posXMm: 1800,
+        posYMm: 0,
+        sizeXMm: 200,
+        sizeYMm: 1000,
+        bearingLevel: 'A',
+        maxLoadOnTopKg: rightLimitKg,
+      });
+      const upper = placement({
+        unitId: 'asym-upper',
+        posXMm: 0,
+        posYMm: 0,
+        posZMm: 1000,
+        sizeXMm: 2000,
+        sizeYMm: 1000,
+        bearingLevel: 'B',
+        grossWeightKg: 900,
+      });
+      return [left, right, upper];
+    };
+    const check = (leftLimitKg: number, rightLimitKg: number) => {
+      const arrangement = makeAsymmetric(leftLimitKg, rightLimitKg);
+      const upper = arrangement[2];
+      return validateUnitMove(upper, arrangement, c20, SEED_LOADING_RULE, repack50, true);
+    };
+
+    // Exact critical load: left 900 kg and right 5/9 × 900 = 500 kg both pass.
+    expect(check(900, 500).ok).toBe(true);
+    // Right support needs 500 kg even though its contact area share is only 1/6 (150 kg).
+    const rightRejected = check(900, 499);
+    expect(rightRejected.ok).toBe(false);
+    expect(
+      rightRejected.reasons.some((r) => r.includes('ASYM-RIGHT') && r.includes('500.0kg') && r.includes('499kg')),
+    ).toBe(true);
+    const leftRejected = check(899, 500);
+    expect(leftRejected.ok).toBe(false);
+    expect(
+      leftRejected.reasons.some((r) => r.includes('ASYM-LEFT') && r.includes('900.0kg') && r.includes('899kg')),
+    ).toBe(true);
+    // Contact area ratio would have accepted 150 kg on the right; the equilibrium bound rejects it.
+    expect(check(900, 150).ok).toBe(false);
+  });
+
+  it('propagates equilibrium upper bounds through multiple support layers (R9-P0-2)', () => {
+    const repack50 = { ...SEED_REPACK_CONFIG, minSupportRatioPct: 50, maxCenterOffsetPct: 50 };
+    // middle 600 kg spans 0–2,000 mm and carries top 300 kg on contact 0–1,000 mm.
+    // Combined load 900 kg has resultant x ∈ [(600×1,000 + 300×0)/900, (600×1,000 + 300×1,000)/900]
+    // = [666.7, 1,000] mm. Against floor contacts [0,1,000] and [1,800,2,000]:
+    //   left  = 900 kg (bounds overlap left contact)
+    //   right = 900 × min(1, (1,000 − 0)/(1,800 − 0)) = 500 kg
+    const makeLayered = (leftLimitKg: number, rightLimitKg: number): Placement3D[] => {
+      const left = placement({
+        unitId: 'layer-left',
+        posXMm: 0,
+        posYMm: 0,
+        sizeXMm: 1000,
+        sizeYMm: 1000,
+        sizeZMm: 700,
+        bearingLevel: 'A',
+        maxLoadOnTopKg: leftLimitKg,
+        grossWeightKg: 100,
+      });
+      const right = placement({
+        unitId: 'layer-right',
+        posXMm: 1800,
+        posYMm: 0,
+        sizeXMm: 200,
+        sizeYMm: 1000,
+        sizeZMm: 700,
+        bearingLevel: 'A',
+        maxLoadOnTopKg: rightLimitKg,
+        grossWeightKg: 100,
+      });
+      const middle = placement({
+        unitId: 'layer-middle',
+        posXMm: 0,
+        posYMm: 0,
+        posZMm: 700,
+        sizeXMm: 2000,
+        sizeYMm: 1000,
+        sizeZMm: 700,
+        bearingLevel: 'B',
+        maxLoadOnTopKg: 900,
+        grossWeightKg: 600,
+      });
+      const top = placement({
+        unitId: 'layer-top',
+        posXMm: 0,
+        posYMm: 0,
+        posZMm: 1400,
+        sizeXMm: 1000,
+        sizeYMm: 1000,
+        sizeZMm: 700,
+        bearingLevel: 'C',
+        maxLoadOnTopKg: 500,
+        grossWeightKg: 300,
+      });
+      return [left, right, middle, top];
+    };
+
+    const passing = makeLayered(900, 500);
+    for (const p of passing) {
+      expect(
+        validateUnitMove(p, passing, c20, SEED_LOADING_RULE, repack50, true).ok,
+        `unexpected failure for ${p.unitId}`,
+      ).toBe(true);
+    }
+
+    const leftRejected = makeLayered(899, 500);
+    const leftRes = validateUnitMove(
+      leftRejected[3],
+      leftRejected,
+      c20,
+      SEED_LOADING_RULE,
+      repack50,
+      true,
+    );
+    expect(leftRes.ok).toBe(false);
+    expect(
+      leftRes.reasons.some((r) => r.includes('LAYER-LEFT') && r.includes('900.0kg') && r.includes('899kg')),
+    ).toBe(true);
+
+    const rightRejected = makeLayered(900, 499);
+    const rightRes = validateUnitMove(
+      rightRejected[3],
+      rightRejected,
+      c20,
+      SEED_LOADING_RULE,
+      repack50,
+      true,
+    );
+    expect(rightRes.ok).toBe(false);
+    expect(
+      rightRes.reasons.some((r) => r.includes('LAYER-RIGHT') && r.includes('500.0kg') && r.includes('499kg')),
+    ).toBe(true);
+
+    // Floor transfer keeps the same conservative bounds: left gets 100 + 900 = 1,000 kg,
+    // right gets 100 + 500 = 600 kg.
+    const floorProfile = computeFloorLoadPlacements(passing);
+    expect(floorProfile.find((p) => p.posXMm === 0)?.grossWeightKg).toBeCloseTo(1000, 6);
+    expect(floorProfile.find((p) => p.posXMm === 1800)?.grossWeightKg).toBeCloseTo(600, 6);
   });
 
   it('rejects upper pallet CoG projection outside the effective contact convex hull on both sides of the 50% boundary', () => {

@@ -470,9 +470,10 @@ export function computePeakRunningFloorLoadKgPerM(
 /**
  * Build the floor-contact load profile used by the sliding-window floor check.
  * Upper (and overhanging) placements transfer their weight through the shared
- * support graph (same tolerances and overlap-share split as
- * `computePlacementSupportLoads`) onto the floor pallets that actually carry
- * them; the floor pallet then spreads that combined weight over its own span.
+ * support graph onto the floor pallets that actually carry them using the same
+ * conservative force/moment-equilibrium reaction bounds as the load-on-top check
+ * (`computePlacementSupportLoads`); the floor pallet then spreads that combined
+ * weight over its own span.
  */
 export function computeFloorLoadPlacements(
   placements: Placement3D[],
@@ -485,7 +486,7 @@ export function computeFloorLoadPlacements(
     .map((p) => ({
       posXMm: p.posXMm,
       sizeXMm: p.sizeXMm,
-      grossWeightKg: p.grossWeightKg + (supportLoads.get(p.unitId) ?? 0),
+      grossWeightKg: p.grossWeightKg + (supportLoads.loadOnTopKg.get(p.unitId) ?? 0),
     }));
 }
 
@@ -938,49 +939,278 @@ export function effectiveMaxLoadOnTopKg(p: Pick<Placement3D, 'bearingLevel' | 'm
   return p.maxLoadOnTopKg ?? defaultMaxLoadOnTopKg(p.bearingLevel);
 }
 
+interface SupportContactRect {
+  minX: number;
+  maxX: number;
+  minY: number;
+  maxY: number;
+}
+
+interface SupportLoadAnalysis {
+  /**
+   * Conservative upper bound (kg) of the total load resting on each placement from
+   * placements above it through the shared support graph.
+   */
+  loadOnTopKg: Map<string, number>;
+  /** Placements whose static support reaction cannot be certified (force/moment). */
+  infeasible: Map<string, string>;
+}
+
+const SUPPORT_EQ_EPS = 1e-6;
+const SUPPORT_FRACTION_EPS = 1e-9;
+const SUPPORT_COEF_EPS = 1e-12;
+
+function placementContactRect(upper: Placement3D, lower: Placement3D): SupportContactRect | null {
+  const minX = Math.max(upper.posXMm, lower.posXMm);
+  const maxX = Math.min(upper.posXMm + upper.sizeXMm, lower.posXMm + lower.sizeXMm);
+  const minY = Math.max(upper.posYMm, lower.posYMm);
+  const maxY = Math.min(upper.posYMm + upper.sizeYMm, lower.posYMm + lower.sizeYMm);
+  const area = Math.max(0, maxX - minX) * Math.max(0, maxY - minY);
+  if (area <= SUPPORT_MIN_OVERLAP_MM2) return null;
+  return { minX, maxX, minY, maxY };
+}
+
+function contactRectsOverlap(a: SupportContactRect, b: SupportContactRect, eps = SUPPORT_EQ_EPS): boolean {
+  return (
+    Math.min(a.maxX, b.maxX) >= Math.max(a.minX, b.minX) - eps &&
+    Math.min(a.maxY, b.maxY) >= Math.max(a.minY, b.minY) - eps
+  );
+}
+
+/** Separating-axis test between a convex hull and an axis-aligned rectangle, boundary inclusive. */
+function convexHullIntersectsRect(hull: SupportPoint[], rect: SupportContactRect): boolean {
+  if (hull.length === 0) return false;
+  const rectCorners: SupportPoint[] = [
+    { x: rect.minX, y: rect.minY },
+    { x: rect.maxX, y: rect.minY },
+    { x: rect.maxX, y: rect.maxY },
+    { x: rect.minX, y: rect.maxY },
+  ];
+  const axes: SupportPoint[] = [
+    { x: 1, y: 0 },
+    { x: 0, y: 1 },
+  ];
+  if (hull.length > 1) {
+    for (let i = 0; i < hull.length; i++) {
+      const a = hull[i];
+      const b = hull[(i + 1) % hull.length];
+      const dx = b.x - a.x;
+      const dy = b.y - a.y;
+      if (Math.abs(dx) + Math.abs(dy) > SUPPORT_COEF_EPS) axes.push({ x: -dy, y: dx });
+    }
+  }
+  for (const axis of axes) {
+    let hullMin = Infinity;
+    let hullMax = -Infinity;
+    for (const h of hull) {
+      const proj = h.x * axis.x + h.y * axis.y;
+      if (proj < hullMin) hullMin = proj;
+      if (proj > hullMax) hullMax = proj;
+    }
+    let rectMin = Infinity;
+    let rectMax = -Infinity;
+    for (const c of rectCorners) {
+      const proj = c.x * axis.x + c.y * axis.y;
+      if (proj < rectMin) rectMin = proj;
+      if (proj > rectMax) rectMax = proj;
+    }
+    if (hullMax < rectMin - SUPPORT_EQ_EPS || rectMax < hullMin - SUPPORT_EQ_EPS) return false;
+  }
+  return true;
+}
+
 /**
- * Transitive weight resting on each placement, split across direct supporters by footprint overlap
- * share (same support semantics as `validateUnitMove` and the rules Arrangement domain).
+ * Conservative upper bound on the fraction of a resultant load whose application
+ * point can lie anywhere in `bounds` that a target support can receive, given the
+ * other supports also belong to the same contact plane.
+ *
+ * Equilibrium for the load distribution on the contact rectangles is modelled as:
+ *   G = q * x_target + (1 - q) * x_other,  x_target ∈ target, x_other ∈ conv(other).
+ * The target's maximum feasible share q is bounded by the axis-aligned bounding
+ * box of q * target + (1 - q) * conv(other). For two supports the Minkowski sum of
+ * axis-aligned rectangles equals that bounding box exactly; for three or more
+ * supports the bounding box is a conservative relaxation (never under-estimates q).
  */
-function computePlacementSupportLoads(placements: Placement3D[]): Map<string, number> {
-  const byId = new Map<string, Placement3D>();
-  for (const p of placements) byId.set(p.unitId, p);
-  const unique = Array.from(byId.values());
-  const supportersCache = new Map<string, Array<{ sup: Placement3D; area: number }>>();
-  const supportersOf = (p: Placement3D) => {
-    const cached = supportersCache.get(p.unitId);
-    if (cached) return cached;
-    const out: Array<{ sup: Placement3D; area: number }> = [];
+function conservativeSupportFraction(
+  target: SupportContactRect,
+  others: SupportContactRect[],
+  bounds: SupportContactRect,
+): number {
+  if (contactRectsOverlap(target, bounds)) return 1;
+  if (others.length === 0) return 1;
+
+  let otherMinX = Infinity;
+  let otherMaxX = -Infinity;
+  let otherMinY = Infinity;
+  let otherMaxY = -Infinity;
+  for (const rect of others) {
+    if (rect.minX < otherMinX) otherMinX = rect.minX;
+    if (rect.maxX > otherMaxX) otherMaxX = rect.maxX;
+    if (rect.minY < otherMinY) otherMinY = rect.minY;
+    if (rect.maxY > otherMaxY) otherMaxY = rect.maxY;
+  }
+
+  let lo = 0;
+  let hi = 1;
+  let feasible = true;
+  const applyLe = (coef: number, constant: number, rhs: number): void => {
+    const delta = rhs - constant;
+    if (coef > SUPPORT_COEF_EPS) {
+      hi = Math.min(hi, delta / coef);
+    } else if (coef < -SUPPORT_COEF_EPS) {
+      lo = Math.max(lo, delta / coef);
+    } else if (constant > rhs + SUPPORT_EQ_EPS) {
+      feasible = false;
+    }
+  };
+  const applyGe = (coef: number, constant: number, rhs: number): void => {
+    const delta = rhs - constant;
+    if (coef > SUPPORT_COEF_EPS) {
+      lo = Math.max(lo, delta / coef);
+    } else if (coef < -SUPPORT_COEF_EPS) {
+      hi = Math.min(hi, delta / coef);
+    } else if (constant < rhs - SUPPORT_EQ_EPS) {
+      feasible = false;
+    }
+  };
+
+  // Bounding-box overlap between bounds and q*target + (1-q)*other:
+  // minX <= bounds.maxX, maxX >= bounds.minX, minY <= bounds.maxY, maxY >= bounds.minY.
+  applyLe(target.minX - otherMinX, otherMinX, bounds.maxX + SUPPORT_FRACTION_EPS);
+  applyGe(target.maxX - otherMaxX, otherMaxX, bounds.minX - SUPPORT_FRACTION_EPS);
+  applyLe(target.minY - otherMinY, otherMinY, bounds.maxY + SUPPORT_FRACTION_EPS);
+  applyGe(target.maxY - otherMaxY, otherMaxY, bounds.minY - SUPPORT_FRACTION_EPS);
+
+  if (!feasible || lo > hi + 1e-9) return 1;
+  return Math.max(0, Math.min(1, hi));
+}
+
+/**
+ * Conservative support-reaction model for pallet load-on-top and floor transfer.
+ *
+ * Each placement is treated as a rigid body carrying its own weight at its
+ * footprint centre plus the conservative upper-bound reactions delivered by the
+ * placements above it. The resultant application region `bounds` of that combined
+ * load is derived from the own centre of gravity and the upper contact rectangles.
+ * The reaction at each direct supporter is bounded by a static force and moment
+ * equilibrium model over the full contact rectangles (never by raw contact-area
+ * proportions), and then propagated transitively down the support graph. If no
+ * non-negative equilibrium exists for a placement, the layout is reported as
+ * infeasible and every direct support receives the full conservative upper bound.
+ */
+function computePlacementSupportLoads(placements: Placement3D[]): SupportLoadAnalysis {
+  const unique = Array.from(new Map(placements.map((p) => [p.unitId, p])).values());
+  const n = unique.length;
+  const outEdges: Array<Array<{ lowerIdx: number; contact: SupportContactRect }>> = Array.from(
+    { length: n },
+    () => [],
+  );
+  const indegree = new Array<number>(n).fill(0);
+
+  for (let upperIdx = 0; upperIdx < n; upperIdx++) {
+    const upper = unique[upperIdx];
+    if (upper.posZMm <= SUPPORT_FLOOR_TOL_MM) continue;
+    for (let lowerIdx = 0; lowerIdx < n; lowerIdx++) {
+      if (lowerIdx === upperIdx) continue;
+      const lower = unique[lowerIdx];
+      if (Math.abs(lower.posZMm + lower.sizeZMm - upper.posZMm) > SUPPORT_CONTACT_TOL_MM) continue;
+      const contact = placementContactRect(upper, lower);
+      if (!contact) continue;
+      outEdges[upperIdx].push({ lowerIdx, contact });
+      indegree[lowerIdx]++;
+    }
+  }
+
+  const incoming: Array<Array<{ contact: SupportContactRect; loadKg: number }>> = Array.from(
+    { length: n },
+    () => [],
+  );
+  const loadOnTopKg = new Map<string, number>();
+  const infeasible = new Map<string, string>();
+
+  const queue: number[] = [];
+  for (let i = 0; i < n; i++) if (indegree[i] === 0) queue.push(i);
+  const processed = new Array<boolean>(n).fill(false);
+
+  for (let cursor = 0; cursor < queue.length; cursor++) {
+    const idx = queue[cursor];
+    processed[idx] = true;
+    const p = unique[idx];
+    const incomingTotal = incoming[idx].reduce((sum, entry) => sum + entry.loadKg, 0);
+    loadOnTopKg.set(p.unitId, incomingTotal);
+    const ownWeight = Math.max(0, p.grossWeightKg);
+    const totalLoadKg = ownWeight + incomingTotal;
+    const outs = outEdges[idx];
+
     if (p.posZMm > SUPPORT_FLOOR_TOL_MM) {
-      for (const o of unique) {
-        if (o.unitId === p.unitId) continue;
-        if (Math.abs(o.posZMm + o.sizeZMm - p.posZMm) > SUPPORT_CONTACT_TOL_MM) continue;
-        const area = overlapAreaMm2(
-          { minX: p.posXMm, maxX: p.posXMm + p.sizeXMm, minY: p.posYMm, maxY: p.posYMm + p.sizeYMm },
-          { minX: o.posXMm, maxX: o.posXMm + o.sizeXMm, minY: o.posYMm, maxY: o.posYMm + o.sizeYMm },
-        );
-        if (area > SUPPORT_MIN_OVERLAP_MM2) out.push({ sup: o, area });
+      if (outs.length === 0) {
+        if (totalLoadKg > 0) {
+          infeasible.set(p.unitId, `托盘 ${p.unitCode} 无有效下层支撑，无法确定支撑反力`);
+        }
+      } else if (totalLoadKg > 0) {
+        const cogX = p.posXMm + p.sizeXMm / 2;
+        const cogY = p.posYMm + p.sizeYMm / 2;
+        let minXSum = ownWeight * cogX;
+        let maxXSum = ownWeight * cogX;
+        let minYSum = ownWeight * cogY;
+        let maxYSum = ownWeight * cogY;
+        for (const entry of incoming[idx]) {
+          minXSum += entry.loadKg * entry.contact.minX;
+          maxXSum += entry.loadKg * entry.contact.maxX;
+          minYSum += entry.loadKg * entry.contact.minY;
+          maxYSum += entry.loadKg * entry.contact.maxY;
+        }
+        const bounds: SupportContactRect = {
+          minX: minXSum / totalLoadKg,
+          maxX: maxXSum / totalLoadKg,
+          minY: minYSum / totalLoadKg,
+          maxY: maxYSum / totalLoadKg,
+        };
+
+        const contactCorners: SupportPoint[] = [];
+        for (const edge of outs) {
+          const r = edge.contact;
+          contactCorners.push(
+            { x: r.minX, y: r.minY },
+            { x: r.maxX, y: r.minY },
+            { x: r.maxX, y: r.maxY },
+            { x: r.minX, y: r.maxY },
+          );
+        }
+        const equilibriumFeasible = convexHullIntersectsRect(computeConvexHull(contactCorners), bounds);
+        if (!equilibriumFeasible) {
+          infeasible.set(p.unitId, `托盘 ${p.unitCode} 支撑反力无法满足静态力与力矩平衡`);
+        }
+
+        for (const edge of outs) {
+          const otherContacts = outs.filter((o) => o !== edge).map((o) => o.contact);
+          const fraction = equilibriumFeasible
+            ? conservativeSupportFraction(edge.contact, otherContacts, bounds)
+            : 1;
+          if (fraction > 0) {
+            incoming[edge.lowerIdx].push({
+              contact: edge.contact,
+              loadKg: totalLoadKg * fraction,
+            });
+          }
+        }
       }
     }
-    supportersCache.set(p.unitId, out);
-    return out;
-  };
-  const loads = new Map<string, number>();
-  const visit = (p: Placement3D, kg: number, path: Set<string>): void => {
-    if (path.has(p.unitId)) return;
-    const sups = supportersOf(p);
-    const totalArea = sups.reduce((sum, s) => sum + s.area, 0);
-    if (totalArea <= 0) return;
-    const nextPath = new Set(path);
-    nextPath.add(p.unitId);
-    for (const { sup, area } of sups) {
-      const share = (kg * area) / totalArea;
-      loads.set(sup.unitId, (loads.get(sup.unitId) ?? 0) + share);
-      visit(sup, share, nextPath);
+
+    for (const edge of outs) {
+      indegree[edge.lowerIdx]--;
+      if (indegree[edge.lowerIdx] === 0) queue.push(edge.lowerIdx);
     }
-  };
-  for (const p of unique) visit(p, p.grossWeightKg, new Set());
-  return loads;
+  }
+
+  for (let i = 0; i < n; i++) {
+    if (!processed[i]) {
+      const p = unique[i];
+      infeasible.set(p.unitId, `托盘 ${p.unitCode} 支撑关系存在循环，无法确定支撑反力`);
+    }
+  }
+
+  return { loadOnTopKg, infeasible };
 }
 
 function placementSupportNodes(placements: Placement3D[]): SupportOrderNode[] {
@@ -1165,14 +1395,17 @@ export function validateUnitMove(
   const arrangement: Placement3D[] = others
     .filter((o) => o.unitId !== candidate.unitId)
     .concat(candidate);
-  const supportLoads = computePlacementSupportLoads(arrangement);
+  const supportAnalysis = computePlacementSupportLoads(arrangement);
   for (const p of arrangement) {
-    const loadKg = supportLoads.get(p.unitId) ?? 0;
+    const loadKg = supportAnalysis.loadOnTopKg.get(p.unitId) ?? 0;
     if (loadKg <= 0) continue;
     const limitKg = effectiveMaxLoadOnTopKg(p);
     if (loadKg > limitKg + LOAD_ON_TOP_EPS_KG) {
       reasons.push(`托盘 ${p.unitCode} 上压载荷 ${loadKg.toFixed(1)}kg 超过限值 ${limitKg}kg`);
     }
+  }
+  for (const reason of supportAnalysis.infeasible.values()) {
+    if (!reasons.includes(reason)) reasons.push(reason);
   }
 
   return { ok: reasons.length === 0, reasons };
