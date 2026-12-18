@@ -229,7 +229,11 @@ describe('job output qualification blocks dangling and unplaced pallets (R5-P0-2
     expect(blockers[0].failures.map((f) => f.actualText).join(' ')).toContain('悬空');
 
     // Context-free structural qualification and the full plan qualification both block.
-    expect(getPlanHardConstraintBlockers([dangling])[0].failures.map((f) => f.actualText).join(' ')).toContain('悬空');
+    expect(
+      getPlanHardConstraintBlockers([dangling], undefined, { locale: 'zh' })[0].failures
+        .map((f) => f.actualText)
+        .join(' '),
+    ).toContain('悬空');
     const qualification = getPlanJobOutputQualification({
       plan: candidatePlan([dangling]),
       containers: [dangling],
@@ -732,6 +736,7 @@ describe('formal print consumes the server job-output eligibility for the same p
         versionMatch: false,
         blockers: [],
       },
+      locale: 'zh',
     });
     expect(otherVersion.allowed).toBe(false);
     expect(otherVersion.reasons).toContain('方案版本已更新');
@@ -1023,6 +1028,7 @@ describe('formal print re-verifies eligibility and print data at trigger time (R
       expectedVersion: version,
       eligibility: eligibleVerdict,
       printData: null,
+      locale: 'zh',
     });
     expect(missing.allowed).toBe(false);
     expect(missing.reasons).toContain('打印数据');
@@ -1033,6 +1039,7 @@ describe('formal print re-verifies eligibility and print data at trigger time (R
       expectedVersion: version,
       eligibility: eligibleVerdict,
       printData: { ...printData, containerId: 'ctn-other' },
+      locale: 'zh',
     });
     expect(otherContainer.allowed).toBe(false);
     expect(otherContainer.reasons).toContain('不匹配');
@@ -1054,6 +1061,99 @@ describe('formal print re-verifies eligibility and print data at trigger time (R
       printData: { ...printData, container: { ...container, planId: 'plan-other' } },
     });
     expect(containerFromOtherPlan.allowed).toBe(false);
+  });
+
+  it('returns English print-gate, qualification and late-response errors for locale en (R11-P1-4)', () => {
+    const cjkPattern = /[\u4e00-\u9fff]/;
+    const baseGate = {
+      planId,
+      containerId,
+      expectedVersion: version,
+      draftDirty: false,
+      localBlocked: false,
+    };
+
+    const noVerdict = evaluatePlanPrintGate({ ...baseGate, locale: 'en' });
+    expect(noVerdict.allowed).toBe(false);
+    expect(noVerdict.reasons).toContain('No server job-output eligibility verdict');
+    expect(noVerdict.reasons).not.toMatch(cjkPattern);
+
+    const versionChanged = evaluatePlanPrintGate({
+      ...baseGate,
+      serverEligibility: {
+        eligible: true,
+        planId: 'plan-1',
+        containerId: 'ctn-1',
+        planVersion: 4,
+        versionMatch: false,
+        blockers: [],
+      },
+      locale: 'en',
+    });
+    expect(versionChanged.allowed).toBe(false);
+    expect(versionChanged.reasons).toContain('Plan version has changed');
+    expect(versionChanged.reasons).not.toMatch(cjkPattern);
+
+    const missing = buildFormalPrintSession({
+      planId,
+      containerId,
+      expectedVersion: version,
+      eligibility: eligibleVerdict,
+      printData: null,
+      locale: 'en',
+    });
+    expect(missing.allowed).toBe(false);
+    expect(missing.reasons).toContain('no print data');
+    expect(missing.reasons).not.toMatch(cjkPattern);
+
+    const mismatch = buildFormalPrintSession({
+      planId,
+      containerId,
+      expectedVersion: version,
+      eligibility: eligibleVerdict,
+      printData: { ...printData, containerId: 'ctn-other' },
+      locale: 'en',
+    });
+    expect(mismatch.allowed).toBe(false);
+    expect(mismatch.reasons).toContain('does not match');
+    expect(mismatch.reasons).not.toMatch(cjkPattern);
+
+    const late = reconcilePrintResponseForCurrentView({
+      request,
+      latestToken: 99,
+      current: currentView,
+      eligibility: eligibleVerdict,
+      printData,
+      locale: 'en',
+    });
+    expect(late.accepted).toBe(false);
+    expect(late.reasons).toContain('stale');
+    expect(late.reasons).not.toMatch(cjkPattern);
+
+    const changedView = reconcilePrintResponseForCurrentView({
+      request,
+      latestToken: 5,
+      current: { ...currentView, planId: 'plan-other' },
+      eligibility: eligibleVerdict,
+      printData,
+      locale: 'en',
+    });
+    expect(changedView.accepted).toBe(false);
+    expect(changedView.reasons).toContain('late print eligibility response');
+    expect(changedView.reasons).not.toMatch(cjkPattern);
+
+    const dangling = makeContainerWithPlacements('ctn-hanging-en', [
+      makePlacement('u-hanging-en', 200, { posZMm: 1000, bearingLevel: 'B' }),
+    ]);
+    const englishBlockers = getPlanHardConstraintBlockers([dangling], undefined, {
+      locale: 'en',
+    });
+    expect(englishBlockers).toHaveLength(1);
+    expect(englishBlockers[0].failures[0].actualText).toContain(
+      'hanging with no valid lower-layer support',
+    );
+    expect(englishBlockers[0].failures[0].actualText).not.toMatch(cjkPattern);
+    expect(englishBlockers[0].failures[0].label).toBe('Per-pallet physical validation');
   });
 });
 

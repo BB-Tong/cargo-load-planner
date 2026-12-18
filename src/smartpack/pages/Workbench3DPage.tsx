@@ -19,11 +19,12 @@ import {
 } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { t, useI18n, type MessageKey } from '../../i18n';
+import { getLocale, t, useI18n, type Locale, type MessageKey } from '../../i18n';
 import { Button } from '../../ui/common/Button';
 import { Card } from '../../ui/common/Card';
 import { SegmentedControl } from '../../ui/common/fields';
 import { ApiError, plansApi, requestJson } from '../api/client';
+import { exportContainerStepsCsv } from '../csvDownload';
 import { PlanVersionsModal } from '../components/PlanVersionsModal';
 import { SmartPackViewport } from '../components/SmartPackViewport';
 import { loadDraftFromSession } from '../draftRecovery';
@@ -31,7 +32,6 @@ import {
   SUPPORT_CONTACT_TOL_MM,
   SUPPORT_FLOOR_TOL_MM,
   SUPPORT_MIN_OVERLAP_MM2,
-  buildContainerStepsCsv,
   getHardConstraintFailures,
   qualifyPlanInputsAgainstCurrentMaster,
   sequencePlacementsWithSteps,
@@ -128,6 +128,7 @@ export interface ConstructionPrintSheetProps {
   container: SolvedContainer;
   orderNos: string[];
   draftPreview?: boolean;
+  locale?: Locale;
 }
 
 /**
@@ -139,42 +140,66 @@ export function ConstructionPrintSheet({
   container,
   orderNos,
   draftPreview = false,
+  locale = getLocale(),
 }: ConstructionPrintSheetProps) {
+  const tr = (key: MessageKey, params?: Record<string, string | number>) =>
+    t(key, params, locale);
   const placements = sequencedContainerPlacements(container.placements);
   const braceSuggestions = container.checks.braceSuggestions ?? [];
   return (
     <article className="smartpack-print-sheet">
       <header className="smartpack-print-sheet-heading border-b border-line pb-2">
         <h3 className="text-base font-semibold text-ink">
-          SmartPack 现场装箱作业指导书{draftPreview ? '（草稿预览）' : '（打印预览）'}
+          {tr('sp.print.heading')}
+          {draftPreview ? tr('sp.print.headingDraftSuffix') : tr('sp.print.headingPrintSuffix')}
         </h3>
       </header>
       {draftPreview && (
         <div className="mt-3 rounded-lg border border-warn/40 bg-warn-soft px-3 py-2 text-[11px] font-medium text-warn">
-          草稿预览：当前布局来自尚未保存至服务端的本地 3D 草稿，仅供核对预览，不作为现场正式施工指令；请先保存修改并选定方案后再输出正式施工单。
+          {tr('sp.print.draftWarning')}
         </div>
       )}
       <div className="smartpack-print-kpi mt-3 grid grid-cols-4 gap-3 rounded-lg border border-line bg-canvas p-3">
-        <div>虚拟柜号：<b>{container.virtualCtnNo ?? `草稿#${container.containerSeq}`}</b></div>
-        <div>柜型：<b>{container.containerCode}</b></div>
-        <div>满载率：<b>{container.volumeLoadPct}%</b></div>
-        <div>VGM总重：<b>{container.checks.vgmWeightKg} kg</b></div>
+        <div>
+          {tr('sp.print.virtualCtnNo')}
+          <b>
+            {container.virtualCtnNo ??
+              tr('sp.print.draftContainerNo', { seq: container.containerSeq })}
+          </b>
+        </div>
+        <div>
+          {tr('sp.print.containerType')}
+          <b>{container.containerCode}</b>
+        </div>
+        <div>
+          {tr('sp.print.volumeLoad')}
+          <b>{container.volumeLoadPct}%</b>
+        </div>
+        <div>
+          {tr('sp.print.vgmWeight')}
+          <b>{container.checks.vgmWeightKg} kg</b>
+        </div>
       </div>
       {orderNos.length > 0 && (
         <div className="mt-2 text-[11px] text-muted">
-          关联订单：<b className="text-ink">{orderNos.join(' / ')}</b>
+          {tr('sp.print.relatedOrders')}
+          <b className="text-ink">{orderNos.join(' / ')}</b>
         </div>
       )}
       <table className="mt-3 w-full border-collapse border border-line-strong text-left">
         <thead>
           <tr className="bg-canvas">
-            <th className="border border-line-strong px-2 py-1.5">步序</th>
-            <th className="border border-line-strong px-2 py-1.5">托盘号</th>
-            <th className="border border-line-strong px-2 py-1.5">零件名称</th>
-            <th className="border border-line-strong px-2 py-1.5">定位坐标 (mm)</th>
-            <th className="border border-line-strong px-2 py-1.5">朝向与层数</th>
-            <th className="border border-line-strong px-2 py-1.5">加固与作业提示</th>
-            <th className="border border-line-strong px-2 py-1.5">现场核对</th>
+            <th className="border border-line-strong px-2 py-1.5">{tr('sp.print.col.step')}</th>
+            <th className="border border-line-strong px-2 py-1.5">{tr('sp.print.col.palletNo')}</th>
+            <th className="border border-line-strong px-2 py-1.5">{tr('sp.print.col.cargoName')}</th>
+            <th className="border border-line-strong px-2 py-1.5">{tr('sp.print.col.positionMm')}</th>
+            <th className="border border-line-strong px-2 py-1.5">
+              {tr('sp.print.col.orientationLayer')}
+            </th>
+            <th className="border border-line-strong px-2 py-1.5">
+              {tr('sp.print.col.bracingNotes')}
+            </th>
+            <th className="border border-line-strong px-2 py-1.5">{tr('sp.print.col.onsiteCheck')}</th>
           </tr>
         </thead>
         <tbody>
@@ -187,19 +212,23 @@ export function ConstructionPrintSheet({
                 X:{p.posXMm} Y:{p.posYMm} Z:{p.posZMm}
               </td>
               <td className="border border-line-strong px-2 py-1.5">
-                {p.rotated90 ? '旋转90°' : '顺装'} · 第{p.layerNo}层
+                {tr(p.rotated90 ? 'sp.print.orientationRotated' : 'sp.print.orientationUpright')} ·{' '}
+                {tr('sp.print.layerNo', { layer: p.layerNo })}
               </td>
               <td className="border border-line-strong px-2 py-1.5">
-                {p.braceNote ?? (p.layerNo === 1 ? '靠左/靠前紧贴摆放' : '核对下层支承对中度')}
+                {p.braceNote ??
+                  tr(
+                    p.layerNo === 1 ? 'sp.print.noteBottomLayer' : 'sp.print.noteUpperLayer',
+                  )}
               </td>
-              <td className="border border-line-strong px-2 py-1.5">☐ 已装</td>
+              <td className="border border-line-strong px-2 py-1.5">{tr('sp.print.onsiteChecked')}</td>
             </tr>
           ))}
         </tbody>
       </table>
       {braceSuggestions.length > 0 && (
         <section className="smartpack-print-brace mt-4 rounded-lg border border-warn/40 bg-warn-soft p-3">
-          <h4 className="text-xs font-semibold text-warn">海运防晃动与安全加固提示</h4>
+          <h4 className="text-xs font-semibold text-warn">{tr('sp.print.braceHeading')}</h4>
           <ul className="mt-1 list-disc space-y-1 pl-5 text-[11px] text-ink-soft">
             {braceSuggestions.map((suggestion, index) => (
               <li key={index}>{suggestion}</li>
@@ -220,12 +249,15 @@ export interface PlanHardConstraintBlocker {
 
 const PHYSICAL_VALIDATION_CODE = 'PHYSICAL_VALIDATION';
 
-function makePhysicalFailure(actualText: string): SolvedContainer['checks']['items'][number] {
+function makePhysicalFailure(
+  actualText: string,
+  locale: Locale = getLocale(),
+): SolvedContainer['checks']['items'][number] {
   return {
     code: PHYSICAL_VALIDATION_CODE,
-    label: t('sp.check.PHYSICAL_VALIDATION'),
+    label: t('sp.check.PHYSICAL_VALIDATION', undefined, locale),
     actualText,
-    thresholdText: t('sp.check.PHYSICAL_VALIDATION_THRESHOLD'),
+    thresholdText: t('sp.check.PHYSICAL_VALIDATION_THRESHOLD', undefined, locale),
     status: 'FAIL',
   };
 }
@@ -240,7 +272,10 @@ function overlapAreaMm2(
 }
 
 /** Context-free structural support check used when no container spec/rule context is available. */
-function structuralSupportReasons(placements: SolvedContainer['placements']): string[] {
+function structuralSupportReasons(
+  placements: SolvedContainer['placements'],
+  locale: Locale = getLocale(),
+): string[] {
   const reasons: string[] = [];
   for (const p of placements) {
     if (p.posZMm <= SUPPORT_FLOOR_TOL_MM) continue;
@@ -262,7 +297,9 @@ function structuralSupportReasons(placements: SolvedContainer['placements']): st
         break;
       }
     }
-    if (!supported) reasons.push(`${p.unitCode}：悬空无有效下层支撑物`);
+    if (!supported) {
+      reasons.push(t('sp.print.physical.hanging', { unitCode: p.unitCode }, locale));
+    }
   }
   return reasons;
 }
@@ -276,7 +313,10 @@ function structuralSupportReasons(placements: SolvedContainer['placements']): st
 export function getContainerPhysicalFailures(
   container: SolvedContainer,
   context?: PlanContainerValidationContext,
+  locale: Locale = getLocale(),
 ): SolvedContainer['checks']['items'] {
+  const unitSeparator = locale === 'zh' ? '：' : ': ';
+  const reasonSeparator = locale === 'zh' ? '；' : '; ';
   if (context) {
     const spec =
       context.containerSpecs.find((s) => s.code === container.containerCode) ??
@@ -293,18 +333,24 @@ export function getContainerPhysicalFailures(
           context.strategySnapshot?.crossPalletSupport ?? true,
         );
         if (!check.ok) {
-          reasons.push(`${placement.unitCode}：${check.reasons.join('；')}`);
+          reasons.push(
+            `${placement.unitCode}${unitSeparator}${check.reasons.join(reasonSeparator)}`,
+          );
         }
       }
-      return reasons.length > 0 ? [makePhysicalFailure(reasons.join('；'))] : [];
+      return reasons.length > 0
+        ? [makePhysicalFailure(reasons.join(reasonSeparator), locale)]
+        : [];
     }
   }
   const annotated = container.checks.items.filter(
     (item) => item.code === PHYSICAL_VALIDATION_CODE && item.status === 'FAIL',
   );
   if (annotated.length > 0) return annotated;
-  const structural = structuralSupportReasons(container.placements);
-  return structural.length > 0 ? [makePhysicalFailure(structural.join('；'))] : [];
+  const structural = structuralSupportReasons(container.placements, locale);
+  return structural.length > 0
+    ? [makePhysicalFailure(structural.join(reasonSeparator), locale)]
+    : [];
 }
 
 /**
@@ -316,9 +362,10 @@ export function getContainerPhysicalFailures(
 export function getPlanHardConstraintBlockers(
   containers: SolvedContainer[],
   context?: PlanContainerValidationContext,
-  options: { includeCurrentInputs?: boolean } = {},
+  options: { includeCurrentInputs?: boolean; locale?: Locale } = {},
 ): PlanHardConstraintBlocker[] {
   const effective = getEffectiveOperationalContainers(containers);
+  const locale = options.locale ?? getLocale();
   const includeCurrentInputs = options.includeCurrentInputs ?? Boolean(context);
   const inputQualification =
     context && includeCurrentInputs
@@ -332,7 +379,7 @@ export function getPlanHardConstraintBlockers(
       const hard = inputQualification
         ? inputFailuresByContainer.get(container.id) ?? []
         : getHardConstraintFailures(container.checks);
-      const physical = getContainerPhysicalFailures(container, context);
+      const physical = getContainerPhysicalFailures(container, context, locale);
       const failures = [...hard, ...physical];
       return {
         containerId: container.id,
@@ -401,8 +448,10 @@ export function getPlanJobOutputQualification(params: {
   context?: PlanContainerValidationContext;
   operationalSelected?: boolean;
   units?: Array<Pick<LoadingUnit, 'currentPlanId'>>;
+  locale?: Locale;
 }): PlanJobOutputQualification {
   const effectiveContainers = getEffectiveOperationalContainers(params.containers);
+  const locale = params.locale ?? getLocale();
   const operationalSelected =
     params.operationalSelected ??
     isOperationalSelectedPlan(
@@ -423,9 +472,9 @@ export function getPlanJobOutputQualification(params: {
           failures: [
             {
               code: SELECTION_SNAPSHOT_MISSING_CODE,
-              label: t('sp.check.SELECTION_SNAPSHOT_MISSING'),
-              actualText: t('sp.check.SELECTION_SNAPSHOT_MISSING_ACTUAL'),
-              thresholdText: t('sp.check.SELECTION_SNAPSHOT_MISSING_THRESHOLD'),
+              label: t('sp.check.SELECTION_SNAPSHOT_MISSING', undefined, locale),
+              actualText: t('sp.check.SELECTION_SNAPSHOT_MISSING_ACTUAL', undefined, locale),
+              thresholdText: t('sp.check.SELECTION_SNAPSHOT_MISSING_THRESHOLD', undefined, locale),
               status: 'FAIL',
             },
           ],
@@ -447,6 +496,7 @@ export function getPlanJobOutputQualification(params: {
   // plans keep using their stored layout/checks and the frozen selection snapshot.
   const blockers = getPlanHardConstraintBlockers(effectiveContainers, effectiveContext, {
     includeCurrentInputs: !operationalSelected,
+    locale,
   });
   const placed = new Set(
     effectiveContainers.flatMap((container) =>
@@ -531,7 +581,9 @@ export function evaluatePlanPrintGate(params: {
   localBlocked: boolean;
   localBlockedReasons?: string;
   serverEligibility?: PlanOutputServerEligibility | null;
+  locale?: Locale;
 }): PlanPrintGateResult {
+  const locale = params.locale ?? getLocale();
   if (params.localBlocked) {
     return {
       allowed: false,
@@ -554,7 +606,7 @@ export function evaluatePlanPrintGate(params: {
       allowed: false,
       draftPreview: false,
       requiresServerQualification: true,
-      reasons: '尚未取得服务端作业资格判定，禁止正式打印',
+      reasons: t('sp.print.gate.noServerVerdict', undefined, locale),
     };
   }
   const versionMismatch =
@@ -562,10 +614,11 @@ export function evaluatePlanPrintGate(params: {
   const identityMismatch =
     eligibility.planId !== params.planId ||
     (eligibility.containerId !== undefined && eligibility.containerId !== params.containerId);
+  const separator = locale === 'zh' ? '；' : '; ';
   const reasons = eligibility.blockers
     .map((blocker) => blocker.message)
     .filter(Boolean)
-    .join('；');
+    .join(separator);
   if (!eligibility.eligible || versionMismatch || identityMismatch) {
     return {
       allowed: false,
@@ -574,8 +627,8 @@ export function evaluatePlanPrintGate(params: {
       reasons:
         reasons ||
         (versionMismatch
-          ? '方案版本已更新，请刷新后再输出正式施工指令'
-          : '当前方案未通过服务端作业资格校验，禁止正式打印'),
+          ? t('sp.print.gate.versionChanged', undefined, locale)
+          : t('sp.print.gate.notEligible', undefined, locale)),
     };
   }
   return {
@@ -715,7 +768,9 @@ export function buildFormalPrintSession(params: {
   expectedVersion: number;
   eligibility: PlanOutputServerEligibility | null;
   printData: PlanOutputPrintData | null | undefined;
+  locale?: Locale;
 }): { allowed: boolean; reasons: string; session: FormalPrintSession | null } {
+  const locale = params.locale ?? getLocale();
   const gate = evaluatePlanPrintGate({
     planId: params.planId,
     containerId: params.containerId,
@@ -723,6 +778,7 @@ export function buildFormalPrintSession(params: {
     draftDirty: false,
     localBlocked: false,
     serverEligibility: params.eligibility,
+    locale,
   });
   if (!gate.allowed) {
     return { allowed: false, reasons: gate.reasons, session: null };
@@ -731,7 +787,7 @@ export function buildFormalPrintSession(params: {
   if (!printData || !printData.container) {
     return {
       allowed: false,
-      reasons: '服务端未返回同版本同柜的打印数据，禁止正式打印',
+      reasons: t('sp.print.gate.missingPrintData', undefined, locale),
       session: null,
     };
   }
@@ -745,7 +801,7 @@ export function buildFormalPrintSession(params: {
   if (identityMismatch) {
     return {
       allowed: false,
-      reasons: '服务端打印数据与当前方案或货柜不匹配，禁止正式打印',
+      reasons: t('sp.print.gate.printDataMismatch', undefined, locale),
       session: null,
     };
   }
@@ -774,8 +830,10 @@ export function reconcilePrintResponseForCurrentView(params: {
   current: CurrentPrintViewSnapshot;
   eligibility: PlanOutputServerEligibility | null;
   printData: PlanOutputPrintData | null | undefined;
+  locale?: Locale;
 }): PrintResponseReconciliation {
   const { request, latestToken, current } = params;
+  const locale = params.locale ?? getLocale();
   const currentContainer =
     getEffectiveOperationalContainers(current.containers).find(
       (c) => c.id === request.containerId && c.planId === request.planId,
@@ -790,8 +848,8 @@ export function reconcilePrintResponseForCurrentView(params: {
       accepted: false,
       allowed: false,
       reasons: tokenStale
-        ? '打印资格响应已过期（请求已被新请求取代），已拦截迟到响应，禁止正式打印'
-        : '当前方案或货柜已变更，已拦截迟到的打印资格响应，禁止正式打印',
+        ? t('sp.print.gate.responseSuperseded', undefined, locale)
+        : t('sp.print.gate.viewChanged', undefined, locale),
       session: null,
     };
   }
@@ -801,6 +859,7 @@ export function reconcilePrintResponseForCurrentView(params: {
     expectedVersion: request.expectedVersion,
     eligibility: params.eligibility,
     printData: params.printData,
+    locale,
   });
   return {
     accepted: true,
@@ -823,7 +882,7 @@ const HARD_CHECK_LABEL_KEYS: Record<string, MessageKey> = {
 };
 
 export function Workbench3DPage() {
-  const { t } = useI18n();
+  const { t, locale } = useI18n();
   const {
     activeRole,
     currentUserId,
@@ -1026,6 +1085,7 @@ export function Workbench3DPage() {
     removedUnits: matchedDraft.removedUnits,
     context: currentValidationContext,
     operationalSelected,
+    locale,
   });
   const jobOutputBlocked = planQualification.blocked;
   const blockerReasons = [
@@ -1063,6 +1123,7 @@ export function Workbench3DPage() {
         weightedLoadPct: p.weightedLoadPct,
       },
       operationalSelected: isOperationalSelectedPlan(p, units),
+      locale,
     }).blocked;
   });
   const noFeasibleDiagnostics = currentPlan.ruleHits
@@ -1153,21 +1214,12 @@ export function Workbench3DPage() {
     if (matchedDraft.dirty) {
       // R6-P0-1: unsaved 3D drafts are offline previews only and must carry an explicit
       // draft marker rather than masquerade as a formal construction instruction.
-      const { filename, content } = buildContainerStepsCsv(activeCtn, currentPlan.orderNos, 'zh', {
-        draftPreview: true,
-      });
-      const blob = new Blob([content], { type: 'text/csv;charset=utf-8;' });
-      const url = URL.createObjectURL(blob);
-      const draftLink = document.createElement('a');
-      draftLink.href = url;
-      draftLink.download = filename;
-      draftLink.click();
-      URL.revokeObjectURL(url);
-      showToast('当前草稿尚未保存至服务端，已导出带「草稿预览」标识的本地步骤卡（非正式施工指令）', 'warn');
+      exportContainerStepsCsv(activeCtn, currentPlan.orderNos, locale, { draftPreview: true });
+      showToast(t('sp.toast.draftCsvExported'), 'warn');
       return;
     }
     try {
-      await plansApi.downloadStepsCsv(currentPlan.id, activeCtn.id);
+      await plansApi.downloadStepsCsv(currentPlan.id, activeCtn.id, locale);
     } catch (err) {
       showToast(err instanceof ApiError ? err.message : t('sp.toast.exportStepsFailed'), 'err');
     }
@@ -1188,7 +1240,11 @@ export function Workbench3DPage() {
     };
     // R7-P0-1: unsaved 3D drafts remain an offline preview with an explicit draft marker.
     if (matchedDraft.dirty) {
-      const draftGate = evaluatePlanPrintGate({ ...baseGateParams, draftDirty: true });
+      const draftGate = evaluatePlanPrintGate({
+        ...baseGateParams,
+        draftDirty: true,
+        locale,
+      });
       if (draftGate.allowed) {
         setPrintSession({
           planId: currentPlan.id,
@@ -1224,6 +1280,7 @@ export function Workbench3DPage() {
         current: printViewRef.current,
         eligibility,
         printData,
+        locale,
       });
       if (request.token !== printRequestTokenRef.current) return;
       if (!result.accepted) {
@@ -1281,6 +1338,7 @@ export function Workbench3DPage() {
         current: printViewRef.current,
         eligibility,
         printData,
+        locale,
       });
       if (request.token !== printRequestTokenRef.current) return;
       if (!result.accepted) {
@@ -1335,7 +1393,7 @@ export function Workbench3DPage() {
         rotated90: !selectedPlacement.rotated90,
       });
     } else {
-      showToast(`旋转受阻：${chk.reasons[0]}`, 'err');
+      showToast(t('sp.toast.rotateBlocked', { reason: chk.reasons[0] }), 'err');
     }
   };
 
@@ -1455,7 +1513,7 @@ export function Workbench3DPage() {
                 title={jobOutputBlocked ? blockerReasons : undefined}
                 onClick={() => void handleExportSteps()}
               >
-                导出步骤卡
+                {t('sp.print.exportStepsButton')}
               </Button>
               <Button
                 size="sm"
@@ -1465,7 +1523,7 @@ export function Workbench3DPage() {
                 title={jobOutputBlocked ? blockerReasons : undefined}
                 onClick={() => void handleOpenPrint(activeCtn)}
               >
-                打印施工图
+                {t('sp.print.printButton')}
               </Button>
             </>
           )}
@@ -2158,7 +2216,10 @@ export function Workbench3DPage() {
           <Card className="w-full max-w-4xl p-6">
             <div className="flex items-center justify-between border-b border-line pb-3">
               <h3 className="text-base font-semibold text-ink">
-                SmartPack 现场装箱作业指导书{activePrintSession.draftPreview ? '（草稿预览）' : '（打印预览）'}
+                {t('sp.print.heading')}
+                {activePrintSession.draftPreview
+                  ? t('sp.print.headingDraftSuffix')
+                  : t('sp.print.headingPrintSuffix')}
               </h3>
               <div className="flex items-center gap-2">
                 <Button
@@ -2168,7 +2229,7 @@ export function Workbench3DPage() {
                   disabled={printTriggerPending}
                   onClick={() => void handlePrintFormalSheet()}
                 >
-                  打印 / 导出 PDF
+                  {t('sp.print.triggerButton')}
                 </Button>
                 <button
                   onClick={() => {
@@ -2186,6 +2247,7 @@ export function Workbench3DPage() {
                 container={activePrintSession.container}
                 orderNos={activePrintSession.orderNos}
                 draftPreview={activePrintSession.draftPreview}
+                locale={locale}
               />
             </div>
           </Card>
@@ -2200,6 +2262,7 @@ export function Workbench3DPage() {
               container={printableHostSession.container}
               orderNos={printableHostSession.orderNos}
               draftPreview={printableHostSession.draftPreview}
+              locale={locale}
             />,
             printHostTarget,
           )

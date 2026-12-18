@@ -230,6 +230,7 @@ describe('independent SmartPack print host outside #root (R8-P0-1)', () => {
       createElement(ConstructionPrintSheet, {
         container,
         orderNos: ['ORD-PRINT'],
+        locale: 'zh',
       }),
     );
 
@@ -271,6 +272,7 @@ describe('independent SmartPack print host outside #root (R8-P0-1)', () => {
       createElement(ConstructionPrintSheet, {
         container,
         orderNos: ['ORD-PRINT'],
+        locale: 'zh',
       }),
     );
 
@@ -289,6 +291,7 @@ describe('independent SmartPack print host outside #root (R8-P0-1)', () => {
         container,
         orderNos: [],
         draftPreview: true,
+        locale: 'zh',
       }),
     );
 
@@ -296,6 +299,93 @@ describe('independent SmartPack print host outside #root (R8-P0-1)', () => {
     expect(html).toContain('SmartPack 现场装箱作业指导书');
     expect(html).toContain('smartpack-print-sheet-heading');
     expect(html).toContain('smartpack-print-sheet');
+  });
+
+  it('renders the print sheet, draft warning and handling notes fully in English (R11-P1-4)', () => {
+    const base = makePlacement('u-en-base', 'PLT-EN-01', {
+      posXMm: 120,
+      posYMm: 40,
+      posZMm: 0,
+      sizeXMm: 1000,
+      sizeYMm: 1000,
+      sizeZMm: 1000,
+      bearingLevel: 'A',
+      maxLoadOnTopKg: 1000,
+      braceNote: undefined,
+    });
+    const upper = makePlacement('u-en-upper', 'PLT-EN-02', {
+      posXMm: 120,
+      posYMm: 40,
+      posZMm: 1000,
+      sizeXMm: 1000,
+      sizeYMm: 1000,
+      sizeZMm: 800,
+      rotated90: true,
+      bearingLevel: 'B',
+      maxLoadOnTopKg: 0,
+      braceNote: undefined,
+    });
+    const container = makeContainer('ctn-en', [upper, base], [
+      'Lateral gap 120mm: fill with dunnage bags or foam panels',
+    ]);
+    const html = renderToStaticMarkup(
+      createElement(ConstructionPrintSheet, {
+        container,
+        orderNos: ['ORD-PRINT'],
+        draftPreview: true,
+        locale: 'en',
+      }),
+    );
+
+    // Heading, preview suffix and explicit draft warning are English.
+    expect(html).toContain('SmartPack On-Site Container Loading Work Instruction');
+    expect(html).toContain('(Draft Preview)');
+    expect(html).toContain(
+      'Draft preview: this layout comes from an unsaved local 3D draft and is for review only',
+    );
+    expect(html).toContain('Virtual Container:');
+    expect(html).toContain('Container Type:');
+    expect(html).toContain('Volume Load:');
+    expect(html).toContain('VGM Total:');
+    expect(html).toContain('Related Orders:');
+
+    // Table headers, orientation/layer labels, fallback handling notes and bracing heading.
+    expect(html).toContain('>Step</th>');
+    expect(html).toContain('>Pallet No.</th>');
+    expect(html).toContain('>Part Name</th>');
+    expect(html).toContain('>Position (mm)</th>');
+    expect(html).toContain('>Orientation &amp; Layer</th>');
+    expect(html).toContain('>Securing &amp; Handling Notes</th>');
+    expect(html).toContain('>On-Site Check</th>');
+    expect(html).toContain('Layer 1');
+    expect(html).toContain('Layer 2');
+    expect(html).toContain('Rotated 90°');
+    expect(html).toContain('Upright');
+    expect(html).toContain('Flush tight to front/left wall');
+    expect(html).toContain('Verify lower-layer support alignment');
+    expect(html).toContain('☐ Loaded');
+    expect(html).toContain('Maritime Anti-Shift &amp; Securing Recommendations');
+
+    // No untranslated Chinese leaks into the English print sheet.
+    expect(html).not.toMatch(/[\u4e00-\u9fff]/);
+    expect(html).not.toContain('草稿预览');
+    expect(html).not.toContain('现场装箱作业指导书');
+  });
+
+  it('threads the active locale to the print sheet, local CSV and server steps download (R11-P1-4)', () => {
+    const workbenchSource = fs.readFileSync(
+      path.resolve(process.cwd(), 'src/smartpack/pages/Workbench3DPage.tsx'),
+      'utf8',
+    );
+    expect(workbenchSource).not.toContain('SmartPack 现场装箱作业指导书');
+    expect(workbenchSource).not.toContain('草稿预览：当前布局来自');
+    expect(workbenchSource).not.toContain('当前草稿尚未保存至服务端');
+    expect(workbenchSource).toContain("t('sp.print.heading')");
+    expect(workbenchSource).toContain("tr('sp.print.draftWarning')");
+    expect(workbenchSource).toContain("t('sp.toast.draftCsvExported')");
+    expect(workbenchSource).toContain('exportContainerStepsCsv(activeCtn, currentPlan.orderNos, locale');
+    expect(workbenchSource).toContain('plansApi.downloadStepsCsv(currentPlan.id, activeCtn.id, locale)');
+    expect(workbenchSource).toContain('locale={locale}');
   });
 
   it('mounts the print host outside #root and keeps print CSS visible for single/multi-page sheets', () => {

@@ -1113,9 +1113,11 @@ export const plansApi = {
       `/plans/${encodeURIComponent(planId)}/void-containers`,
       { method: 'POST', body: { containerIds, expectedVersion } },
     ),
-  downloadStepsCsv: (planId: string, containerId: string) =>
+  downloadStepsCsv: (planId: string, containerId: string, locale?: 'zh' | 'en') =>
     downloadFile(
-      `/api/v1/plans/${encodeURIComponent(planId)}/containers/${encodeURIComponent(containerId)}/steps.csv`,
+      `/api/v1/plans/${encodeURIComponent(planId)}/containers/${encodeURIComponent(containerId)}/steps.csv${
+        locale ? `?lang=${encodeURIComponent(locale)}` : ''
+      }`,
       `steps-${containerId}.csv`,
     ),
 };

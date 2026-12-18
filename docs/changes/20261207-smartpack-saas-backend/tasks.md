@@ -17,7 +17,7 @@
 - [x] **R11-P1-1 · 消除拖拽帧内 Zustand 写入，将瞬态预览移至渲染引用**。范围为 `src/scene/DragController.tsx`、`src/scene/DropController.tsx` 及对应场景/交互测试。移除 `useFrame` 内对 Zustand 拖拽状态的逐帧写入（将瞬态拖拽与投放预览状态保存在渲染引用/Three 对象中，仅在拖拽开始、结束或离散状态变化时提交 Store），并补测试验证拖拽帧更新不触发高频 Zustand 写入。 [复审 P1 #1](review-11.md#L19)
 - [x] **R11-P1-2 · 场景光照中心通过 `coords.ts` 唯一坐标转换边界构造**。范围为 `src/scene/Viewport.tsx`、`src/scene/coords.ts` 及场景测试。消除 `Viewport.tsx` 对货舱横向坐标直接取负的手写轴转换，统一通过 `src/scene/coords.ts` 完成坐标映射，并补回归断言验证转换等价性。 [复审 P1 #2](review-11.md#L21)
 - [x] **R11-P1-3 · 纯计算层剥离 i18n 运行时依赖与地区敏感格式化字符串**。范围为 `src/sim/sequence.ts`、`src/smartpack/engine.ts`、相关展示层调用方及测试。让 `src/sim/sequence.ts` 不再导入含 React/Zustand/浏览器存储的 `src/i18n/index.ts`（纯计算层输出稳定枚举/结构化数据，位置展示文案交由展示层翻译）；同时消除 `engine.ts` 中候选新鲜度签名与核心比较对 `toLocaleString()` 的依赖，改用原始数值与稳定代码，补多 locale 一致性与纯 Node 导入回归测试。 [复审 P1 #3](review-11.md#L23)
-- [ ] **R11-P1-4 · 贯通工作台、打印模板与步骤 CSV 的双语词典与语言参数**。范围为 `src/smartpack/pages/Workbench3DPage.tsx`、`src/smartpack/csvDownload.ts`、`src/i18n/zh.ts`、`src/i18n/en.ts` 及打印/导出测试。将打印标题、草稿警告和工作台提示中的硬编码中文迁入中英词典，贯通当前语言参数至本地 CSV、服务端步骤表下载与打印模板，并补英文打印与下载回归断言。 [复审 P1 #4](review-11.md#L25)
+- [x] **R11-P1-4 · 贯通工作台、打印模板与步骤 CSV 的双语词典与语言参数**。范围为 `src/smartpack/pages/Workbench3DPage.tsx`、`src/smartpack/csvDownload.ts`、`src/i18n/zh.ts`、`src/i18n/en.ts` 及打印/导出测试。将打印标题、草稿警告和工作台提示中的硬编码中文迁入中英词典，贯通当前语言参数至本地 CSV、服务端步骤表下载与打印模板，并补英文打印与下载回归断言。 [复审 P1 #4](review-11.md#L25)
 - [ ] **R11-P1-5 · 批次默认选中项与推荐标识统一基于当前资格判定**。范围为 `src/smartpack/pages/Workbench3DPage.tsx` 及相关工作台/输出测试。批次默认选中方案与推荐徽标不再直接依赖持久化的过期 `isRecommended`，改为与无可行方案提示共享当前资格判定，补原推荐方案资格失效后默认项与推荐标识同步切换的回归测试。 [复审 P1 #5](review-11.md#L27)
 
 ## 第 10 轮复审修复任务

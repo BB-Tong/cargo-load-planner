@@ -237,6 +237,19 @@ describe('page-bound session identity isolation (R4-P0-1)', () => {
       'token-a',
     );
 
+    // R11-P1-4: the active locale is forwarded to the server steps CSV via lang query.
+    await client.plansApi.downloadStepsCsv('plan-1', 'ctn-1', 'en');
+    const localizedStepsDownloadCall = fetchMock.mock.calls
+      .filter(([u]) => String(u).includes('/steps.csv'))
+      .at(-1)!;
+    expect(String(localizedStepsDownloadCall[0])).toBe(
+      '/api/v1/plans/plan-1/containers/ctn-1/steps.csv?lang=en',
+    );
+    expect(String(localizedStepsDownloadCall[0])).not.toContain('pageSession');
+    expect(
+      headerFromInit(localizedStepsDownloadCall[1] as RequestInit).get(client.PAGE_SESSION_HEADER),
+    ).toBe('token-a');
+
     const storedAfterLogin = JSON.parse(
       win.sessionStorage.getItem(PAGE_SESSION_STORAGE_KEY) ?? 'null',
     ) as { token?: string; identityKey?: string } | null;
