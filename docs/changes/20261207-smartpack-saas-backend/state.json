@@ -1,11 +1,11 @@
 {
   "epic": "20261207-smartpack-saas-backend",
   "branch": "feat/smartpack-kd",
-  "currentMilestone": "R10-P0-P1",
-  "phase": "human_gate",
+  "currentMilestone": "R11-P1",
+  "phase": "fix",
   "reviewRound": 11,
-  "maxReviewRounds": 11,
-  "currentSlice": null,
+  "maxReviewRounds": 12,
+  "currentSlice": "R11-P1-1",
   "retries": 0,
   "maxRetriesPerSlice": 2,
   "gateCommand": "npm run typecheck && npm test && npm run build && npm run build:server",
@@ -55,6 +55,12 @@
     {
       "id": "R10-P0-P1",
       "title": "第 10 轮最后 1 项 P0 与 7 项高优先级 P1 集中清零",
+      "status": "done",
+      "humanGateApproved": true
+    },
+    {
+      "id": "R11-P1",
+      "title": "第 11 轮剩余 5 项 P1 收口",
       "status": "in_progress",
       "humanGateApproved": false
     }
@@ -395,8 +401,43 @@
       "status": "done",
       "commit": "03d188f",
       "lastError": null
+    },
+    {
+      "id": "R11-P1-1",
+      "milestone": "R11-P1",
+      "status": "pending",
+      "commit": null,
+      "lastError": null
+    },
+    {
+      "id": "R11-P1-2",
+      "milestone": "R11-P1",
+      "status": "pending",
+      "commit": null,
+      "lastError": null
+    },
+    {
+      "id": "R11-P1-3",
+      "milestone": "R11-P1",
+      "status": "pending",
+      "commit": null,
+      "lastError": null
+    },
+    {
+      "id": "R11-P1-4",
+      "milestone": "R11-P1",
+      "status": "pending",
+      "commit": null,
+      "lastError": null
+    },
+    {
+      "id": "R11-P1-5",
+      "milestone": "R11-P1",
+      "status": "pending",
+      "commit": null,
+      "lastError": null
     }
   ],
   "blockedReason": null,
-  "updatedAt": "2026-12-18T17:30:26+08:00"
+  "updatedAt": "2026-12-18T18:03:00+08:00"
 }
