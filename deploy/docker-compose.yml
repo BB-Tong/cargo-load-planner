@@ -63,6 +63,8 @@ services:
     depends_on:
       api:
         condition: service_healthy
+    environment:
+      WEB_HTTPS_PORT: ${WEB_HTTPS_PORT:-8443}
     volumes:
       - ${TLS_CERT_DIR:-./certs}:/etc/nginx/certs:ro
     ports:

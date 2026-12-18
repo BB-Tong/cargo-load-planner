@@ -24,7 +24,7 @@
 - [x] **R10-P1-4 · 危险品矩阵 `separate` 隔离间距接入共享硬校验**。范围为 `src/smartpack/engine.ts`、`src/smartpack/hazmatMatrixHardConstraint.test.ts` 及相关规则测试。复用 `src/domain/settings.ts` 与 `src/rules/geometry.ts` 的 `hazmatSeparationM` 隔离距离契约（换算为毫米并允许规则配置覆盖），把 `hazmatMatrix` 中 `separate` 组合的最小间距要求接入共享逐托与柜级硬校验；补贴靠拒止、临界间距与满足隔离距离放行的对照测试。 [复审 P1 #4](review-10.md#L28)
 - [x] **R10-P1-5 · 多标签并发续期区分轮换竞争与真实过期，避免误清共享 Cookie**。范围为 `server/routes/auth.ts`、`src/smartpack/api/client.ts` 及认证并发/路由测试。同一刷新令牌并发轮换竞争失败时不再清除其他请求刚签发的共享 Cookie，仅在会话确认过期或撤销时清理；补共享 Cookie jar 下“成功先到/失败后到”与“失败先到/成功后到”两种响应顺序的回归断言。 [复审 P1 #5](review-10.md#L33)
 - [x] **R10-P1-6 · 模板与步骤表下载改用请求头传递页面会话并脱敏日志字段**。范围为 `src/smartpack/api/client.ts`、`server/middleware/auth.ts`、`server/app.ts` 及认证/下载测试。移除下载 URL 查询参数中的签名页面会话值，改用带页面会话请求头的受控下载（服务端继续独立要求有效 Access Token），并对日志中的会话/认证字段脱敏；补下载与日志脱敏回归测试。 [复审 P1 #6](review-10.md#L34)
-- [ ] **R10-P1-7 · 对齐生产 Compose 默认 HTTPS 跳转端口并收紧 Web 构建上下文**。范围为 `deploy/nginx.conf`、`deploy/docker-compose.yml`、`deploy/Dockerfile.web`、`.dockerignore` 及必要配置校验测试。对齐 Nginx HTTP→HTTPS 重定向端口与 Compose 默认对外映射端口（支持环境变量配置外部端口，避免 `8443` 映射下误跳 `443`），补充 `.dockerignore` 并收紧 Web 构建上下文，排除 `.env*`、证书私钥、`release/` 与本地交付目录进入镜像上下文与缓存层。 [复审 P1 #7](review-10.md#L36)
+- [x] **R10-P1-7 · 对齐生产 Compose 默认 HTTPS 跳转端口并收紧 Web 构建上下文**。范围为 `deploy/nginx.conf`、`deploy/docker-compose.yml`、`deploy/Dockerfile.web`、`.dockerignore` 及必要配置校验测试。对齐 Nginx HTTP→HTTPS 重定向端口与 Compose 默认对外映射端口（支持环境变量配置外部端口，避免 `8443` 映射下误跳 `443`），补充 `.dockerignore` 并收紧 Web 构建上下文，排除 `.env*`、证书私钥、`release/` 与本地交付目录进入镜像上下文与缓存层。 [复审 P1 #7](review-10.md#L36)
 
 ## 第 9 轮复审修复任务
 

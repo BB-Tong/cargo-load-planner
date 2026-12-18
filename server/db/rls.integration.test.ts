@@ -140,6 +140,53 @@ describe('PostgreSQL RLS schema, deployment suite & tenant tx guards', () => {
     expect(gitignore).toMatch(/^\.env$/m);
   });
 
+  it('aligns HTTPS redirect port with Compose mapping and hardens the Docker build context', () => {
+    const compose = fs.readFileSync(path.join(ROOT_DIR, 'deploy/docker-compose.yml'), 'utf8');
+    const nginxConf = fs.readFileSync(path.join(ROOT_DIR, 'deploy/nginx.conf'), 'utf8');
+    const dockerfileWeb = fs.readFileSync(path.join(ROOT_DIR, 'deploy/Dockerfile.web'), 'utf8');
+    const dockerignorePath = path.join(ROOT_DIR, '.dockerignore');
+    expect(fs.existsSync(dockerignorePath)).toBe(true);
+    const dockerignoreLines = fs
+      .readFileSync(dockerignorePath, 'utf8')
+      .split(/\r?\n/)
+      .map((line) => line.trim());
+
+    // Redirect must target the Compose-published HTTPS port (default 8443),
+    // not an implicit 443 that would break the default mapping.
+    expect(nginxConf).toContain(
+      'return 301 https://$host:${WEB_HTTPS_PORT}$request_uri;',
+    );
+    expect(nginxConf).not.toContain('return 301 https://$host$request_uri;');
+    expect(compose).toContain('WEB_HTTPS_PORT: ${WEB_HTTPS_PORT:-8443}');
+    expect(compose).toContain('- "${WEB_HTTPS_PORT:-8443}:443"');
+
+    // Web image renders the nginx template with WEB_HTTPS_PORT and copies only
+    // what the Vite build needs instead of the whole repository context.
+    expect(dockerfileWeb).toContain(
+      'COPY deploy/nginx.conf /etc/nginx/templates/default.conf.template',
+    );
+    expect(dockerfileWeb).not.toContain('/etc/nginx/conf.d/default.conf');
+    expect(dockerfileWeb).toContain('ENV WEB_HTTPS_PORT=8443');
+    expect(dockerfileWeb).toContain('NGINX_ENVSUBST_FILTER="^WEB_HTTPS_PORT$"');
+    expect(dockerfileWeb).toContain('COPY tsconfig.json vite.config.ts index.html ./');
+    expect(dockerfileWeb).toContain('COPY public ./public');
+    expect(dockerfileWeb).toContain('COPY src ./src');
+    expect(dockerfileWeb).not.toContain('COPY . .');
+
+    // Secrets, keys, release bundles and local delivery artifacts must stay
+    // out of the build context and cache layers.
+    expect(dockerignoreLines).toContain('.env*');
+    expect(dockerignoreLines).toContain('**/.env*');
+    expect(dockerignoreLines).toContain('deploy/certs');
+    expect(dockerignoreLines).toContain('**/*.key');
+    expect(dockerignoreLines).toContain('**/*.pem');
+    expect(dockerignoreLines).toContain('**/tls.key');
+    expect(dockerignoreLines).toContain('release/');
+    expect(dockerignoreLines).toContain('delivery/');
+    expect(dockerignoreLines).toContain('deliverables/');
+    expect(dockerignoreLines).toContain('**/*.tar.gz');
+  });
+
   it('sets transaction-local app.current_org_id in withTenantTx and rejects non-UUIDs', async () => {
     const queries: Array<{ text: string; values?: unknown[] }> = [];
     let released = false;

@@ -1,0 +1,51 @@
+# Version control & local tooling
+.git
+.github
+.gitignore
+.DS_Store
+*.local
+
+# Dependencies & build outputs (rebuilt inside images)
+node_modules
+dist
+dist-server
+coverage
+.vite
+
+# Environment files and secrets (never enter build context or cache layers)
+.env*
+**/.env*
+deploy/certs
+**/certs
+*.key
+**/*.key
+*.pem
+**/*.pem
+*.p12
+**/*.p12
+*.pfx
+**/*.pfx
+**/tls.crt
+**/tls.key
+
+# Release packages and local delivery artifacts
+release
+release/
+delivery
+delivery/
+deliverables
+deliverables/
+dist-release
+dist-delivery
+**/*.tar.gz
+**/*.tgz
+**/*.zip
+
+# Documentation and workflow metadata not needed by image builds
+docs
+prompts
+checklists
+scripts
+README.md
+AGENTS.md
+CLAUDE.md
