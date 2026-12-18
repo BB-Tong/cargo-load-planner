@@ -1034,6 +1034,9 @@ async function evaluateContainerJobOutput(params: {
     // R5-P0-2: per-pallet physical validation and participating-pallet completeness.
     // Run before the candidate freshness guard so a dangling pallet or unplaced unit
     // keeps its dedicated physical/unplaced error code.
+    // R8-P0-4: for selected / partially-voided operational plans the frozen snapshot's
+    // specs, rules and layout are preserved here while container-level hard constraints
+    // are re-evaluated with the current algorithm (see qualifyContainerJobOutput).
     qualifyContainerJobOutput({
       containers: plan.containers_json,
       planId: plan.id,

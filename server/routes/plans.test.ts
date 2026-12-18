@@ -10,8 +10,10 @@ import {
   SEED_REPACK_CONFIG,
 } from '../../src/smartpack/seedData';
 import type {
+  ContainerTypeSpec,
   LoadingPlanCandidate,
   LoadingRuleConfig,
+  LoadingUnit,
   OceanDestRule,
   SolvedContainer,
 } from '../../src/smartpack/types';
@@ -4757,6 +4759,269 @@ describe('plans solver worker, 3D revalidation, versioning, rollback & RBAC', ()
       expect(postFreezeEligibilityRes.statusCode).toBe(200);
       expect(postFreezeEligibilityRes.json().eligibility.eligible).toBe(true);
       restoredSpec.doorHeightMm = originalDoorHeightMm;
+    } finally {
+      await app.close();
+    }
+  }, 20_000);
+
+  it('rejects export of selected and partially-voided legacy snapshots whose old floor-load formula understated an overload (R8-P0-4)', async () => {
+    const env = loadEnv({ NODE_ENV: 'test' });
+    const { pool, plans, readyOrder } = createPlansTestPool(users);
+    const app = await buildApp({
+      env,
+      pool,
+      logger: false,
+      packingRunner: createWorkerPackingRunner(),
+    });
+    try {
+      const plannerToken = await signAccessToken(
+        { sub: plannerId, orgId, role: 'LOAD_PLANNER', username: 'planner_aion' },
+        env.JWT_SECRET,
+      );
+      const headers = { authorization: `Bearer ${plannerToken}` };
+
+      const solveRes = await app.inject({
+        method: 'POST',
+        url: '/api/v1/plans/solve',
+        headers,
+        payload: { orderIds: [readyOrder.id], strategy: DEFAULT_STRATEGY },
+      });
+      expect(solveRes.statusCode).toBe(201);
+      const solvedPlans = solveRes.json().plans as LoadingPlanCandidate[];
+      const selectable = solvedPlans.find(
+        (p) => p.unplacedCount === 0 && p.containers.some((c) => c.placements.length > 0),
+      );
+      expect(selectable).toBeDefined();
+      const selectRes = await app.inject({
+        method: 'POST',
+        url: `/api/v1/plans/${selectable!.id}/select`,
+        headers,
+        payload: { expectedVersion: selectable!.version },
+      });
+      expect(selectRes.statusCode).toBe(200);
+      const selectedPlan = selectRes.json().plan as LoadingPlanCandidate;
+      const storedSelected = plans.find((p) => p.id === selectedPlan.id)!;
+      const strategySnapshot = storedSelected.strategy_snapshot_json as Record<string, unknown>;
+      const frozenSnapshot = strategySnapshot.operationalSnapshot as {
+        containerSpecs: ContainerTypeSpec[];
+        loadingRule: LoadingRuleConfig;
+        repackConfig: typeof SEED_REPACK_CONFIG;
+        oceanRules: OceanDestRule[];
+        orders: Array<{ id: string; destCountry: string; shippingLine: string }>;
+        units: LoadingUnit[];
+      };
+      expect(frozenSnapshot).toBeDefined();
+      const activeSelected = selectedPlan.containers.find((c) => c.placements.length > 0)!;
+      const spec = frozenSnapshot.containerSpecs.find((s) => s.code === activeSelected.containerCode)!;
+      expect(spec).toBeDefined();
+
+      const makeFrozenUnit = (
+        id: string,
+        unitCode: string,
+        sizeXMm: number,
+        sizeYMm: number,
+        heightMm: number,
+        grossWeightKg: number,
+        bearingLevel: 'A' | 'B',
+        maxLoadOnTopKg: number,
+      ): LoadingUnit => ({
+        id,
+        orderId: readyOrder.id,
+        orderNo: readyOrder.orderNo,
+        unitCode,
+        unitName: unitCode,
+        partSummary: unitCode,
+        lengthMm: sizeXMm,
+        widthMm: sizeYMm,
+        heightMm,
+        grossWeightKg,
+        bearingLevel,
+        bearingSource: 'MANUAL',
+        maxLoadOnTopKg,
+        allowYaw90: false,
+        allowSideLying: false,
+        loadPriority: 1,
+        isHazmat: false,
+        isIrregular: false,
+        planStatus: 'PLANNED',
+      });
+      const bottomUnit = makeFrozenUnit(
+        `${readyOrder.id}:r8p04-bottom`,
+        'PLT-R8P04-BOTTOM',
+        1000,
+        1000,
+        900,
+        3500,
+        'A',
+        5000,
+      );
+      const topUnit = makeFrozenUnit(
+        `${readyOrder.id}:r8p04-top`,
+        'PLT-R8P04-TOP',
+        1100,
+        1000,
+        900,
+        1090,
+        'B',
+        1000,
+      );
+      // Old formula (naive per-item spreading) gave 4,490.91 kg/m PASS; the current
+      // support-transferred floor-load algorithm gives 4,590 kg/m > 4,500 kg/m FAIL.
+      // Positioned at the container center so every other hard constraint passes.
+      const placements = [
+        {
+          unitId: bottomUnit.id,
+          unitCode: bottomUnit.unitCode,
+          unitName: bottomUnit.unitName,
+          partSummary: bottomUnit.partSummary,
+          orderId: readyOrder.id,
+          orderNo: readyOrder.orderNo,
+          loadStepNo: 1,
+          posXMm: 2449,
+          posYMm: 676,
+          posZMm: 0,
+          sizeXMm: 1000,
+          sizeYMm: 1000,
+          sizeZMm: 900,
+          rotated90: false,
+          layerNo: 1,
+          grossWeightKg: 3500,
+          bearingLevel: 'A' as const,
+          maxLoadOnTopKg: 5000,
+          isHazmat: false,
+        },
+        {
+          unitId: topUnit.id,
+          unitCode: topUnit.unitCode,
+          unitName: topUnit.unitName,
+          partSummary: topUnit.partSummary,
+          orderId: readyOrder.id,
+          orderNo: readyOrder.orderNo,
+          loadStepNo: 2,
+          posXMm: 2449,
+          posYMm: 676,
+          posZMm: 900,
+          sizeXMm: 1100,
+          sizeYMm: 1000,
+          sizeZMm: 900,
+          rotated90: false,
+          layerNo: 2,
+          grossWeightKg: 1090,
+          bearingLevel: 'B' as const,
+          maxLoadOnTopKg: 1000,
+          isHazmat: false,
+        },
+      ];
+      const currentEval = evaluateContainer(
+        placements,
+        spec,
+        frozenSnapshot.loadingRule,
+        frozenSnapshot.repackConfig,
+      );
+      expect(currentEval.checks.floorPeakKgPerM).toBe(4590);
+      const legacyChecks = {
+        ...currentEval.checks,
+        floorPeakKgPerM: 4490.91,
+        items: currentEval.checks.items.map((item) =>
+          item.code === 'FLOOR_LOAD'
+            ? { ...item, actualText: '4,490.91 kg/m', status: 'PASS' as const }
+            : item,
+        ),
+      };
+      expect(legacyChecks.items.find((i) => i.code === 'FLOOR_LOAD')?.status).toBe('PASS');
+      const legacyContainer: SolvedContainer = {
+        ...activeSelected,
+        containerSeq: 1,
+        containerCode: spec.code,
+        status: 'WAIT_OP',
+        placements,
+        unitCount: placements.length,
+        cargoWeightKg: currentEval.cargoWeightKg,
+        volumeLoadPct: currentEval.volumeLoadPct,
+        usedVolumeM3: currentEval.usedVolumeM3,
+        hasHazmat: false,
+        checks: legacyChecks,
+      };
+      (storedSelected.strategy_snapshot_json as Record<string, unknown>).operationalSnapshot = {
+        ...frozenSnapshot,
+        units: [bottomUnit, topUnit],
+      };
+      storedSelected.containers_json = [legacyContainer];
+      storedSelected.unplaced_count = 0;
+      storedSelected.unplaced_unit_ids = [];
+      const csvUrl = `/api/v1/plans/${selectedPlan.id}/containers/${encodeURIComponent(legacyContainer.id)}/steps.csv`;
+      const qualUrl = (version: number) =>
+        `/api/v1/plans/${selectedPlan.id}/containers/${encodeURIComponent(
+          legacyContainer.id,
+        )}/job-output-qualification?version=${version}`;
+
+      // 1) Selected snapshot: stored legacy checks still say PASS, but current-algorithm
+      // hard-constraint re-evaluation rejects formal CSV and browser print eligibility.
+      const selectedVersion = Number(storedSelected.version);
+      const selectedRejected = await app.inject({ method: 'GET', url: csvUrl, headers });
+      expect(selectedRejected.statusCode).toBe(422);
+      expect(selectedRejected.json().error.code).toBe('HARD_CONSTRAINT_FAILED');
+      expect(selectedRejected.json().error.details.currentAlgorithmRecheck).toBe(true);
+      expect(
+        (selectedRejected.json().error.details.failures as Array<{ code: string }>).map((f) => f.code),
+      ).toContain('FLOOR_LOAD');
+      const selectedVerdictRes = await app.inject({
+        method: 'GET',
+        url: qualUrl(selectedVersion),
+        headers,
+      });
+      expect(selectedVerdictRes.statusCode).toBe(200);
+      const selectedVerdict = selectedVerdictRes.json();
+      expect(selectedVerdict.eligibility.eligible).toBe(false);
+      expect(selectedVerdict.eligibility.operationalSelected).toBe(true);
+      expect(selectedVerdict.eligibility.blockers[0].code).toBe('HARD_CONSTRAINT_FAILED');
+      expect(selectedVerdict.printData).toBeNull();
+
+      // 2) Partially-voided snapshot: voiding one sibling container keeps the remaining
+      // legacy overloaded container blocked from export.
+      const voidContainer: SolvedContainer = {
+        ...legacyContainer,
+        id: `${legacyContainer.id}-to-void`,
+        containerSeq: 2,
+        placements: [
+          {
+            ...placements[0],
+            unitId: `${readyOrder.id}:r8p04-void`,
+            unitCode: 'PLT-R8P04-VOID',
+            unitName: 'PLT-R8P04-VOID',
+            partSummary: 'PLT-R8P04-VOID',
+          },
+        ],
+        unitCount: 1,
+      };
+      storedSelected.containers_json = [legacyContainer, voidContainer];
+      const voidRes = await app.inject({
+        method: 'POST',
+        url: `/api/v1/plans/${selectedPlan.id}/void-containers`,
+        headers,
+        payload: { containerIds: [voidContainer.id], expectedVersion: selectedVersion },
+      });
+      expect(voidRes.statusCode).toBe(200);
+      expect(voidRes.json().plan.planStatus).toBe('PARTIAL_VOID');
+
+      const partialVersion = Number(storedSelected.version);
+      const partialRejected = await app.inject({ method: 'GET', url: csvUrl, headers });
+      expect(partialRejected.statusCode).toBe(422);
+      expect(partialRejected.json().error.code).toBe('HARD_CONSTRAINT_FAILED');
+      expect(
+        (partialRejected.json().error.details.failures as Array<{ code: string }>).map((f) => f.code),
+      ).toContain('FLOOR_LOAD');
+      const partialVerdictRes = await app.inject({
+        method: 'GET',
+        url: qualUrl(partialVersion),
+        headers,
+      });
+      expect(partialVerdictRes.statusCode).toBe(200);
+      const partialVerdict = partialVerdictRes.json();
+      expect(partialVerdict.eligibility.eligible).toBe(false);
+      expect(partialVerdict.eligibility.operationalSelected).toBe(true);
+      expect(partialVerdict.eligibility.blockers[0].code).toBe('HARD_CONSTRAINT_FAILED');
+      expect(partialVerdict.printData).toBeNull();
     } finally {
       await app.close();
     }

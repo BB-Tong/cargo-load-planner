@@ -5,6 +5,7 @@ import {
   computeVolumeWeightedLoadPct,
   evaluateContainer,
   getHardConstraintFailures,
+  qualifyFrozenContainerHardConstraints,
   resolveOceanDestRuleForContainer,
   sequencePlacementsWithSteps,
   validateUnitMove,
@@ -253,9 +254,9 @@ export function qualifyContainerJobOutput(params: {
   );
 
   // Per-pallet physical validation over effective containers only, using the same
-  // validateUnitMove verdict as revalidateDraftContainers. Voided containers and
-  // container-level checks are deliberately skipped here: stored checks gate hard
-  // constraints separately, and dangling-pallet detection must not depend on them.
+  // validateUnitMove verdict as revalidateDraftContainers. Voided containers are skipped;
+  // stored checks gate candidates separately, and selected / partially-voided operational
+  // snapshots are re-checked below against the current container-level algorithm.
   const unitMap = new Map(params.units.map((u) => [u.id, u]));
   const allowedUnitSet = new Set(planUnitIds);
   const seenUnitIds = new Set<string>();
@@ -318,6 +319,44 @@ export function qualifyContainerJobOutput(params: {
           { containerId: ctn.id, unitId: placement.unitId, reasons: check.reasons },
         );
       }
+    }
+  }
+
+  // R8-P0-4: selected / partially-voided operational plans keep their frozen specs,
+  // rules and layout, but container-level hard constraints (notably the support-transferred
+  // floor-load algorithm) must be re-evaluated with the current algorithm so a snapshot
+  // produced by an older revision cannot keep exporting an overloaded plan. Stored check
+  // text is not compared, so frozen construction guidance stays unchanged.
+  if (params.operationalSelected) {
+    const frozenHardBlockers = qualifyFrozenContainerHardConstraints({
+      containers: params.containers,
+      context: {
+        containerSpecs: params.containerSpecs,
+        loadingRule: params.rule,
+        repackConfig: params.repack,
+        strategySnapshot: params.strategySnapshot,
+        oceanRules: params.oceanRules,
+        orders: params.orders,
+        fallbackDestCountry: params.fallbackDestCountry,
+      },
+    });
+    if (frozenHardBlockers.length > 0) {
+      const primary = frozenHardBlockers[0];
+      const detail = primary.failures
+        .map((f) => `${f.label}(${f.actualText}，要求 ${f.thresholdText})`)
+        .join('；');
+      throw new AppHttpError(
+        422,
+        'HARD_CONSTRAINT_FAILED',
+        `第 ${primary.containerSeq} 柜（${primary.containerCode}）按当前算法复核未通过硬约束校验：${detail}`,
+        {
+          containerId: primary.containerId,
+          containerSeq: primary.containerSeq,
+          containerCode: primary.containerCode,
+          failures: primary.failures,
+          currentAlgorithmRecheck: true,
+        },
+      );
     }
   }
 

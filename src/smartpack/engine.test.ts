@@ -7,6 +7,7 @@ import {
   evaluateContainer,
   getHardConstraintFailures,
   packUnitsIntoSingleContainer,
+  qualifyFrozenContainerHardConstraints,
   reevaluateContainersWithOceanRules,
   repackSingleContainer,
   resolveOceanDestRuleForContainer,
@@ -405,6 +406,103 @@ describe('smartpack pure engine (Node environment)', () => {
     expect(straddleFail.checks.floorPeakKgPerM).toBe(5000);
     expect(straddleFail.checks.items.find((i) => i.code === 'FLOOR_LOAD')?.status).toBe('FAIL');
     expect(getHardConstraintFailures(straddleFail.checks).map((f) => f.code)).toContain('FLOOR_LOAD');
+  });
+
+  it('re-evaluates frozen operational snapshot hard constraints with the current floor-load algorithm (R8-P0-4)', () => {
+    const c20 = SEED_CONTAINERS.find((c) => c.code === '20GP')!;
+    const makePallet = (
+      unitId: string,
+      posXMm: number,
+      sizeXMm: number,
+      grossWeightKg: number,
+      posZMm: number,
+      bearingLevel: 'A' | 'B',
+    ): Placement3D => ({
+      unitId,
+      unitCode: `PLT-${unitId}`,
+      unitName: `Pallet ${unitId}`,
+      partSummary: 'Part',
+      orderId: 'ord-1',
+      orderNo: 'O-1',
+      loadStepNo: posZMm > 0 ? 2 : 1,
+      posXMm,
+      posYMm: 676,
+      posZMm,
+      sizeXMm,
+      sizeYMm: 1000,
+      sizeZMm: 900,
+      rotated90: false,
+      layerNo: posZMm > 0 ? 2 : 1,
+      grossWeightKg,
+      bearingLevel,
+      ...(bearingLevel === 'A' ? { maxLoadOnTopKg: 5000 } : {}),
+      isHazmat: false,
+    });
+
+    // Same overhang pair as the R7-P0-6 case, positioned at the container center so all
+    // other container-level hard constraints stay PASS.
+    const placements = [
+      makePallet('bottom', 2449, 1000, 3500, 0, 'A'),
+      makePallet('top', 2449, 1100, 1090, 900, 'B'),
+    ];
+    for (const placement of placements) {
+      expect(
+        validateUnitMove(placement, placements, c20, SEED_LOADING_RULE, SEED_REPACK_CONFIG, true).ok,
+      ).toBe(true);
+    }
+
+    const currentEval = evaluateContainer(placements, c20, SEED_LOADING_RULE, SEED_REPACK_CONFIG);
+    expect(currentEval.checks.floorPeakKgPerM).toBe(4590);
+    expect(getHardConstraintFailures(currentEval.checks).map((f) => f.code)).toEqual(['FLOOR_LOAD']);
+
+    // Simulate an older-algorithm stored snapshot that recorded 4,490.91 kg/m PASS.
+    const legacyChecks: ContainerCheckReport = {
+      ...currentEval.checks,
+      floorPeakKgPerM: 4490.91,
+      items: currentEval.checks.items.map((item) =>
+        item.code === 'FLOOR_LOAD'
+          ? { ...item, actualText: '4,490.91 kg/m', status: 'PASS' as const }
+          : item,
+      ),
+    };
+    expect(getHardConstraintFailures(legacyChecks)).toHaveLength(0);
+
+    const legacyContainer: SolvedContainer = {
+      id: 'ctn-legacy-overload',
+      planId: 'plan-legacy',
+      orderId: 'ord-1',
+      orderNo: 'O-1',
+      virtualCtnNo: null,
+      containerSeq: 1,
+      containerCode: c20.code,
+      status: 'WAIT_OP',
+      hasHazmat: false,
+      unitCount: placements.length,
+      cargoWeightKg: currentEval.cargoWeightKg,
+      volumeLoadPct: currentEval.volumeLoadPct,
+      usedVolumeM3: currentEval.usedVolumeM3,
+      placements,
+      checks: legacyChecks,
+    };
+    const context = {
+      containerSpecs: [c20],
+      loadingRule: SEED_LOADING_RULE,
+      repackConfig: SEED_REPACK_CONFIG,
+    };
+
+    const blockers = qualifyFrozenContainerHardConstraints({
+      containers: [legacyContainer],
+      context,
+    });
+    expect(blockers).toHaveLength(1);
+    expect(blockers[0].containerId).toBe('ctn-legacy-overload');
+    expect(blockers[0].failures.map((f) => f.code)).toEqual(['FLOOR_LOAD']);
+
+    // Voided containers are excluded from operational snapshot re-evaluation.
+    const voided: SolvedContainer = { ...legacyContainer, id: 'ctn-voided', status: 'VOIDED' };
+    expect(
+      qualifyFrozenContainerHardConstraints({ containers: [voided], context }),
+    ).toHaveLength(0);
   });
 
   it('compares highway axle ratio at raw precision and keeps display rounding separate (R3-P0-4)', () => {

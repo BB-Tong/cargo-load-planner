@@ -343,6 +343,52 @@ export function qualifyPlanInputsAgainstCurrentMaster(params: {
 }
 
 /**
+ * R8-P0-4: Re-evaluate container-level hard constraints for a selected / partially-voided
+ * operational plan using the *current* evaluation algorithm (e.g. support-transferred floor
+ * load) over the plan's frozen specs, rules and layout. The stored check report may have
+ * been produced by an older algorithm revision, so check-text drift is deliberately not
+ * compared here; only hard-constraint failures from the current algorithm block output.
+ */
+export function qualifyFrozenContainerHardConstraints(params: {
+  containers: SolvedContainer[];
+  context: PlanContainerValidationContext;
+}): PlanInputBlocker[] {
+  const blockers: PlanInputBlocker[] = [];
+  for (const container of getEffectiveOperationalContainers(params.containers)) {
+    const evaluation = evaluateContainerChecksWithCurrentInputs(container, params.context);
+    if (!evaluation.specFound) {
+      blockers.push({
+        containerId: container.id,
+        containerSeq: container.containerSeq,
+        containerCode: container.containerCode,
+        missingContainerSpec: true,
+        failures: [
+          {
+            code: STALE_PLAN_INPUTS_CODE,
+            label: '冻结柜型规格缺失',
+            actualText: `冻结快照中缺少柜型 ${container.containerCode}`,
+            thresholdText: '冻结快照包含柜型规格',
+            status: 'FAIL',
+          },
+        ],
+      });
+      continue;
+    }
+    const failures = getHardConstraintFailures(evaluation.checks);
+    if (failures.length > 0) {
+      blockers.push({
+        containerId: container.id,
+        containerSeq: container.containerSeq,
+        containerCode: container.containerCode,
+        missingContainerSpec: false,
+        failures,
+      });
+    }
+  }
+  return blockers;
+}
+
+/**
  * Compute exact peak running floor load (kg/m) over any continuous 1m window along container X.
  * Because the load profile is piecewise-linear in window start x, the maximum must occur at 0,
  * maxStart, or at a placement endpoint `start` / `end` / `start - windowMm` / `end - windowMm`.
