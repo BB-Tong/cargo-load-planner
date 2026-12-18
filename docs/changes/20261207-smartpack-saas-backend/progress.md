@@ -503,3 +503,10 @@
 - **真实门禁验证**：`npm run typecheck && npm test && npm run build && npm run build:server` 失败 · Commit：`a716995`
 - **踩坑 / 新约束**：er/node_modules/vitest/dist/chunks/source-map.DdKI5IHB.js:1736:21) |     at Object.parseErrorStacktrace (file:///Users/tongbucke/OnlyAntigravity/GA-package-planner/cargo-load-planner/node_modules/vitest/dist/chunks/index.1TqnEahn.js:3285:11) |     at printErrorInner (file:///Users/tongbucke/OnlyAntigravity/GA-package-planner/cargo-load-planner/node_modules/vitest/dist/chunks/index.1TqnEahn.js:3312:25)
 - **下一棒入口**：下一棒冷启动重做 `R9-P0-1`
+
+### [2026-12-18 14:03] 棒次 #70｜阶段：fix｜切片：R9-P0-1
+- **结果**：`blocked`
+- **本棒完成与改动文件**：`R9-P0-1` 第 2/2 次尝试未通过门禁，已回退脏改动（日志：`/tmp/long-run-logs/cargo-load-planner/20261207-smartpack-saas-backend/20261218-135003-iter-02-R9-P0-1.log`）
+- **真实门禁验证**：`npm run typecheck && npm test && npm run build && npm run build:server` 失败 · Commit：`5aedb68`
+- **踩坑 / 新约束**：er/node_modules/vitest/dist/chunks/source-map.DdKI5IHB.js:1736:21) |     at Object.parseErrorStacktrace (file:///Users/tongbucke/OnlyAntigravity/GA-package-planner/cargo-load-planner/node_modules/vitest/dist/chunks/index.1TqnEahn.js:3285:11) |     at printErrorInner (file:///Users/tongbucke/OnlyAntigravity/GA-package-planner/cargo-load-planner/node_modules/vitest/dist/chunks/index.1TqnEahn.js:3312:25)
+- **下一棒入口**：已达重试上限，写入 `BLOCKED.md` 等待人工介入

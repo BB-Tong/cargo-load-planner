@@ -2,11 +2,11 @@
   "epic": "20261207-smartpack-saas-backend",
   "branch": "feat/smartpack-kd",
   "currentMilestone": "R9-P0",
-  "phase": "fix",
+  "phase": "blocked",
   "reviewRound": 9,
   "maxReviewRounds": 10,
   "currentSlice": "R9-P0-1",
-  "retries": 1,
+  "retries": 2,
   "maxRetriesPerSlice": 2,
   "gateCommand": "npm run typecheck && npm test && npm run build && npm run build:server",
   "milestones": [
@@ -335,6 +335,6 @@
       "lastError": null
     }
   ],
-  "blockedReason": null,
-  "updatedAt": "2026-12-18T13:50:03+08:00"
+  "blockedReason": "R9-P0-1 failed 2 times",
+  "updatedAt": "2026-12-18T14:03:35+08:00"
 }
