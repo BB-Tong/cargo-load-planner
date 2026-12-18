@@ -1809,20 +1809,39 @@ export function registerPlanRoutes(
           `SELECT ${PLAN_SELECT_COLS} FROM loading_plans WHERE id = $1 AND organization_id = $2`,
           [req.params.id, auth.organizationId],
         );
-        const plan = pRes.rows[0];
+        const initialPlan = pRes.rows[0];
+        if (!initialPlan) {
+          throw new AppHttpError(404, 'PLAN_NOT_FOUND', '未找到目标装柜方案');
+        }
+        assertBrandAllowed(auth, initialPlan.brand_code);
+
+        await acquireOrderedOrderLocks(client, auth.organizationId, initialPlan.order_ids);
+        // R10-P1-2: draft save must reuse the same order -> master-data commit lock ordering
+        // as selection and repack commits, so a concurrent container-spec or rule update can
+        // never commit between revalidation and the layout write.
+        await acquireMasterDataCommitLock(client, auth.organizationId);
+        const lockedRes = await client.query<PlanRow>(
+          `SELECT ${PLAN_SELECT_COLS} FROM loading_plans WHERE id = $1 AND organization_id = $2 FOR UPDATE`,
+          [req.params.id, auth.organizationId],
+        );
+        const plan = lockedRes.rows[0];
         if (!plan) {
           throw new AppHttpError(404, 'PLAN_NOT_FOUND', '未找到目标装柜方案');
         }
         assertBrandAllowed(auth, plan.brand_code);
-
         if (isPlanLockedForEdit(plan)) {
-          throw new AppHttpError(409, 'PLAN_LOCKED', `当前方案状态为 ${plan.plan_status}，已锁定只读`);
+          throw new AppHttpError(
+            409,
+            'PLAN_LOCKED',
+            `当前方案状态为 ${plan.plan_status}，已锁定只读`,
+          );
         }
-        if (plan.version !== body.expectedVersion) {
+        if (
+          plan.version !== body.expectedVersion ||
+          !sameIds(plan.order_ids, new Set(initialPlan.order_ids))
+        ) {
           throw new AppHttpError(409, 'OPTIMISTIC_LOCK_CONFLICT', '方案已被他人更新，请刷新最新数据');
         }
-
-        await acquireOrderedOrderLocks(client, auth.organizationId, plan.order_ids);
 
         const master = await loadMasterContext(client, auth.organizationId);
         const orders = await loadOrdersForPlan(client, auth.organizationId, plan.order_ids);
@@ -2527,13 +2546,29 @@ export function registerPlanRoutes(
           `SELECT ${PLAN_SELECT_COLS} FROM loading_plans WHERE id = $1 AND organization_id = $2`,
           [req.params.id, auth.organizationId],
         );
-        const plan = pRes.rows[0];
+        const initialPlan = pRes.rows[0];
+        if (!initialPlan) throw new AppHttpError(404, 'PLAN_NOT_FOUND', '未找到目标装柜方案');
+        assertBrandAllowed(auth, initialPlan.brand_code);
+
+        await acquireOrderedOrderLocks(client, auth.organizationId, initialPlan.order_ids);
+        // R10-P1-2: version rollback reuses the same order -> master-data commit lock
+        // ordering as selection and repack commits so changed container specs or rules can
+        // never interleave with rollback revalidation and the restored layout write.
+        await acquireMasterDataCommitLock(client, auth.organizationId);
+        const lockedRes = await client.query<PlanRow>(
+          `SELECT ${PLAN_SELECT_COLS} FROM loading_plans WHERE id = $1 AND organization_id = $2 FOR UPDATE`,
+          [req.params.id, auth.organizationId],
+        );
+        const plan = lockedRes.rows[0];
         if (!plan) throw new AppHttpError(404, 'PLAN_NOT_FOUND', '未找到目标装柜方案');
         assertBrandAllowed(auth, plan.brand_code);
         if (isPlanLockedForEdit(plan)) {
           throw new AppHttpError(409, 'PLAN_LOCKED', '已选定、部分作废或已废止方案不允许回滚');
         }
-        if (plan.version !== body.expectedVersion) {
+        if (
+          plan.version !== body.expectedVersion ||
+          !sameIds(plan.order_ids, new Set(initialPlan.order_ids))
+        ) {
           throw new AppHttpError(409, 'OPTIMISTIC_LOCK_CONFLICT', '方案已被他人更新，请刷新后重试');
         }
 
@@ -2548,8 +2583,6 @@ export function registerPlanRoutes(
         if (!snap) {
           throw new AppHttpError(404, 'VERSION_NOT_FOUND', `未找到版本 v${targetVersionNo} 快照`);
         }
-
-        await acquireOrderedOrderLocks(client, auth.organizationId, plan.order_ids);
 
         const master = await loadMasterContext(client, auth.organizationId);
         const orders = await loadOrdersForPlan(client, auth.organizationId, plan.order_ids);

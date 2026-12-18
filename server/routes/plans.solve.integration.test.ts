@@ -2533,5 +2533,378 @@ describe.skipIf(!hasLivePg)(
         await resetOrderState(orderIds);
       }
     }, 60_000);
+
+    it('serializes draft saves with concurrent master-data updates via shared commit locks (R10-P1-2)', async () => {
+      await resetOrderState(orderIds);
+      const { token: masterToken, userId: masterUserId } = await createPackEngToken('draft_master');
+      const ruleBefore = await withTenantTx(adminPool, orgId, async (client) => {
+        const res = await client.query<{
+          loading_rule_json: Record<string, unknown>;
+          repack_config_json: Record<string, unknown>;
+          version: number;
+        }>(
+          'SELECT loading_rule_json, repack_config_json, version FROM org_rule_configs WHERE organization_id = $1',
+          [orgId],
+        );
+        return res.rows[0];
+      });
+      const specsBefore = await withTenantTx(adminPool, orgId, async (client) => {
+        const res = await client.query<{
+          code: string;
+          spec_json: Record<string, unknown>;
+          version: number;
+        }>(
+          'SELECT code, spec_json, version FROM container_type_specs WHERE organization_id = $1 ORDER BY code ASC',
+          [orgId],
+        );
+        return res.rows;
+      });
+      let pauseDraftUpdate = false;
+      const draftPaused = createDeferred();
+      const draftRelease = createDeferred();
+      const guardedPool: DbPool = {
+        query: async <T = Record<string, unknown>>(text: string, values?: unknown[]) =>
+          (await appPool.query(text, values)) as unknown as Promise<{
+            rows: T[];
+            rowCount: number | null;
+          }>,
+        connect: async () => {
+          const client = (await appPool.connect()) as unknown as DbClient;
+          return {
+            query: async <T = Record<string, unknown>>(text: string, values?: unknown[]) => {
+              if (
+                pauseDraftUpdate &&
+                text.includes('UPDATE loading_plans') &&
+                text.includes('SET containers_json = $1::jsonb') &&
+                !text.includes("plan_status = 'SELECTED'")
+              ) {
+                pauseDraftUpdate = false;
+                draftPaused.resolve();
+                await draftRelease.promise;
+              }
+              return client.query<T>(text, values);
+            },
+            release: () => client.release(),
+          };
+        },
+      };
+      const app = await buildApp({
+        env,
+        pool: guardedPool,
+        logger: false,
+        packingRunner: createWorkerPackingRunner(),
+      });
+      try {
+        const headers = { authorization: `Bearer ${plannerToken}` };
+        const masterHeaders = { authorization: `Bearer ${masterToken}` };
+        const solveRes = await app.inject({
+          method: 'POST',
+          url: '/api/v1/plans/solve',
+          headers,
+          payload: { orderIds: [orderIds[0]], strategy: DEFAULT_STRATEGY },
+        });
+        expect(solveRes.statusCode).toBe(201);
+        const candidate = (solveRes.json().plans as LoadingPlanCandidate[]).find(
+          (p) =>
+            p.unplacedCount === 0 &&
+            p.containers.some((c) => c.status !== 'VOIDED' && c.placements.length > 0),
+        );
+        expect(candidate).toBeDefined();
+        const plan = candidate!;
+        const ctn = plan.containers.find(
+          (c) => c.status !== 'VOIDED' && c.placements.length > 0,
+        )!;
+        const spec = specsBefore.find((s) => s.code === ctn.containerCode)!;
+        expect(spec).toBeDefined();
+        const expectedVersion = plan.version ?? 1;
+        const draftContainers = plan.containers.map((c) => ({
+          id: c.id,
+          containerCode: c.containerCode,
+          status: c.status,
+          placements: c.placements.map((p) => ({
+            unitId: p.unitId,
+            posXMm: p.posXMm,
+            posYMm: p.posYMm,
+            posZMm: p.posZMm,
+            rotated90: p.rotated90,
+            pinned: p.pinned,
+            braceNote: p.braceNote,
+          })),
+        }));
+
+        pauseDraftUpdate = true;
+        const draftPromise = app.inject({
+          method: 'PUT',
+          url: `/api/v1/plans/${encodeURIComponent(plan.id)}/draft`,
+          headers,
+          payload: {
+            containers: draftContainers,
+            changeSummary: '并发主数据回归',
+            expectedVersion,
+          },
+        });
+        await draftPaused.promise;
+
+        // The draft save transaction is paused after revalidation and before its layout
+        // write while holding the order + master-data commit locks. Concurrent rule and
+        // container-spec updates must block until the draft commits instead of landing
+        // between draft revalidation and the version write.
+        const nextVoidBrace =
+          (ruleBefore.loading_rule_json.voidBraceWarnMm as number | undefined) === 777 ? 778 : 777;
+        const rulePromise = app.inject({
+          method: 'PUT',
+          url: '/api/v1/master-data/rules',
+          headers: masterHeaders,
+          payload: {
+            expectedVersion: ruleBefore.version,
+            loadingRule: { voidBraceWarnMm: nextVoidBrace },
+          },
+        });
+        const specPromise = app.inject({
+          method: 'PUT',
+          url: `/api/v1/master-data/containers/${encodeURIComponent(spec.code)}`,
+          headers: masterHeaders,
+          payload: { expectedVersion: spec.version, name: 'CONCURRENT-DRAFT-SPEC' },
+        });
+        const blocked = await Promise.all([
+          Promise.race([
+            rulePromise.then(() => 'settled' as const),
+            new Promise<'blocked'>((resolve) => setTimeout(() => resolve('blocked'), 300)),
+          ]),
+          Promise.race([
+            specPromise.then(() => 'settled' as const),
+            new Promise<'blocked'>((resolve) => setTimeout(() => resolve('blocked'), 300)),
+          ]),
+        ]);
+        expect(blocked).toEqual(['blocked', 'blocked']);
+
+        draftRelease.resolve();
+        const [draftRes, ruleRes, specRes] = await Promise.all([
+          draftPromise,
+          rulePromise,
+          specPromise,
+        ]);
+        expect(draftRes.statusCode).toBe(200);
+        expect(ruleRes.statusCode).toBe(200);
+        expect(specRes.statusCode).toBe(200);
+        expect(draftRes.json().plan.version).toBe(expectedVersion + 1);
+        expect(draftRes.json().plan.currentVersionNo).toBe((plan.currentVersionNo ?? 1) + 1);
+
+        const afterDb = await withTenantTx(appPool, orgId, async (client) => {
+          const ruleRow = await client.query<{ version: number }>(
+            'SELECT version FROM org_rule_configs WHERE organization_id = $1',
+            [orgId],
+          );
+          const specRow = await client.query<{ version: number }>(
+            'SELECT version FROM container_type_specs WHERE organization_id = $1 AND code = $2',
+            [orgId, spec.code],
+          );
+          return { ruleVersion: ruleRow.rows[0].version, specVersion: specRow.rows[0].version };
+        });
+        expect(afterDb.ruleVersion).toBe(ruleBefore.version + 1);
+        expect(afterDb.specVersion).toBe(spec.version + 1);
+      } finally {
+        draftRelease.resolve();
+        await app.close();
+        await withTenantTx(adminPool, orgId, async (client) => {
+          for (const specRow of specsBefore) {
+            await client.query(
+              `UPDATE container_type_specs
+               SET spec_json = $1::jsonb, version = version + 1
+               WHERE organization_id = $2 AND code = $3`,
+              [JSON.stringify(specRow.spec_json), orgId, specRow.code],
+            );
+          }
+          await client.query(
+            `UPDATE org_rule_configs
+             SET loading_rule_json = $1::jsonb, repack_config_json = repack_config_json, version = version + 1
+             WHERE organization_id = $2`,
+            [JSON.stringify(ruleBefore.loading_rule_json), orgId],
+          );
+          await client.query('DELETE FROM users WHERE organization_id = $1 AND id = $2', [
+            orgId,
+            masterUserId,
+          ]);
+        });
+        await resetOrderState(orderIds);
+      }
+    }, 60_000);
+
+    it('serializes version rollback with concurrent master-data updates via shared commit locks (R10-P1-2)', async () => {
+      await resetOrderState(orderIds);
+      const { token: masterToken, userId: masterUserId } = await createPackEngToken('rollback_master');
+      const ruleBefore = await withTenantTx(adminPool, orgId, async (client) => {
+        const res = await client.query<{
+          loading_rule_json: Record<string, unknown>;
+          repack_config_json: Record<string, unknown>;
+          version: number;
+        }>(
+          'SELECT loading_rule_json, repack_config_json, version FROM org_rule_configs WHERE organization_id = $1',
+          [orgId],
+        );
+        return res.rows[0];
+      });
+      const specsBefore = await withTenantTx(adminPool, orgId, async (client) => {
+        const res = await client.query<{
+          code: string;
+          spec_json: Record<string, unknown>;
+          version: number;
+        }>(
+          'SELECT code, spec_json, version FROM container_type_specs WHERE organization_id = $1 ORDER BY code ASC',
+          [orgId],
+        );
+        return res.rows;
+      });
+      let pauseRollbackUpdate = false;
+      const rollbackPaused = createDeferred();
+      const rollbackRelease = createDeferred();
+      const guardedPool: DbPool = {
+        query: async <T = Record<string, unknown>>(text: string, values?: unknown[]) =>
+          (await appPool.query(text, values)) as unknown as Promise<{
+            rows: T[];
+            rowCount: number | null;
+          }>,
+        connect: async () => {
+          const client = (await appPool.connect()) as unknown as DbClient;
+          return {
+            query: async <T = Record<string, unknown>>(text: string, values?: unknown[]) => {
+              if (
+                pauseRollbackUpdate &&
+                text.includes('UPDATE loading_plans') &&
+                text.includes('SET containers_json = $1::jsonb') &&
+                !text.includes("plan_status = 'SELECTED'")
+              ) {
+                pauseRollbackUpdate = false;
+                rollbackPaused.resolve();
+                await rollbackRelease.promise;
+              }
+              return client.query<T>(text, values);
+            },
+            release: () => client.release(),
+          };
+        },
+      };
+      const app = await buildApp({
+        env,
+        pool: guardedPool,
+        logger: false,
+        packingRunner: createWorkerPackingRunner(),
+      });
+      try {
+        const headers = { authorization: `Bearer ${plannerToken}` };
+        const masterHeaders = { authorization: `Bearer ${masterToken}` };
+        const solveRes = await app.inject({
+          method: 'POST',
+          url: '/api/v1/plans/solve',
+          headers,
+          payload: { orderIds: [orderIds[0]], strategy: DEFAULT_STRATEGY },
+        });
+        expect(solveRes.statusCode).toBe(201);
+        const candidate = (solveRes.json().plans as LoadingPlanCandidate[]).find(
+          (p) =>
+            p.unplacedCount === 0 &&
+            p.containers.some((c) => c.status !== 'VOIDED' && c.placements.length > 0),
+        );
+        expect(candidate).toBeDefined();
+        const plan = candidate!;
+        const ctn = plan.containers.find(
+          (c) => c.status !== 'VOIDED' && c.placements.length > 0,
+        )!;
+        const spec = specsBefore.find((s) => s.code === ctn.containerCode)!;
+        expect(spec).toBeDefined();
+        const expectedVersion = plan.version ?? 1;
+
+        pauseRollbackUpdate = true;
+        const rollbackPromise = app.inject({
+          method: 'POST',
+          url: `/api/v1/plans/${encodeURIComponent(plan.id)}/versions/1/rollback`,
+          headers,
+          payload: { expectedVersion },
+        });
+        await rollbackPaused.promise;
+
+        // The rollback transaction is paused after revalidating the snapshot and before
+        // writing the restored layout while holding the order + master-data commit locks.
+        // Concurrent rule and container-spec updates must block until rollback commits.
+        const nextVoidBrace =
+          (ruleBefore.loading_rule_json.voidBraceWarnMm as number | undefined) === 777 ? 778 : 777;
+        const rulePromise = app.inject({
+          method: 'PUT',
+          url: '/api/v1/master-data/rules',
+          headers: masterHeaders,
+          payload: {
+            expectedVersion: ruleBefore.version,
+            loadingRule: { voidBraceWarnMm: nextVoidBrace },
+          },
+        });
+        const specPromise = app.inject({
+          method: 'PUT',
+          url: `/api/v1/master-data/containers/${encodeURIComponent(spec.code)}`,
+          headers: masterHeaders,
+          payload: { expectedVersion: spec.version, name: 'CONCURRENT-ROLLBACK-SPEC' },
+        });
+        const blocked = await Promise.all([
+          Promise.race([
+            rulePromise.then(() => 'settled' as const),
+            new Promise<'blocked'>((resolve) => setTimeout(() => resolve('blocked'), 300)),
+          ]),
+          Promise.race([
+            specPromise.then(() => 'settled' as const),
+            new Promise<'blocked'>((resolve) => setTimeout(() => resolve('blocked'), 300)),
+          ]),
+        ]);
+        expect(blocked).toEqual(['blocked', 'blocked']);
+
+        rollbackRelease.resolve();
+        const [rollbackRes, ruleRes, specRes] = await Promise.all([
+          rollbackPromise,
+          rulePromise,
+          specPromise,
+        ]);
+        expect(rollbackRes.statusCode).toBe(200);
+        expect(ruleRes.statusCode).toBe(200);
+        expect(specRes.statusCode).toBe(200);
+        expect(rollbackRes.json().plan.version).toBe(expectedVersion + 1);
+        expect(rollbackRes.json().plan.currentVersionNo).toBe((plan.currentVersionNo ?? 1) + 1);
+
+        const afterDb = await withTenantTx(appPool, orgId, async (client) => {
+          const ruleRow = await client.query<{ version: number }>(
+            'SELECT version FROM org_rule_configs WHERE organization_id = $1',
+            [orgId],
+          );
+          const specRow = await client.query<{ version: number }>(
+            'SELECT version FROM container_type_specs WHERE organization_id = $1 AND code = $2',
+            [orgId, spec.code],
+          );
+          return { ruleVersion: ruleRow.rows[0].version, specVersion: specRow.rows[0].version };
+        });
+        expect(afterDb.ruleVersion).toBe(ruleBefore.version + 1);
+        expect(afterDb.specVersion).toBe(spec.version + 1);
+      } finally {
+        rollbackRelease.resolve();
+        await app.close();
+        await withTenantTx(adminPool, orgId, async (client) => {
+          for (const specRow of specsBefore) {
+            await client.query(
+              `UPDATE container_type_specs
+               SET spec_json = $1::jsonb, version = version + 1
+               WHERE organization_id = $2 AND code = $3`,
+              [JSON.stringify(specRow.spec_json), orgId, specRow.code],
+            );
+          }
+          await client.query(
+            `UPDATE org_rule_configs
+             SET loading_rule_json = $1::jsonb, repack_config_json = repack_config_json, version = version + 1
+             WHERE organization_id = $2`,
+            [JSON.stringify(ruleBefore.loading_rule_json), orgId],
+          );
+          await client.query('DELETE FROM users WHERE organization_id = $1 AND id = $2', [
+            orgId,
+            masterUserId,
+          ]);
+        });
+        await resetOrderState(orderIds);
+      }
+    }, 60_000);
   },
 );
