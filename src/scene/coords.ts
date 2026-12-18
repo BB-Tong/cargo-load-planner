@@ -28,6 +28,11 @@ export function writeThree(buffer: Float32Array, offset: number, x: number, y: n
   buffer[offset + 2] = -y;
 }
 
+/** three.js centre of a cargo-space x / y span at cargo height `z` (defaults to the cargo floor). */
+export function spanCentreToThree(min: { x: number; y: number }, max: { x: number; y: number }, z = 0): [number, number, number] {
+  return toThree((min.x + max.x) / 2, (min.y + max.y) / 2, z);
+}
+
 export const vecToThree = (p: Vec3, out: Vector3 = new Vector3()): Vector3 => out.set(p.x, p.z, -p.y);
 
 /** Cargo point of a three.js position. */

@@ -13,7 +13,7 @@ import { useStore } from '../state/store';
 import { AxleLabels, Callouts, CogMarker, DiffGhosts } from './Annotations';
 import { CameraRig, type SceneView } from './CameraRig';
 import { CargoLayer, type CargoHighlights, type CargoItem, type CargoTween } from './CargoLayer';
-import { vecToThree } from './coords';
+import { spanCentreToThree, vecToThree } from './coords';
 import { DockScene } from './DockScene';
 import { DragGhost, useDragController } from './DragController';
 import { DropGhostView, useCargoDrops } from './DropController';
@@ -272,7 +272,7 @@ function SceneContent({ readOnly = false }: { readOnly?: boolean }) {
     const maxX = Math.max(e.maxX, dock.floor.maxX);
     const minY = Math.min(e.minY, dock.floor.minY);
     const maxY = Math.max(e.maxY, dock.floor.maxY);
-    return { centre: [(minX + maxX) / 2, 0, -(minY + maxY) / 2] as const, radius: Math.hypot(maxX - minX, maxY - minY) / 2 + 1 };
+    return { centre: spanCentreToThree({ x: minX, y: minY }, { x: maxX, y: maxY }), radius: Math.hypot(maxX - minX, maxY - minY) / 2 + 1 };
   }, [layout, dock]);
 
   const locateUnit = useCallback(

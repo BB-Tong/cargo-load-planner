@@ -5,7 +5,7 @@ import { BUILT_IN_TEMPLATES } from '../data/templates';
 import { allowedOrientations, boxesOverlap, ORIENTATION_AXES, orientedSize, placementBox } from '../domain/geometry';
 import { createVehicle } from '../domain/presets';
 import type { ItemSpec, Orientation, Plan } from '../domain/types';
-import { threeToCargo, toThree, vecToThree } from './coords';
+import { spanCentreToThree, threeToCargo, toThree, vecToThree } from './coords';
 import {
   currentDragFrame,
   dragStoreCommit,
@@ -125,6 +125,17 @@ describe('coords', () => {
     const v = vecToThree({ x: 4, y: 0.5, z: 1.2 }, new Vector3());
     expect(v.toArray()).toEqual([4, 1.2, -0.5]);
     expect(threeToCargo(v)).toEqual({ x: 4, y: 0.5, z: 1.2 });
+  });
+
+  it('builds a cargo-span centre through the single coords boundary (matches the legacy hand mapping)', () => {
+    const min = { x: -2, y: -3 };
+    const max = { x: 8, y: 5 };
+    const centre = spanCentreToThree(min, max);
+    const cx = (min.x + max.x) / 2;
+    const cy = (min.y + max.y) / 2;
+    expect(centre).toEqual([cx, 0, -cy]);
+    expect(threeToCargo(new Vector3(...centre))).toEqual({ x: cx, y: cy, z: 0 });
+    expect(spanCentreToThree(min, max, 1.5)).toEqual([cx, 1.5, -cy]);
   });
 });
 
