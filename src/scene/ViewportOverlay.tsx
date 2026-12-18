@@ -6,6 +6,7 @@ import type { ColorMode } from '../domain/types';
 import { formatWeight } from '../domain/units';
 import { downloadBlob, fileSlug } from '../io/planFile';
 import { useI18n } from '../i18n';
+import { formatLoadStepPosition } from '../i18n/sequence';
 import { loadingSequence } from '../sim/sequence';
 import { useActiveVehicle, useDisplayPlan, useEvaluation, useUnitSystem } from '../state/hooks';
 import { useStore } from '../state/store';
@@ -51,10 +52,10 @@ export function ViewportOverlay({ glRef, kdMode = false }: { glRef: RefObject<We
   const entries = useMemo(() => legendEntries(plan, evaluation.units, ctx, locale), [plan, evaluation.units, ctx, locale]);
   const loadStep = useMemo(() => {
     if (animation.mode !== 'load') return null;
-    const seq = loadingSequence(plan, animation.vehicleId ?? vehicle.id, locale);
+    const seq = loadingSequence(plan, animation.vehicleId ?? vehicle.id);
     if (!seq.length) return null;
     const i = Math.min(animation.step, seq.length);
-    return i >= seq.length ? { label: t('scene.allLoaded', { n: seq.length }), index: null, total: seq.length } : { label: `${seq[i].name} → ${seq[i].position}`, index: i + 1, total: seq.length };
+    return i >= seq.length ? { label: t('scene.allLoaded', { n: seq.length }), index: null, total: seq.length } : { label: `${seq[i].name} → ${formatLoadStepPosition(seq[i].position, locale)}`, index: i + 1, total: seq.length };
   }, [animation.mode, animation.vehicleId, animation.step, plan, vehicle.id, locale, t]);
 
   const snapshot = () => {

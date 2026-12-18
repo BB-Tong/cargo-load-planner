@@ -24,6 +24,37 @@ const BEARING_RANK: Record<BearingLevel, number> = { A: 1, B: 2, C: 3, D: 4 };
 
 const WEIGHT_CMP_EPSILON = 1e-9;
 
+/**
+ * Locale-independent number formatting for check text and freshness signatures (R11-P1-3).
+ * Uses a fixed en-US grouping/decimal pattern and never consults the host locale, so the
+ * browser and the Node server produce identical text and signatures for the same inputs.
+ */
+const CHECK_NUMBER_FORMAT = new Intl.NumberFormat('en-US', { maximumFractionDigits: 3 });
+
+function formatCheckNumber(value: number): string {
+  return Number.isFinite(value) ? CHECK_NUMBER_FORMAT.format(value) : String(value);
+}
+
+/** Locale-independent raw value carried by a check item for freshness comparison (R11-P1-3). */
+export type CheckRawValue =
+  | number
+  | string
+  | boolean
+  | null
+  | CheckRawValue[]
+  | { [key: string]: CheckRawValue };
+
+/** Check item plus the raw values / stable codes used by the freshness signature. */
+export interface RawCheckItem {
+  code: string;
+  label: string;
+  actualText: string;
+  thresholdText: string;
+  status: TriStateStatus;
+  actualValue?: CheckRawValue;
+  thresholdValue?: CheckRawValue;
+}
+
 /** Extract container-level policy switches carried by a plan strategy snapshot. */
 export type StrategyPolicySnapshot = Pick<LoadingStrategy, 'hazmatMixMode' | 'allowOrderMerge'>;
 
@@ -292,10 +323,22 @@ function canonicalSignatureJson(value: unknown): string {
 // offline 3D draft editor, so it is not part of the rule-input freshness signature.
 const FRESHNESS_IGNORED_CHECK_CODES = new Set(['TAIL_DIFF']);
 
+/** Raw comparison value of an item, with legacy stored text as the fallback (R11-P1-3). */
+function rawActualOf(item: ContainerCheckReport['items'][number]): CheckRawValue {
+  const raw = item as RawCheckItem;
+  return raw.actualValue !== undefined ? raw.actualValue : item.actualText;
+}
+
+function rawThresholdOf(item: ContainerCheckReport['items'][number]): CheckRawValue {
+  const raw = item as RawCheckItem;
+  return raw.thresholdValue !== undefined ? raw.thresholdValue : item.thresholdText;
+}
+
 /**
  * Canonical signature of the construction-output-relevant fields of a container check
- * report: hard-constraint items (including status / actual / threshold) and the dynamic
- * bracing & handling notes derived from `voidBraceWarnMm` and route wood-notice inputs.
+ * report: rule codes/statuses, raw numeric values and stable identifiers (never localized
+ * display strings) and the dynamic bracing & handling notes derived from `voidBraceWarnMm`
+ * and route wood-notice inputs (R11-P1-3).
  */
 export function containerChecksFreshnessSignature(
   checks: ContainerCheckReport | undefined,
@@ -306,15 +349,20 @@ export function containerChecksFreshnessSignature(
   return canonicalSignatureJson({
     vgmLimitKg: checks.vgmLimitKg ?? null,
     maxVoidGapMm: checks.maxVoidGapMm ?? null,
+    floorPeakKgPerM: checks.floorPeakKgPerM ?? null,
+    vgmWeightKg: checks.vgmWeightKg ?? null,
+    cogXOffsetPct: checks.cogXOffsetPct ?? null,
+    cogYOffsetPct: checks.cogYOffsetPct ?? null,
+    maxEndSharePct: checks.maxEndSharePct ?? null,
+    highwayAxleRatioPct: checks.highwayAxleRatioPct ?? null,
     braceSuggestions,
     items: items
       .filter((item) => !FRESHNESS_IGNORED_CHECK_CODES.has(item.code))
       .map((item) => ({
         code: item.code,
-        label: item.label,
-        actualText: item.actualText,
-        thresholdText: item.thresholdText,
         status: item.status,
+        actual: rawActualOf(item),
+        threshold: rawThresholdOf(item),
       })),
   });
 }
@@ -382,10 +430,9 @@ function describeStaleDifference(
     const prior = storedByCode.get(item.code);
     if (
       !prior ||
-      prior.label !== item.label ||
-      prior.actualText !== item.actualText ||
-      prior.thresholdText !== item.thresholdText ||
-      prior.status !== item.status
+      prior.status !== item.status ||
+      canonicalSignatureJson(rawActualOf(prior)) !== canonicalSignatureJson(rawActualOf(item)) ||
+      canonicalSignatureJson(rawThresholdOf(prior)) !== canonicalSignatureJson(rawThresholdOf(item))
     ) {
       differences.push(item.code);
     }
@@ -1764,26 +1811,43 @@ export function evaluateContainer(
   );
 
   // Tri-state evaluation
-  const items: ContainerCheckReport['items'] = [];
-  const pushCheck = (code: string, label: string, actualText: string, thresholdText: string, status: TriStateStatus) => {
-    items.push({ code, label, actualText, thresholdText, status });
+  const items: RawCheckItem[] = [];
+  const pushCheck = (
+    code: string,
+    label: string,
+    actualText: string,
+    thresholdText: string,
+    status: TriStateStatus,
+    raw?: { actualValue?: CheckRawValue; thresholdValue?: CheckRawValue },
+  ) => {
+    items.push({
+      code,
+      label,
+      actualText,
+      thresholdText,
+      status,
+      ...(raw?.actualValue !== undefined ? { actualValue: raw.actualValue } : {}),
+      ...(raw?.thresholdValue !== undefined ? { thresholdValue: raw.thresholdValue } : {}),
+    });
   };
 
   pushCheck(
     'VGM',
     'VGM 核实总重',
-    `${vgmWeightKg.toLocaleString()} kg`,
-    `≤ ${vgmLimitKg.toLocaleString()} kg`,
+    `${formatCheckNumber(vgmWeightKg)} kg`,
+    `≤ ${formatCheckNumber(vgmLimitKg)} kg`,
     rawVgmWeightKg <= vgmLimitKg + WEIGHT_CMP_EPSILON ? 'PASS' : 'FAIL',
+    { actualValue: rawVgmWeightKg, thresholdValue: vgmLimitKg },
   );
 
   const displayCargoWeightKg = Number(cargoWeightKg.toFixed(2));
   pushCheck(
     'PAYLOAD',
     '柜体最大净载荷',
-    `${displayCargoWeightKg.toLocaleString()} kg`,
-    `≤ ${container.maxPayloadKg.toLocaleString()} kg`,
+    `${formatCheckNumber(displayCargoWeightKg)} kg`,
+    `≤ ${formatCheckNumber(container.maxPayloadKg)} kg`,
     cargoWeightKg <= container.maxPayloadKg + WEIGHT_CMP_EPSILON ? 'PASS' : 'FAIL',
+    { actualValue: cargoWeightKg, thresholdValue: container.maxPayloadKg },
   );
 
   pushCheck(
@@ -1792,6 +1856,10 @@ export function evaluateContainer(
     `${cogXOffsetPct}%`,
     `≤${repack.cogXPassPct}% 通过 / ≤${repack.cogXTolPct}% 容忍`,
     cogXOffsetPct <= repack.cogXPassPct ? 'PASS' : cogXOffsetPct <= repack.cogXTolPct ? 'TOLERATE' : 'FAIL',
+    {
+      actualValue: cogXOffsetPct,
+      thresholdValue: { passPct: repack.cogXPassPct, tolPct: repack.cogXTolPct },
+    },
   );
 
   pushCheck(
@@ -1800,15 +1868,20 @@ export function evaluateContainer(
     `${cogYOffsetPct}%`,
     `≤${repack.cogYPassPct}% 通过 / ≤${repack.cogYTolPct}% 容忍`,
     cogYOffsetPct <= repack.cogYPassPct ? 'PASS' : cogYOffsetPct <= repack.cogYTolPct ? 'TOLERATE' : 'FAIL',
+    {
+      actualValue: cogYOffsetPct,
+      thresholdValue: { passPct: repack.cogYPassPct, tolPct: repack.cogYTolPct },
+    },
   );
 
   if (destRule?.maxCogEccentricMm !== null && destRule?.maxCogEccentricMm !== undefined) {
     pushCheck(
       'COG_ECCENTRIC',
       '航线重心偏心上限',
-      `${cogEccentricMm.toLocaleString()} mm`,
-      `≤ ${destRule.maxCogEccentricMm.toLocaleString()} mm`,
+      `${formatCheckNumber(cogEccentricMm)} mm`,
+      `≤ ${formatCheckNumber(destRule.maxCogEccentricMm)} mm`,
       rawCogEccentricMm <= destRule.maxCogEccentricMm + WEIGHT_CMP_EPSILON ? 'PASS' : 'FAIL',
+      { actualValue: rawCogEccentricMm, thresholdValue: destRule.maxCogEccentricMm },
     );
   }
 
@@ -1823,6 +1896,13 @@ export function evaluateContainer(
         ? '方案策略禁止跨订单拼柜 (≤ 1 单/柜)'
         : '禁止跨订单拼柜 (≤ 1 单/柜)',
       policyEval.orderCount <= 1 ? 'PASS' : 'FAIL',
+      {
+        actualValue: policyEval.orderCount,
+        thresholdValue: {
+          maxOrders: 1,
+          rule: strategyForbidsOrderMerge ? 'STRATEGY_NO_ORDER_MERGE' : 'ROUTE_NO_CO_LOAD',
+        },
+      },
     );
   }
 
@@ -1832,16 +1912,38 @@ export function evaluateContainer(
     `${maxEndSharePct}% (${segmentSharesPct.join(' / ')}%)`,
     `≤${repack.endWeightPassPct}% 通过 / ≤${repack.endWeightTolPct}% 容忍`,
     maxEndSharePct <= repack.endWeightPassPct ? 'PASS' : maxEndSharePct <= repack.endWeightTolPct ? 'TOLERATE' : 'FAIL',
+    {
+      actualValue: { maxEndSharePct, segmentSharesPct },
+      thresholdValue: { passPct: repack.endWeightPassPct, tolPct: repack.endWeightTolPct },
+    },
   );
 
   pushCheck(
     'FLOOR_LOAD',
     '地板集中载荷',
-    `${floorPeakKgPerM.toLocaleString()} kg/m`,
-    `≤ ${container.unitLengthLoadKgPerM.toLocaleString()} kg/m`,
+    `${formatCheckNumber(floorPeakKgPerM)} kg/m`,
+    `≤ ${formatCheckNumber(container.unitLengthLoadKgPerM)} kg/m`,
     rawFloorPeakKgPerM <= container.unitLengthLoadKgPerM + WEIGHT_CMP_EPSILON ? 'PASS' : 'FAIL',
+    { actualValue: rawFloorPeakKgPerM, thresholdValue: container.unitLengthLoadKgPerM },
   );
 
+  const hazmatRawActual: CheckRawValue = !hasHazmat
+    ? 'NO_HAZMAT'
+    : hazmatMixForbidden
+      ? 'MIX_FORBIDDEN'
+      : hazmatCrushed
+        ? 'CRUSHED'
+        : hazmatOutOfDoor
+          ? 'OUT_OF_DOOR'
+          : hazmatMatrixConflicts.length > 0
+            ? hazmatMatrixConflicts.map((c) => ({
+                rule: c.rule,
+                classes: [c.classA || 'UNKNOWN', c.classB || 'UNKNOWN'].sort().join('+'),
+                requiredSeparationMm: c.requiredSeparationMm ?? null,
+                actualSeparationMm:
+                  c.actualSeparationMm === undefined ? null : Math.round(c.actualSeparationMm),
+              }))
+            : 'OK';
   pushCheck(
     'HAZMAT',
     'IMDG 危规靠门与禁压',
@@ -1863,6 +1965,11 @@ export function evaluateContainer(
     (!hazmatCrushed && !hazmatOutOfDoor && !hazmatMixForbidden && hazmatMatrixConflicts.length === 0)
       ? 'PASS'
       : 'FAIL',
+    {
+      actualValue: hazmatRawActual,
+      thresholdValue:
+        strategyPolicy?.hazmatMixMode === 'FORBID' ? 'HAZMAT_ISOLATED' : 'DOOR_VISIBLE_NO_CRUSH',
+    },
   );
 
   pushCheck(
@@ -1875,6 +1982,7 @@ export function evaluateContainer(
       : volumeLoadPct >= container.targetLoadMinPct - 15
         ? 'TOLERATE'
         : 'FAIL',
+    { actualValue: volumeLoadPct, thresholdValue: container.targetLoadMinPct },
   );
 
   if (allContainersAvgPct !== undefined) {
@@ -1885,6 +1993,7 @@ export function evaluateContainer(
       `${diff >= 0 ? '+' : ''}${diff.toFixed(1)}pp`,
       '≥ -10pp 通过 / -20pp 容忍',
       diff >= -10 ? 'PASS' : diff >= -20 ? 'TOLERATE' : 'FAIL',
+      { actualValue: diff },
     );
   }
 
@@ -1898,6 +2007,10 @@ export function evaluateContainer(
       : rawHighwayAxleRatioPct <= 100 + WEIGHT_CMP_EPSILON || rule.highwayAxleMode === 'WARN'
         ? 'TOLERATE'
         : 'FAIL',
+    {
+      actualValue: rawHighwayAxleRatioPct,
+      thresholdValue: { passPct: 90, hardPct: 100, mode: rule.highwayAxleMode },
+    },
   );
 
   const triState: TriStateStatus = items.some((i) => i.status === 'FAIL')

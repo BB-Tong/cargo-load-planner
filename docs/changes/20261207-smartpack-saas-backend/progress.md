@@ -615,3 +615,10 @@
 - **真实门禁验证**：`npm run typecheck && npm test && npm run build && npm run build:server` 失败 · Commit：`3682c53`
 - **踩坑 / 新约束**：    478|     it('rechecks order ownership after the worker and before selection… |        |     ^ |     479|       await resetOrderState(orderIds); |     480|       const batch = [orderIds[1], orderIds[0]]; |  | ⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[4/4]⎯
 - **下一棒入口**：下一棒冷启动重做 `R11-P1-3`
+
+### [2026-12-18 19:44] 棒次 #86｜阶段：fix｜切片：R11-P1-3
+- **结果**：`completed`
+- **本棒完成与改动文件**：基于当前工作区补丁完成 `R11-P1-3` 实库/全量门禁验收（日志：`/tmp/long-run-logs/cargo-load-planner/20261207-smartpack-saas-backend/20261218-193901-verify-R11-P1-3.log`）
+- **真实门禁验证**：`npm run typecheck && npm test && npm run build && npm run build:server` 通过 · Commit：`pending-commit`
+- **踩坑 / 新约束**：无
+- **下一棒入口**：进入 `R11-P1-4`

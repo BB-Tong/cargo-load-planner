@@ -1241,7 +1241,7 @@ describe('legacy selected snapshots and frozen viewport/replay inputs (R7-P0-3)'
       3,
     );
     expect(plannerPlan.lines.find((l) => l.id === 'u-base')!.spec.dims.h).toBeCloseTo(1.3, 3);
-    const steps = loadingSequence(plannerPlan, container.id, 'zh');
+    const steps = loadingSequence(plannerPlan, container.id);
     expect(steps.map((s) => s.unitId)).toEqual(['u-base#0', 'u-upper#0']);
     expect(steps.map((s) => s.layer)).toEqual([1, 2]);
 
@@ -1269,7 +1269,7 @@ describe('legacy selected snapshots and frozen viewport/replay inputs (R7-P0-3)'
       loadingRule: SEED_LOADING_RULE,
       repackConfig: SEED_REPACK_CONFIG,
     });
-    const legacySteps = loadingSequence(legacyPlanner, container.id, 'zh');
+    const legacySteps = loadingSequence(legacyPlanner, container.id);
     expect(legacySteps.map((s) => s.unitId)).toEqual(['u-base#0', 'u-upper#0']);
     expect(legacySteps.map((s) => s.layer)).toEqual([1, 2]);
 

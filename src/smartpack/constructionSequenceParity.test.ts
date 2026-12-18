@@ -374,12 +374,19 @@ describe('cross-entry construction sequence parity (R4-P0-2)', () => {
       expect(csvLayerNumbers(csvPlacementRows(bridgeCsv.content))).toEqual(scenario.expectedLayers);
 
       // Native 3D replay uses the same planner plan but its own support-aware sequence.
-      const steps = loadingSequence(plannerPlan, container.id, 'zh');
+      const steps = loadingSequence(plannerPlan, container.id);
       expect(steps.map((step) => step.unitId)).toEqual(
         scenario.expectedUnitIds.map((id) => `${id}#0`),
       );
       expect(steps.map((step) => step.layer)).toEqual(scenario.expectedLayers);
-      expect(steps.every((step) => step.position.length > 0)).toBe(true);
+      expect(
+        steps.every(
+          (step) =>
+            step.position.kind === 'box' &&
+            ['front', 'middle', 'rear'].includes(step.position.along) &&
+            ['left', 'centre', 'right'].includes(step.position.across),
+        ),
+      ).toBe(true);
     });
   }
 });

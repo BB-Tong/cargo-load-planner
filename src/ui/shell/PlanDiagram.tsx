@@ -5,6 +5,7 @@ import type { Id, Plan, Vehicle } from '../../domain/types';
 import { formatLength, formatPercent, formatWeight } from '../../domain/units';
 import { t, useI18n, type Locale } from '../../i18n';
 import { materialName as localizedMaterialName, tempLabel, translateAxleLabel } from '../../i18n/domain';
+import { formatLoadStepPosition } from '../../i18n/sequence';
 import { axleGroups, axlePositions } from '../../physics';
 import { loadingSequence, type LoadStep } from '../../sim/sequence';
 import { evaluatePlan } from '../../state/evaluate';
@@ -288,7 +289,7 @@ export function PlanDiagram({ plan, vehicleId, mode, width, selection, onSelect 
   const evaluation = evaluatePlan(plan, locale);
   const v = plan.vehicles.find((x) => x.id === vehicleId) ?? plan.vehicles[0];
   const sys = plan.settings.units;
-  const steps = useMemo(() => loadingSequence(plan, v.id, locale), [plan, v.id, locale]);
+  const steps = useMemo(() => loadingSequence(plan, v.id), [plan, v.id]);
   const colors = stopColorsBySeq(plan);
   const selected = new Set(selection ?? []);
   const weightOf = (id: Id) => evaluation.unitById.get(id)?.spec.weightKg ?? 0;
@@ -502,7 +503,7 @@ export function PlanDiagram({ plan, vehicleId, mode, width, selection, onSelect 
             const isSel = selected.has(st.unitId);
             return (
               <g key={st.unitId} onClick={onSelect ? () => onSelect([st.unitId]) : undefined} style={onSelect ? { cursor: 'pointer' } : undefined}>
-                <title>{t('planView.stepTipSide', { seq, name: st.name, weight: formatWeight(weightOf(st.unitId), sys), pos: st.position })}</title>
+                <title>{t('planView.stepTipSide', { seq, name: st.name, weight: formatWeight(weightOf(st.unitId), sys), pos: formatLoadStepPosition(st.position, locale) })}</title>
                 <rect x={x + 0.5} y={y + 0.5} width={Math.max(1, w - 1)} height={Math.max(1, h - 1)} rx={1.5} fill={colors.get(st.stopSeq) ?? '#999'} fillOpacity={0.85} stroke={isSel ? INK : 'white'} strokeWidth={isSel ? 2 : 0.9} />
                 {w > 14 && h > 14 && (
                   <text x={x + w / 2} y={y + h / 2 + 3.5} textAnchor="middle" fontSize={9} fontWeight={700} fill={INK} className="num">

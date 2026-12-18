@@ -16,6 +16,7 @@ import {
 } from '../../i18n/domain';
 import { routeKm } from '../../physics/fuel';
 import { loadingSequence } from '../../sim/sequence';
+import { formatLoadStepPosition } from '../../i18n/sequence';
 import { evaluatePlan, type VehicleEval } from '../../state/evaluate';
 import { useDisplayPlan } from '../../state/hooks';
 import { useStore } from '../../state/store';
@@ -228,7 +229,7 @@ function VehicleReport({ plan, ve }: { plan: Plan; ve: VehicleEval }) {
   const sys = plan.settings.units;
   const v: Vehicle = ve.vehicle;
   const evaluation = evaluatePlan(plan, locale);
-  const steps = loadingSequence(plan, v.id, locale);
+  const steps = loadingSequence(plan, v.id);
   const stopName = new Map(plan.stops.map((s) => [s.sequence, s.name]));
   const ratios = ve.stages.map((st) => Math.max(...st.axle.axles.map((a) => a.ratio)));
   const worstStage = ratios.indexOf(Math.max(...ratios));
@@ -310,7 +311,7 @@ function VehicleReport({ plan, ve }: { plan: Plan; ve: VehicleEval }) {
                 <li key={s.unitId} className="mb-0.5 flex break-inside-avoid gap-1.5">
                   <span className="num w-12 shrink-0 font-mono font-semibold">{t('common.step', { n: i + 1 })}</span>
                   <span>
-                    {s.name} → {s.position}
+                    {s.name} → {formatLoadStepPosition(s.position, locale)}
                     <span className="text-muted">
                       {t('report.bayStop', { bay: evaluation.bayOfUnit[s.unitId] ?? '', seq: s.stopSeq })}
                       {stopName.get(s.stopSeq) ? ` (${stopName.get(s.stopSeq)})` : ''}

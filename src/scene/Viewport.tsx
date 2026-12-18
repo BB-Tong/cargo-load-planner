@@ -8,7 +8,6 @@ import type { Id } from '../domain/types';
 import { axleContributions, axleGroups, computeAxleState } from '../physics';
 import { loadingSequence } from '../sim/sequence';
 import { useActiveVehicle, useDisplayPlan, useEvaluation, useUnitSystem } from '../state/hooks';
-import { useLocale } from '../i18n';
 import { useStore } from '../state/store';
 import { AxleLabels, Callouts, CogMarker, DiffGhosts } from './Annotations';
 import { CameraRig, type SceneView } from './CameraRig';
@@ -70,7 +69,6 @@ export function Viewport({ kdMode = false, readOnly = false }: { kdMode?: boolea
 }
 
 function SceneContent({ readOnly = false }: { readOnly?: boolean }) {
-  const locale = useLocale();
   const plan = useDisplayPlan();
   const evaluation = useEvaluation();
   const vehicle = useActiveVehicle();
@@ -119,7 +117,7 @@ function SceneContent({ readOnly = false }: { readOnly?: boolean }) {
     [tankFills, vehicle.cargo.w, vehicle.cargo.h],
   );
 
-  const sequence = useMemo(() => (animMode === 'load' ? loadingSequence(plan, vehicle.id, locale) : []), [animMode, plan, vehicle.id, locale]);
+  const sequence = useMemo(() => (animMode === 'load' ? loadingSequence(plan, vehicle.id) : []), [animMode, plan, vehicle.id]);
   const dragUnitId = drag && drag.ghost.vehicleId === vehicle.id ? drag.unitId : null;
 
   // Waiting goods: unplaced floor units of the committed plan stand in the staging lanes (a unit being

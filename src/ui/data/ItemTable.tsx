@@ -291,7 +291,7 @@ export function ItemTable() {
 
   const loaded = useMemo(() => {
     if (animation.mode !== 'load' || !animation.vehicleId) return null;
-    return new Set(loadingSequence(plan, animation.vehicleId, locale).slice(0, animation.step).map((s) => s.unitId));
+    return new Set(loadingSequence(plan, animation.vehicleId).slice(0, animation.step).map((s) => s.unitId));
   }, [plan, animation.mode, animation.vehicleId, animation.step, locale]);
 
   const rows = useMemo<Row[]>(() => {

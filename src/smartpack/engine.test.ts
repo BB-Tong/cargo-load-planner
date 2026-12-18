@@ -1,16 +1,19 @@
 import Papa from 'papaparse';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
+import { setLocale } from '../i18n';
 import {
   buildContainerStepsCsv,
   computeFloorLoadPlacements,
   computePeakRunningFloorLoadKgPerM,
   computeVolumeWeightedLoadPct,
+  containerChecksFreshnessSignature,
   escapeCsvCell,
   evaluateContainer,
   findDisallowedOrientationPlacements,
   getHardConstraintFailures,
   packUnitsIntoSingleContainer,
   qualifyFrozenContainerHardConstraints,
+  qualifyPlanInputsAgainstCurrentMaster,
   reevaluateContainersWithOceanRules,
   repackSingleContainer,
   resolveOceanDestRuleForContainer,
@@ -18,6 +21,7 @@ import {
   sequencePlacementsBySupport,
   solveBatch3Candidates,
   validateUnitMove,
+  type RawCheckItem,
 } from './engine';
 import type { ContainerCheckReport, KdOrder, LoadingUnit, OceanDestRule, Placement3D, SolvedContainer } from './types';
 import {
@@ -2232,5 +2236,156 @@ describe('stored orientation freshness (R8-P0-6)', () => {
     expect(build(true).content).toContain('Upright + Yaw 90 deg');
     expect(build(false).content).not.toContain('Yaw 90 deg');
     expect(build(false).content).toContain('Upright Default');
+  });
+});
+
+describe('locale-independent check text and freshness signatures (R11-P1-3)', () => {
+  const c20 = SEED_CONTAINERS.find((c) => c.code === '20GP')!;
+  const floorPlacement = (grossWeightKg = 1200): Placement3D => ({
+    unitId: 'u-locale',
+    unitCode: 'PLT-LOCALE',
+    unitName: 'Locale Test Pallet',
+    partSummary: 'Part',
+    orderId: 'ord-locale',
+    orderNo: 'ORD-LOCALE',
+    loadStepNo: 1,
+    posXMm: 100,
+    posYMm: 0,
+    posZMm: 0,
+    sizeXMm: 1000,
+    sizeYMm: 1000,
+    sizeZMm: 900,
+    rotated90: false,
+    layerNo: 1,
+    grossWeightKg,
+    bearingLevel: 'A',
+    isHazmat: false,
+  });
+  const containerWith = (checks: ContainerCheckReport): SolvedContainer => ({
+    id: 'ctn-locale',
+    planId: 'plan-locale',
+    orderId: 'ord-locale',
+    orderNo: 'ORD-LOCALE',
+    virtualCtnNo: null,
+    containerSeq: 1,
+    containerCode: '20GP',
+    status: 'WAIT_OP',
+    hasHazmat: false,
+    unitCount: 1,
+    cargoWeightKg: 1200,
+    volumeLoadPct: 10,
+    usedVolumeM3: 0.9,
+    placements: [floorPlacement()],
+    checks,
+  });
+
+  it('formats check text and qualifies snapshots without calling host-locale toLocaleString', () => {
+    const evaluation = evaluateContainer(
+      [floorPlacement()],
+      c20,
+      SEED_LOADING_RULE,
+      SEED_REPACK_CONFIG,
+      undefined,
+      undefined,
+      DEFAULT_STRATEGY,
+    );
+    const floorItem = evaluation.checks.items.find((item) => item.code === 'FLOOR_LOAD')!;
+    expect(floorItem.actualText).toBe('1,200 kg/m');
+    expect(floorItem.thresholdText).toBe('≤ 4,500 kg/m');
+    const baseline = containerChecksFreshnessSignature(evaluation.checks);
+
+    const spy = vi.spyOn(Number.prototype, 'toLocaleString').mockImplementation(() => {
+      throw new Error('toLocaleString must not be used by the pure computation layer');
+    });
+    try {
+      const reEvaluated = evaluateContainer(
+        [floorPlacement()],
+        c20,
+        SEED_LOADING_RULE,
+        SEED_REPACK_CONFIG,
+        undefined,
+        undefined,
+        DEFAULT_STRATEGY,
+      );
+      expect(reEvaluated.checks.items.find((i) => i.code === 'FLOOR_LOAD')!.actualText).toBe('1,200 kg/m');
+      expect(containerChecksFreshnessSignature(reEvaluated.checks)).toBe(baseline);
+      const qualification = qualifyPlanInputsAgainstCurrentMaster({
+        containers: [containerWith(evaluation.checks)],
+        context: {
+          containerSpecs: SEED_CONTAINERS,
+          loadingRule: SEED_LOADING_RULE,
+          repackConfig: SEED_REPACK_CONFIG,
+          strategySnapshot: DEFAULT_STRATEGY,
+        },
+      });
+      expect(qualification.stale).toBe(false);
+      expect(qualification.blockers).toHaveLength(0);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it('keys freshness signatures on raw values and stable codes rather than display text or locale', () => {
+    const evaluation = evaluateContainer(
+      [floorPlacement()],
+      c20,
+      SEED_LOADING_RULE,
+      SEED_REPACK_CONFIG,
+      undefined,
+      undefined,
+      DEFAULT_STRATEGY,
+    );
+    const baseline = containerChecksFreshnessSignature(evaluation.checks);
+
+    setLocale('zh');
+    expect(containerChecksFreshnessSignature(evaluation.checks)).toBe(baseline);
+    setLocale('en');
+    expect(containerChecksFreshnessSignature(evaluation.checks)).toBe(baseline);
+
+    // Localized display text/label changes alone do not alter the raw comparison signature.
+    const localizedText: ContainerCheckReport = {
+      ...evaluation.checks,
+      items: evaluation.checks.items.map((item) =>
+        item.code === 'FLOOR_LOAD' ? { ...item, label: 'Floor load', actualText: '1.200 kg/m' } : item,
+      ),
+    };
+    expect(containerChecksFreshnessSignature(localizedText)).toBe(baseline);
+
+    // Raw actual or threshold changes still change the signature.
+    const rawChanged: ContainerCheckReport = {
+      ...evaluation.checks,
+      items: evaluation.checks.items.map((item) =>
+        item.code === 'FLOOR_LOAD' ? { ...(item as RawCheckItem), actualValue: 1300 } : item,
+      ),
+    };
+    expect(containerChecksFreshnessSignature(rawChanged)).not.toBe(baseline);
+    const thresholdChanged: ContainerCheckReport = {
+      ...evaluation.checks,
+      items: evaluation.checks.items.map((item) =>
+        item.code === 'FLOOR_LOAD' ? { ...(item as RawCheckItem), thresholdValue: 1100 } : item,
+      ),
+    };
+    expect(containerChecksFreshnessSignature(thresholdChanged)).not.toBe(baseline);
+
+    // Lowering the master limit marks the stored snapshot stale under both locales.
+    const tightenedSpecs = SEED_CONTAINERS.map((spec) =>
+      spec.code === '20GP' ? { ...spec, unitLengthLoadKgPerM: 1100 } : spec,
+    );
+    const stored = containerWith(evaluation.checks);
+    for (const locale of ['zh', 'en'] as const) {
+      setLocale(locale);
+      const qualification = qualifyPlanInputsAgainstCurrentMaster({
+        containers: [stored],
+        context: {
+          containerSpecs: tightenedSpecs,
+          loadingRule: SEED_LOADING_RULE,
+          repackConfig: SEED_REPACK_CONFIG,
+          strategySnapshot: DEFAULT_STRATEGY,
+        },
+      });
+      expect(qualification.stale).toBe(true);
+      expect(qualification.blockers[0].failures.some((f) => f.code === 'STALE_PLAN_INPUTS')).toBe(true);
+    }
+    setLocale('en');
   });
 });

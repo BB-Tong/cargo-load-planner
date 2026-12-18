@@ -3,6 +3,7 @@ import { useEffect, useRef } from 'react';
 import type { Plan } from '../../domain/types';
 import { useI18n, type Locale } from '../../i18n';
 import { translateStageLabel } from '../../i18n/domain';
+import { formatLoadStepPosition } from '../../i18n/sequence';
 import { useActiveVehicleEval, useDisplayPlan, useEvaluation, useUnitSystem } from '../../state/hooks';
 import { useStore, type AnimationState } from '../../state/store';
 import { Button, IconButton } from '../common/Button';
@@ -109,7 +110,7 @@ function LoadSimulation({ anim }: { anim: AnimationState }) {
                       <>
                         <span className={isDone ? 'line-through decoration-muted/50' : ''}>{s.name}</span>
                         <ArrowRight className="mx-1 inline h-3 w-3 text-muted" aria-label={t('common.to')} />
-                        <span className="text-muted">{s.position}</span>
+                        <span className="text-muted">{formatLoadStepPosition(s.position, locale)}</span>
                       </>
                     )}
                   </span>

@@ -22,8 +22,7 @@ export interface ShownState {
 /** Memoised loading sequence of a vehicle in the displayed plan. */
 export function useLoadingSequence(vehicleId: string): LoadStep[] {
   const plan = useDisplayPlan();
-  const locale = useLocale();
-  return useMemo(() => loadingSequence(plan, vehicleId, locale), [plan, vehicleId, locale]);
+  return useMemo(() => loadingSequence(plan, vehicleId), [plan, vehicleId]);
 }
 
 function partialState(plan: Plan, ve: VehicleEval, sequence: LoadStep[], step: number, locale: Locale): Omit<ShownState, 'vehicleEval'> {
