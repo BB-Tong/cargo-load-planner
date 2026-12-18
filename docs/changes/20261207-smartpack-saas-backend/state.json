@@ -6,7 +6,7 @@
   "reviewRound": 11,
   "maxReviewRounds": 12,
   "currentSlice": "R11-P1-3",
-  "retries": 1,
+  "retries": 0,
   "maxRetriesPerSlice": 2,
   "gateCommand": "npm run typecheck && npm test && npm run build && npm run build:server",
   "milestones": [
@@ -421,7 +421,7 @@
       "milestone": "R11-P1",
       "status": "pending",
       "commit": null,
-      "lastError": "⎯⎯⎯⎯⎯⎯⎯⎯[2/4]⎯\n\n FAIL  server/routes/plans.solve.integration.test.ts > Live PostgreSQL solve_tasks write authority & mutual exclusion (R2-P0-6) > marks solve_tasks FAILED on post-worker DB failure and succeeds on retry in PostgreSQL\nerror: deadlock detected\n ❯ node_modules/pg/lib/client.js:694:17\n ❯ server/routes/plans.solve.integration.test.ts:153:9\n    151|       await withTenantTx(adminPool, orgId, async (client) => {\n    152|         await client.query('DELETE FROM loading_plans WHERE organizati…\n    153|         await client.query('DELETE FROM solve_tasks WHERE organization…\n       |         ^\n    154|         await client.query(\n    155|           `UPDATE kd_orders SET plan_status = 'UNPLANNED', version = 1…\n ❯ withTenantTx server/db/pool.ts:62:20\n ❯ resetOrderState server/routes/plans.solve.integration.test.ts:151:7\n ❯ server/routes/plans.solve.integration.test.ts:413:7\n\n⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[3/4]⎯\n\n FAIL  server/routes/plans.solve.integration.test.ts > Live PostgreSQL solve_tasks write authority & mutual exclusion (R2-P0-6) > rechecks order ownership after the worker and before selection (R3-P0-3)\nError: Test timed out in 30000ms.\nIf this is a long-running test, pass a timeout value as the last argument or configure it globally with \"testTimeout\".\n ❯ server/routes/plans.solve.integration.test.ts:478:5\n    476|     }, 30_000);\n    477|\n    478|     it('rechecks order ownership after the worker and before selection…\n       |     ^\n    479|       await resetOrderState(orderIds);\n    480|       const batch = [orderIds[1], orderIds[0]];\n\n⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[4/4]⎯"
+      "lastError": null
     },
     {
       "id": "R11-P1-4",
@@ -439,5 +439,5 @@
     }
   ],
   "blockedReason": null,
-  "updatedAt": "2026-12-18T19:00:24+08:00"
+  "updatedAt": "2026-12-18T19:45:00+08:00"
 }
