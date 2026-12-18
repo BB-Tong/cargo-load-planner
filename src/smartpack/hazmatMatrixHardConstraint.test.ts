@@ -10,6 +10,7 @@ import {
   solveBatch3Candidates,
   validateUnitMove,
 } from './engine';
+import type { SmartPackLoadingRule } from './engine';
 import {
   DEFAULT_STRATEGY,
   SEED_CONTAINERS,
@@ -390,5 +391,162 @@ describe('hazmatMatrix shared hard validation (R7-P0-7)', () => {
       'HAZMAT',
       'STALE_PLAN_INPUTS',
     ]);
+  });
+});
+
+describe('hazmatMatrix separate separation distance (R10-P1-4)', () => {
+  // haz9 occupies x 1000..2000, so a 1000 mm-wide peer at >= 3000 keeps the 1000 mm minimum.
+  const haz9 = makePlacement('u-haz-9', '9', 1000);
+  const haz8Touching = makePlacement('u-haz-8-touch', '8', 2000); // 0 mm gap
+  const haz8Below = makePlacement('u-haz-8-999', '8', 2999); // 999 mm gap
+  const haz8Exact = makePlacement('u-haz-8-exact', '8', 3000); // 1000 mm gap (boundary)
+
+  it('detects separate pairs below the configured clearance and allows the exact boundary', () => {
+    const touching = findHazmatMatrixConflicts(
+      [haz9, haz8Touching],
+      SEED_LOADING_RULE.hazmatMatrix,
+      SEED_LOADING_RULE,
+    );
+    expect(touching).toHaveLength(1);
+    expect(touching[0].rule).toBe('separate');
+    expect(touching[0].requiredSeparationMm).toBe(1000);
+    expect(touching[0].actualSeparationMm).toBe(0);
+
+    expect(
+      findHazmatMatrixConflicts([haz9, haz8Below], SEED_LOADING_RULE.hazmatMatrix, SEED_LOADING_RULE),
+    ).toHaveLength(1);
+    expect(
+      findHazmatMatrixConflicts([haz9, haz8Exact], SEED_LOADING_RULE.hazmatMatrix, SEED_LOADING_RULE),
+    ).toHaveLength(0);
+  });
+
+  it('rejects touching separate pairs in per-pallet validateUnitMove and accepts the critical distance', () => {
+    const blockedTouch = validateUnitMove(
+      haz8Touching,
+      [haz9],
+      c20,
+      SEED_LOADING_RULE,
+      SEED_REPACK_CONFIG,
+      true,
+    );
+    expect(blockedTouch.ok).toBe(false);
+    expect(blockedTouch.reasons.join('|')).toContain('隔离间距不小于 1000 mm');
+
+    const blockedBelow = validateUnitMove(
+      haz8Below,
+      [haz9],
+      c20,
+      SEED_LOADING_RULE,
+      SEED_REPACK_CONFIG,
+      true,
+    );
+    expect(blockedBelow.ok).toBe(false);
+    expect(blockedBelow.reasons.join('|')).toContain('实测 999 mm');
+
+    const allowedExact = validateUnitMove(
+      haz8Exact,
+      [haz9],
+      c20,
+      SEED_LOADING_RULE,
+      SEED_REPACK_CONFIG,
+      true,
+    );
+    expect(allowedExact.ok).toBe(true);
+    expect(
+      validateUnitMove(haz8Touching, [haz9], c20, SEED_LOADING_RULE, SEED_REPACK_CONFIG, true).reasons,
+    ).toHaveLength(1);
+  });
+
+  it('fails the container-level HAZMAT hard check for insufficient separation and passes at the boundary', () => {
+    const blockedEval = evaluateContainer(
+      [haz9, haz8Below],
+      c20,
+      SEED_LOADING_RULE,
+      SEED_REPACK_CONFIG,
+      undefined,
+      undefined,
+      allowPolicy,
+    );
+    const blockedHazmat = blockedEval.checks.items.find((i) => i.code === 'HAZMAT')!;
+    expect(blockedHazmat.status).toBe('FAIL');
+    expect(blockedHazmat.actualText).toContain('危规矩阵隔离间距不足');
+    expect(blockedHazmat.actualText).toContain('要求 ≥ 1000 mm');
+    expect(getHardConstraintFailures(blockedEval.checks).map((i) => i.code)).toContain('HAZMAT');
+
+    const allowedEval = evaluateContainer(
+      [haz9, haz8Exact],
+      c20,
+      SEED_LOADING_RULE,
+      SEED_REPACK_CONFIG,
+      undefined,
+      undefined,
+      allowPolicy,
+    );
+    expect(allowedEval.checks.items.find((i) => i.code === 'HAZMAT')?.status).toBe('PASS');
+    expect(getHardConstraintFailures(allowedEval.checks)).toHaveLength(0);
+  });
+
+  it('blocks selection and formal output qualification for insufficient separation', () => {
+    const blockedContainer = makeSolvedContainer([haz9, haz8Below], allowPolicy);
+    const allowedContainer = makeSolvedContainer([haz9, haz8Exact], allowPolicy);
+    const context = {
+      containerSpecs: SEED_CONTAINERS,
+      loadingRule: SEED_LOADING_RULE,
+      repackConfig: SEED_REPACK_CONFIG,
+      strategySnapshot: allowPolicy,
+    };
+
+    const blocked = qualifyPlanInputsAgainstCurrentMaster({ containers: [blockedContainer], context });
+    expect(blocked.blockers).toHaveLength(1);
+    const hazmatFailure = blocked.blockers[0].failures.find((f) => f.code === 'HAZMAT');
+    expect(hazmatFailure?.actualText).toContain('危规矩阵隔离间距不足');
+
+    const allowed = qualifyPlanInputsAgainstCurrentMaster({ containers: [allowedContainer], context });
+    expect(allowed.stale).toBe(false);
+    expect(allowed.blockers).toHaveLength(0);
+  });
+
+  it('lets a rule config override the separation distance in millimetres', () => {
+    const overrideRule: SmartPackLoadingRule = { ...SEED_LOADING_RULE, hazmatSeparationMm: 1500 };
+    const gap1200 = makePlacement('u-haz-8-1200', '8', 3200); // 1200 mm gap
+    const gap1500 = makePlacement('u-haz-8-1500', '8', 3500); // 1500 mm gap
+
+    expect(validateUnitMove(gap1200, [haz9], c20, overrideRule, SEED_REPACK_CONFIG, true).ok).toBe(false);
+    expect(validateUnitMove(gap1500, [haz9], c20, overrideRule, SEED_REPACK_CONFIG, true).ok).toBe(true);
+    expect(
+      evaluateContainer([haz9, gap1200], c20, overrideRule, SEED_REPACK_CONFIG, undefined, undefined, allowPolicy)
+        .checks.items.find((i) => i.code === 'HAZMAT')?.status,
+    ).toBe('FAIL');
+    expect(
+      evaluateContainer([haz9, gap1500], c20, overrideRule, SEED_REPACK_CONFIG, undefined, undefined, allowPolicy)
+        .checks.items.find((i) => i.code === 'HAZMAT')?.status,
+    ).toBe('PASS');
+    // Default settings contract (hazmatSeparationM = 1.0 m) keeps the same pair allowed.
+    expect(validateUnitMove(gap1200, [haz9], c20, SEED_LOADING_RULE, SEED_REPACK_CONFIG, true).ok).toBe(true);
+  });
+
+  it('keeps separate pairs at least the configured clearance when packing and repacking', () => {
+    const unit9 = makeUnit('u-haz-9', '9');
+    const unit8 = makeUnit('u-haz-8', '8');
+    const gapOnX = (placements: Placement3D[]): number => {
+      const a = placements.find((p) => p.hazmatClass === '9')!;
+      const b = placements.find((p) => p.hazmatClass === '8')!;
+      const dx = Math.max(0, b.posXMm - (a.posXMm + a.sizeXMm), a.posXMm - (b.posXMm + b.sizeXMm));
+      const dy = Math.max(0, b.posYMm - (a.posYMm + a.sizeYMm), a.posYMm - (b.posYMm + b.sizeYMm));
+      const dz = Math.max(0, b.posZMm - (a.posZMm + a.sizeZMm), a.posZMm - (b.posZMm + b.sizeZMm));
+      return Math.hypot(dx, dy, dz);
+    };
+
+    const packed = packUnitsIntoSingleContainer([unit9, unit8], c20, SEED_LOADING_RULE, SEED_REPACK_CONFIG, {
+      samePartPriority: true,
+      crossPalletSupport: true,
+    });
+    expect(packed.placements).toHaveLength(2);
+    expect(gapOnX(packed.placements)).toBeGreaterThanOrEqual(1000);
+
+    const repacked = repackSingleContainer([unit9, unit8], c20, SEED_LOADING_RULE, SEED_REPACK_CONFIG, true);
+    expect(repacked.placements).toHaveLength(2);
+    expect(gapOnX(repacked.placements)).toBeGreaterThanOrEqual(1000);
+    expect(repacked.evalResult.checks.items.find((i) => i.code === 'HAZMAT')?.status).toBe('PASS');
   });
 });

@@ -1,3 +1,4 @@
+import { defaultSettings } from '../domain/settings';
 import { getEffectiveOperationalContainers } from './operationalContainers';
 import type {
   BearingLevel,
@@ -67,7 +68,42 @@ export function resolveStrategyPolicy(
 
 export type HazmatMatrixRule = LoadingRuleConfig['hazmatMatrix'][string][string];
 
-/** A pair of hazmat placements in one container that the matrix forbids co-loading. */
+/** Optional rule-config override for the hazmat `separate` minimum box-to-box distance (mm). */
+export interface HazmatSeparationRuleOptions {
+  hazmatSeparationMm?: number;
+}
+
+/** Catalog rule accepted by shared hard validation, with an optional hazmat separation override. */
+export type SmartPackLoadingRule = LoadingRuleConfig & HazmatSeparationRuleOptions;
+
+/** Numerical slack for distance comparisons against the hazmat separation limit, millimetres. */
+const HAZMAT_SEPARATION_EPS_MM = 1e-6;
+
+/**
+ * Resolve the hazmat `separate` minimum distance in millimetres. Reuses the
+ * `src/domain/settings.ts` `hazmatSeparationM` contract (metres) converted to mm,
+ * while letting a rule config override it in millimetres.
+ */
+export function resolveHazmatSeparationMm(
+  rule?: HazmatSeparationRuleOptions | LoadingRuleConfig | null,
+): number {
+  const override = rule && 'hazmatSeparationMm' in rule ? rule.hazmatSeparationMm : undefined;
+  if (typeof override === 'number' && Number.isFinite(override) && override >= 0) return override;
+  return defaultSettings().hazmatSeparationM * 1000;
+}
+
+/** Shortest box-to-box distance between two placements in millimetres (mirrors `rules/geometry.boxDistance`). */
+function placementBoxDistanceMm(
+  a: Pick<Placement3D, 'posXMm' | 'posYMm' | 'posZMm' | 'sizeXMm' | 'sizeYMm' | 'sizeZMm'>,
+  b: Pick<Placement3D, 'posXMm' | 'posYMm' | 'posZMm' | 'sizeXMm' | 'sizeYMm' | 'sizeZMm'>,
+): number {
+  const dx = Math.max(0, b.posXMm - (a.posXMm + a.sizeXMm), a.posXMm - (b.posXMm + b.sizeXMm));
+  const dy = Math.max(0, b.posYMm - (a.posYMm + a.sizeYMm), a.posYMm - (b.posYMm + b.sizeYMm));
+  const dz = Math.max(0, b.posZMm - (a.posZMm + a.sizeZMm), a.posZMm - (b.posZMm + b.sizeZMm));
+  return Math.hypot(dx, dy, dz);
+}
+
+/** A pair of hazmat placements in one container that the matrix forbids or separates. */
 export interface HazmatMatrixConflict {
   unitIdA: string;
   unitCodeA: string;
@@ -75,7 +111,27 @@ export interface HazmatMatrixConflict {
   unitIdB: string;
   unitCodeB: string;
   classB: string;
+  /** `never` = may not share a container; `separate` = must keep the resolved separation distance. */
+  rule: 'never' | 'separate';
+  /** Required box-to-box distance in mm (`separate` pairs only). */
+  requiredSeparationMm?: number;
+  /** Actual shortest box-to-box distance in mm (`separate` pairs only). */
+  actualSeparationMm?: number;
 }
+
+type HazmatPlacementLike = Pick<
+  Placement3D,
+  | 'unitId'
+  | 'unitCode'
+  | 'isHazmat'
+  | 'hazmatClass'
+  | 'posXMm'
+  | 'posYMm'
+  | 'posZMm'
+  | 'sizeXMm'
+  | 'sizeYMm'
+  | 'sizeZMm'
+>;
 
 /**
  * Resolve the symmetric hazmat co-loading rule for two classes.
@@ -98,33 +154,55 @@ export function resolveHazmatMatrixRule(
 
 /**
  * Shared hard-validation judgement for `hazmatMatrix`: list every unordered pair of
- * hazmat placements in the same container whose matrix rule is `never`.
+ * hazmat placements in the same container whose matrix rule is `never`, or `separate`
+ * with a box-to-box distance below the configured separation minimum (mm).
  * Consumed by both `validateUnitMove` (per-pallet / drag / draft revalidation) and
  * `evaluateContainer` (container-level HAZMAT check / selection / job output).
  */
 export function findHazmatMatrixConflicts(
-  placements: Array<Pick<Placement3D, 'unitId' | 'unitCode' | 'isHazmat' | 'hazmatClass'>>,
+  placements: HazmatPlacementLike[],
   matrix: LoadingRuleConfig['hazmatMatrix'] | null | undefined,
+  separationRule?: HazmatSeparationRuleOptions | LoadingRuleConfig | null,
 ): HazmatMatrixConflict[] {
   const hazmat = Array.from(
     new Map(
       placements.filter((p) => p.isHazmat).map((p) => [p.unitId, p]),
     ).values(),
   );
+  const separationMm = resolveHazmatSeparationMm(separationRule);
   const conflicts: HazmatMatrixConflict[] = [];
   for (let i = 0; i < hazmat.length; i++) {
     for (let j = i + 1; j < hazmat.length; j++) {
       const a = hazmat[i];
       const b = hazmat[j];
-      if (resolveHazmatMatrixRule(matrix, a.hazmatClass, b.hazmatClass) === 'never') {
+      const rule = resolveHazmatMatrixRule(matrix, a.hazmatClass, b.hazmatClass);
+      const classA = (a.hazmatClass ?? '').trim();
+      const classB = (b.hazmatClass ?? '').trim();
+      if (rule === 'never') {
         conflicts.push({
           unitIdA: a.unitId,
           unitCodeA: a.unitCode,
-          classA: (a.hazmatClass ?? '').trim(),
+          classA,
           unitIdB: b.unitId,
           unitCodeB: b.unitCode,
-          classB: (b.hazmatClass ?? '').trim(),
+          classB,
+          rule: 'never',
         });
+      } else if (rule === 'separate') {
+        const actualDistanceMm = placementBoxDistanceMm(a, b);
+        if (actualDistanceMm < separationMm - HAZMAT_SEPARATION_EPS_MM) {
+          conflicts.push({
+            unitIdA: a.unitId,
+            unitCodeA: a.unitCode,
+            classA,
+            unitIdB: b.unitId,
+            unitCodeB: b.unitCode,
+            classB,
+            rule: 'separate',
+            requiredSeparationMm: separationMm,
+            actualSeparationMm: actualDistanceMm,
+          });
+        }
       }
     }
   }
@@ -1364,7 +1442,7 @@ export function validateUnitMove(
   candidate: Placement3D,
   others: Placement3D[],
   container: ContainerTypeSpec,
-  rule: LoadingRuleConfig,
+  rule: SmartPackLoadingRule,
   repack: RepackConfig,
   crossPalletSupport: boolean,
   strategyPolicy?: StrategyPolicySnapshot | null,
@@ -1409,14 +1487,20 @@ export function validateUnitMove(
   if (policyEval.orderMergeForbidden) {
     reasons.push('方案策略禁止跨订单拼柜');
   }
-  const hazmatMatrixConflicts = findHazmatMatrixConflicts(policyPlacements, rule.hazmatMatrix).filter(
+  const hazmatMatrixConflicts = findHazmatMatrixConflicts(policyPlacements, rule.hazmatMatrix, rule).filter(
     (c) => c.unitIdA === candidate.unitId || c.unitIdB === candidate.unitId,
   );
   for (const conflict of hazmatMatrixConflicts) {
     const otherCode = conflict.unitIdA === candidate.unitId ? conflict.unitCodeB : conflict.unitCodeA;
-    reasons.push(
-      `危规同柜矩阵禁止危险品类别 ${conflict.classA || '未标注'} 与 ${conflict.classB || '未标注'}（${otherCode}）同柜混装`,
-    );
+    if (conflict.rule === 'never') {
+      reasons.push(
+        `危规同柜矩阵禁止危险品类别 ${conflict.classA || '未标注'} 与 ${conflict.classB || '未标注'}（${otherCode}）同柜混装`,
+      );
+    } else {
+      reasons.push(
+        `危规同柜矩阵要求危险品类别 ${conflict.classA || '未标注'} 与 ${conflict.classB || '未标注'}（${otherCode}）隔离间距不小于 ${conflict.requiredSeparationMm} mm，实测 ${Math.round(conflict.actualSeparationMm ?? 0)} mm`,
+      );
+    }
   }
 
   if (candidate.posZMm > SUPPORT_FLOOR_TOL_MM) {
@@ -1522,7 +1606,7 @@ export function validateUnitMove(
 export function evaluateContainer(
   placements: Placement3D[],
   container: ContainerTypeSpec,
-  rule: LoadingRuleConfig,
+  rule: SmartPackLoadingRule,
   repack: RepackConfig,
   destRule?: OceanDestRule,
   allContainersAvgPct?: number,
@@ -1633,18 +1717,32 @@ export function evaluateContainer(
 
   // Hazmat matrix co-loading compatibility (shared hard validation rule)
   const hazmatMatrixConflicts = hasHazmat
-    ? findHazmatMatrixConflicts(placements, rule.hazmatMatrix)
+    ? findHazmatMatrixConflicts(placements, rule.hazmatMatrix, rule)
     : [];
-  const hazmatMatrixConflictText =
-    hazmatMatrixConflicts.length > 0
+  const neverMatrixConflicts = hazmatMatrixConflicts.filter((c) => c.rule === 'never');
+  const separateMatrixConflicts = hazmatMatrixConflicts.filter((c) => c.rule === 'separate');
+  const hazmatMatrixConflictText = [
+    neverMatrixConflicts.length > 0
       ? `危规矩阵禁止同柜：${Array.from(
           new Set(
-            hazmatMatrixConflicts.map((c) =>
+            neverMatrixConflicts.map((c) =>
               [c.classA || '未标注', c.classB || '未标注'].sort().join('+'),
             ),
           ),
         ).join('、')}`
-      : '';
+      : '',
+    separateMatrixConflicts.length > 0
+      ? `危规矩阵隔离间距不足：${Array.from(
+          new Set(
+            separateMatrixConflicts.map((c) =>
+              `${[c.classA || '未标注', c.classB || '未标注'].sort().join('+')}（要求 ≥ ${c.requiredSeparationMm} mm，实测 ${Math.round(c.actualSeparationMm ?? 0)} mm）`,
+            ),
+          ),
+        ).join('、')}`
+      : '',
+  ]
+    .filter(Boolean)
+    .join('；');
 
   // Hazmat door-zone check (only enforced when mixed with general cargo)
   const hasMixed = hasHazmat && placements.some((p) => !p.isHazmat);
@@ -1838,7 +1936,7 @@ export function evaluateContainer(
 export function packUnitsIntoSingleContainer(
   units: LoadingUnit[],
   container: ContainerTypeSpec,
-  rule: LoadingRuleConfig,
+  rule: SmartPackLoadingRule,
   repack: RepackConfig,
   opts: { samePartPriority?: boolean; crossPalletSupport: boolean; preferFlat?: boolean; heavyMiddle?: boolean },
 ): { placements: Placement3D[]; unplaced: LoadingUnit[] } {
@@ -1888,6 +1986,17 @@ export function packUnitsIntoSingleContainer(
       if (p.posZMm + p.sizeZMm < effH) zSet.add(p.posZMm + p.sizeZMm);
       xSet.add(p.posXMm);
       ySet.add(p.posYMm);
+      // Hazmat `separate` pairs need anchors exactly at the required clearance,
+      // mirroring `rules/placement.ts` so the packer can place them without violating validation.
+      if (
+        u.isHazmat &&
+        p.isHazmat &&
+        resolveHazmatMatrixRule(rule.hazmatMatrix, u.hazmatClass, p.hazmatClass) === 'separate'
+      ) {
+        const separationMm = resolveHazmatSeparationMm(rule);
+        if (p.posXMm + p.sizeXMm + separationMm < effLen) xSet.add(p.posXMm + p.sizeXMm + separationMm);
+        if (p.posYMm + p.sizeYMm + separationMm < effW) ySet.add(p.posYMm + p.sizeYMm + separationMm);
+      }
     }
 
     const xs = Array.from(xSet).sort((a, b) => (hasMixedCargo && u.isHazmat ? b - a : a - b));
@@ -2137,7 +2246,7 @@ export function solveBatch3Candidates(params: {
   units: LoadingUnit[];
   containers: ContainerTypeSpec[];
   strategy: LoadingStrategy;
-  rule: LoadingRuleConfig;
+  rule: SmartPackLoadingRule;
   repack: RepackConfig;
   destRules: OceanDestRule[];
 }): LoadingPlanCandidate[] {
@@ -2504,7 +2613,7 @@ export function solveBatch3Candidates(params: {
 export function repackSingleContainer(
   units: LoadingUnit[],
   containerSpec: ContainerTypeSpec,
-  rule: LoadingRuleConfig,
+  rule: SmartPackLoadingRule,
   repack: RepackConfig,
   crossPalletSupport: boolean,
   destRule?: OceanDestRule,
