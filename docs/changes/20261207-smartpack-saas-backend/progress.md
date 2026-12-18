@@ -650,3 +650,10 @@
 - **真实门禁验证**：独立只读审查完成（基准 `d3629e0...HEAD`） · Commit：`c6ec34a`
 - **踩坑 / 新约束**：状态已切换为 `human_gate`，等待人工决定合入或用 `prompts/06-long-run-handoff.md` Prompt B 拆 Fix Slice。
 - **下一棒入口**：查看 `review-12.md`
+
+### [2026-12-18 23:10] 棒次 #91｜阶段：fix｜切片：P1-1
+- **结果**：`completed`
+- **本棒完成与改动文件**：记录 owner 于 2026-12-18 的决定「拆 Fix Slice 继续」（按 `prompts/06-long-run-handoff.md` Prompt B），把 `docs/changes/20261207-smartpack-saas-backend/state.json` 的 `phase` 由 `human_gate` 推进为 `fix`、将 `R11-P1.humanGateApproved` 置为 `true` 并写入拍板说明 `humanGateDecision`，`blockedReason` 保持 `null`、`reviewRound` 保持 `12`；`tasks.md` 未改动。
+- **真实门禁验证**：`npm run typecheck` 通过（退出码 0；本次仅改状态文档，未触碰业务代码） · Commit：`pending-commit`
+- **踩坑 / 新约束**：无
+- **下一棒入口**：`P1-1`（工作台 i18n）；`P1-1`~`P1-4` 与实库/容器门禁将由 Orca 侧 Task 依次执行。
