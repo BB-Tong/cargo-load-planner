@@ -218,6 +218,13 @@ export function qualifyContainerJobOutput(params: {
   oceanRules?: OceanDestRule[];
   orders?: Array<Pick<KdOrder, 'id' | 'destCountry' | 'shippingLine'>>;
   fallbackDestCountry?: string;
+  /**
+   * R8-P0-3: authoritative participating pallet scope for an unselected candidate,
+   * recovered from the persisted participation scope or verifiable historical solve
+   * records. When supplied, completeness is measured against this scope instead of
+   * deriving the set only from the plan's stored layout records.
+   */
+  participationUnitIds?: string[];
 }): void {
   const voidedPlacementIds = new Set(
     params.containers
@@ -231,11 +238,17 @@ export function qualifyContainerJobOutput(params: {
   const eligibleStoredUnplaced = params.operationalSelected
     ? params.planUnplacedUnitIds.filter((id) => !voidedPlacementIds.has(id))
     : params.planUnplacedUnitIds;
+  const candidateScopeUnitIds =
+    !params.operationalSelected && params.participationUnitIds
+      ? params.participationUnitIds
+      : null;
   const planUnitIds = Array.from(
     new Set(
       params.operationalSelected
         ? [...effectivePlacementIds, ...eligibleStoredUnplaced]
-        : [...allPlacementIds, ...eligibleStoredUnplaced],
+        : candidateScopeUnitIds
+          ? [...candidateScopeUnitIds, ...eligibleStoredUnplaced]
+          : [...allPlacementIds, ...eligibleStoredUnplaced],
     ),
   );
 

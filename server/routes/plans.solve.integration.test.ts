@@ -1663,6 +1663,215 @@ describe.skipIf(!hasLivePg)(
       }
     }, 60_000);
 
+    it('recovers legacy candidates from historical solve records and blocks unrecoverable scope until re-solve (R8-P0-3)', async () => {
+      await resetOrderState(orderIds);
+      const suffix = crypto.randomBytes(3).toString('hex');
+      const addedUnitIds: string[] = [];
+      const app = await buildApp({
+        env,
+        pool: appPool,
+        logger: false,
+        packingRunner: createWorkerPackingRunner(),
+      });
+      const headers = { authorization: `Bearer ${plannerToken}` };
+      const stripPlanParticipationScope = async (planId: string) => {
+        await withTenantTx(appPool, orgId, async (client) => {
+          await client.query(
+            `UPDATE loading_plans
+             SET strategy_snapshot_json = strategy_snapshot_json - 'participationScope'
+             WHERE id = $1 AND organization_id = $2`,
+            [planId, orgId],
+          );
+        });
+      };
+      const stripTaskParticipationScope = async (planId: string) => {
+        await withTenantTx(appPool, orgId, async (client) => {
+          await client.query(
+            `UPDATE solve_tasks
+             SET strategy_json = strategy_json - 'participationScope'
+             WHERE organization_id = $1
+               AND task_no = (
+                 SELECT task_no FROM loading_plans WHERE id = $2 AND organization_id = $1
+               )`,
+            [orgId, planId],
+          );
+        });
+      };
+      try {
+        // Legacy full-batch candidate: scope missing from both the plan snapshot and the
+        // historical solve task. A pallet added after the solve must make selection and
+        // formal export stale instead of being silently ignored.
+        const fullSolve = await app.inject({
+          method: 'POST',
+          url: '/api/v1/plans/solve',
+          headers,
+          payload: { orderIds: [orderIds[0]], strategy: DEFAULT_STRATEGY },
+        });
+        expect(fullSolve.statusCode).toBe(201);
+        const fullPlans = fullSolve.json().plans as LoadingPlanCandidate[];
+        const fullCandidate =
+          fullPlans.find((p) => p.unplacedCount === 0 && p.containers[0]?.placements.length) ??
+          fullPlans.find((p) => p.containers[0]?.placements.length)!;
+        expect(fullCandidate).toBeDefined();
+        const fullCtn = fullCandidate.containers[0];
+        await stripPlanParticipationScope(fullCandidate.id);
+        await stripTaskParticipationScope(fullCandidate.id);
+        addedUnitIds.push(
+          await addPalletViaApi(app, headers, orderIds[0], `PLT-LEGACY-FULL-${suffix}`),
+        );
+
+        const fullSelect = await app.inject({
+          method: 'POST',
+          url: `/api/v1/plans/${encodeURIComponent(fullCandidate.id)}/select`,
+          headers,
+          payload: { expectedVersion: fullCandidate.version },
+        });
+        expect(fullSelect.statusCode).toBe(409);
+        expect(fullSelect.json().error.code).toBe('STALE_PLAN_INPUTS');
+
+        const fullCsv = await app.inject({
+          method: 'GET',
+          url: `/api/v1/plans/${encodeURIComponent(fullCandidate.id)}/containers/${encodeURIComponent(fullCtn.id)}/steps.csv`,
+          headers,
+        });
+        expect(fullCsv.statusCode).toBe(409);
+        expect(fullCsv.json().error.code).toBe('STALE_PLAN_INPUTS');
+
+        const fullQual = await app.inject({
+          method: 'GET',
+          url: `/api/v1/plans/${encodeURIComponent(fullCandidate.id)}/containers/${encodeURIComponent(
+            fullCtn.id,
+          )}/job-output-qualification?version=${fullCandidate.version ?? 1}`,
+          headers,
+        });
+        expect(fullQual.statusCode).toBe(200);
+        expect(fullQual.json().eligibility.eligible).toBe(false);
+        expect(fullQual.json().eligibility.blockers[0].code).toBe('STALE_PLAN_INPUTS');
+
+        await deleteAddedUnits(addedUnitIds);
+        addedUnitIds.length = 0;
+        await resetOrderState(orderIds);
+
+        // Legacy explicit scope: a pallet that already existed before the solve and was
+        // intentionally omitted proves the explicit selection. A pallet added later outside
+        // that scope must not invalidate selection or export.
+        addedUnitIds.push(
+          await addPalletViaApi(app, headers, orderIds[0], `PLT-LEGACY-PRE-${suffix}`),
+        );
+        const selectedUnitId = await withTenantTx(appPool, orgId, async (client) => {
+          const res = await client.query<{ id: string }>(
+            `SELECT id FROM loading_units
+             WHERE organization_id = $1 AND order_id = $2
+             ORDER BY created_at ASC, id ASC LIMIT 1`,
+            [orgId, orderIds[0]],
+          );
+          return res.rows[0].id;
+        });
+        const explicitSolve = await app.inject({
+          method: 'POST',
+          url: '/api/v1/plans/solve',
+          headers,
+          payload: {
+            orderIds: [orderIds[0]],
+            unitIds: [selectedUnitId],
+            strategy: DEFAULT_STRATEGY,
+          },
+        });
+        expect(explicitSolve.statusCode).toBe(201);
+        const explicitPlans = explicitSolve.json().plans as LoadingPlanCandidate[];
+        const explicitCandidate =
+          explicitPlans.find((p) => p.unplacedCount === 0 && p.containers[0]?.placements.length) ??
+          explicitPlans.find((p) => p.containers[0]?.placements.length)!;
+        expect(explicitCandidate).toBeDefined();
+        const explicitCtn = explicitCandidate.containers[0];
+        await stripPlanParticipationScope(explicitCandidate.id);
+        await stripTaskParticipationScope(explicitCandidate.id);
+        addedUnitIds.push(
+          await addPalletViaApi(app, headers, orderIds[0], `PLT-LEGACY-EXPL-${suffix}`),
+        );
+
+        const explicitCsv = await app.inject({
+          method: 'GET',
+          url: `/api/v1/plans/${encodeURIComponent(explicitCandidate.id)}/containers/${encodeURIComponent(explicitCtn.id)}/steps.csv`,
+          headers,
+        });
+        expect(explicitCsv.statusCode).toBe(200);
+
+        const explicitSelect = await app.inject({
+          method: 'POST',
+          url: `/api/v1/plans/${encodeURIComponent(explicitCandidate.id)}/select`,
+          headers,
+          payload: { expectedVersion: explicitCandidate.version },
+        });
+        expect(explicitSelect.statusCode).toBe(200);
+        expect(explicitSelect.json().plan.planStatus).toBe('SELECTED');
+
+        await deleteAddedUnits(addedUnitIds);
+        addedUnitIds.length = 0;
+        await resetOrderState(orderIds);
+
+        // A scope-less candidate with no verifiable historical solve record must be
+        // blocked from both selection and formal export until it is re-solved.
+        const unrSolve = await app.inject({
+          method: 'POST',
+          url: '/api/v1/plans/solve',
+          headers,
+          payload: { orderIds: [orderIds[0]], strategy: DEFAULT_STRATEGY },
+        });
+        expect(unrSolve.statusCode).toBe(201);
+        const unrPlans = unrSolve.json().plans as LoadingPlanCandidate[];
+        const unrCandidate =
+          unrPlans.find((p) => p.unplacedCount === 0 && p.containers[0]?.placements.length) ??
+          unrPlans.find((p) => p.containers[0]?.placements.length)!;
+        expect(unrCandidate).toBeDefined();
+        const unrCtn = unrCandidate.containers[0];
+        await stripPlanParticipationScope(unrCandidate.id);
+        await withTenantTx(appPool, orgId, async (client) => {
+          await client.query(
+            `DELETE FROM solve_tasks
+             WHERE organization_id = $1
+               AND task_no = (
+                 SELECT task_no FROM loading_plans WHERE id = $2 AND organization_id = $1
+               )`,
+            [orgId, unrCandidate.id],
+          );
+        });
+
+        const unrSelect = await app.inject({
+          method: 'POST',
+          url: `/api/v1/plans/${encodeURIComponent(unrCandidate.id)}/select`,
+          headers,
+          payload: { expectedVersion: unrCandidate.version },
+        });
+        expect(unrSelect.statusCode).toBe(409);
+        expect(unrSelect.json().error.code).toBe('STALE_PLAN_INPUTS');
+        expect(unrSelect.json().error.details?.reason).toBe('PARTICIPATION_SCOPE_UNRECOVERABLE');
+
+        const unrCsv = await app.inject({
+          method: 'GET',
+          url: `/api/v1/plans/${encodeURIComponent(unrCandidate.id)}/containers/${encodeURIComponent(unrCtn.id)}/steps.csv`,
+          headers,
+        });
+        expect(unrCsv.statusCode).toBe(409);
+        expect(unrCsv.json().error.code).toBe('STALE_PLAN_INPUTS');
+
+        const unrQual = await app.inject({
+          method: 'GET',
+          url: `/api/v1/plans/${encodeURIComponent(unrCandidate.id)}/containers/${encodeURIComponent(
+            unrCtn.id,
+          )}/job-output-qualification?version=${unrCandidate.version ?? 1}`,
+          headers,
+        });
+        expect(unrQual.statusCode).toBe(200);
+        expect(unrQual.json().eligibility.eligible).toBe(false);
+        expect(unrQual.json().eligibility.blockers[0].code).toBe('STALE_PLAN_INPUTS');
+      } finally {
+        await app.close();
+        await deleteAddedUnits(addedUnitIds);
+        await resetOrderState(orderIds);
+      }
+    }, 60_000);
+
     it('rejects repack-container commit when a pallet weight changes during worker execution (R7-P0-5)', async () => {
       await resetOrderState(orderIds);
       const realRunner = createWorkerPackingRunner();

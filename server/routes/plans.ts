@@ -415,13 +415,153 @@ function readParticipationScope(strategySnapshot: unknown): PlanParticipationSco
   return { mode: candidate.mode, unitIds: Array.from(new Set(candidate.unitIds)) };
 }
 
-function assertParticipationScopeFresh(
+type ParticipationScopeResolution =
+  | { status: 'resolved'; scope: PlanParticipationScope; source: 'stored' | 'recovered' }
+  | { status: 'unrecoverable'; reason: string };
+
+function deriveRecordedPlanUnitIds(plan: PlanRow): string[] {
+  return Array.from(
+    new Set([
+      ...plan.containers_json.flatMap((c) => c.placements.map((p) => p.unitId)),
+      ...plan.unplaced_unit_ids,
+    ]),
+  );
+}
+
+async function loadVerifiedSolveTaskRecord(
+  client: DbClient,
+  organizationId: string,
+  plan: PlanRow,
+): Promise<{ strategyJson: unknown; startedAt: Date; finishedAt: Date | null } | null> {
+  if (!plan.task_no) return null;
+  const res = await client.query<{
+    strategy_json: unknown;
+    order_ids: string[];
+    brand_code: string;
+    status: string;
+    started_at: Date | string;
+    finished_at: Date | string | null;
+  }>(
+    `SELECT strategy_json, order_ids, brand_code, status, started_at, finished_at
+     FROM solve_tasks
+     WHERE organization_id = $1 AND task_no = $2
+     ORDER BY started_at DESC
+     LIMIT 1`,
+    [organizationId, plan.task_no],
+  );
+  const row = res.rows[0];
+  if (!row || row.status !== 'COMPLETED') return null;
+  if (row.brand_code !== plan.brand_code) return null;
+  if (!sameIds(Array.from(new Set(row.order_ids ?? [])), new Set(plan.order_ids))) return null;
+  const startedAt = new Date(row.started_at);
+  if (Number.isNaN(startedAt.getTime())) return null;
+  const finishedAt = row.finished_at ? new Date(row.finished_at) : null;
+  if (row.finished_at && Number.isNaN(finishedAt!.getTime())) return null;
+  return { strategyJson: row.strategy_json, startedAt, finishedAt };
+}
+
+/**
+ * R8-P0-3: candidates persisted before `participationScope` existed must not skip the
+ * pallet-scope freshness check. Recover the scope from verifiable historical solve
+ * records: first the scope stored with the historical solve task itself, then (for
+ * older task rows) the recorded layout set cross-checked against current pallet rows
+ * by creation time relative to the solve task. If no verifiable evidence exists the
+ * candidate cannot be qualified and must be re-solved.
+ */
+async function resolvePlanParticipationScope(
+  client: DbClient,
+  organizationId: string,
   plan: PlanRow,
   units: LoadingUnit[],
+): Promise<ParticipationScopeResolution> {
+  const stored = readParticipationScope(plan.strategy_snapshot_json);
+  if (stored) return { status: 'resolved', scope: stored, source: 'stored' };
+
+  const task = await loadVerifiedSolveTaskRecord(client, organizationId, plan);
+  if (!task) {
+    return { status: 'unrecoverable', reason: 'SOLVE_TASK_RECORD_MISSING' };
+  }
+
+  // Preferred historical record: the scope captured with the solve request itself.
+  const recordedTaskScope = readParticipationScope(task.strategyJson);
+  if (recordedTaskScope) {
+    return { status: 'resolved', scope: recordedTaskScope, source: 'recovered' };
+  }
+
+  const recordedIds = deriveRecordedPlanUnitIds(plan);
+  if (recordedIds.length === 0) {
+    return { status: 'unrecoverable', reason: 'RECORDED_UNITS_MISSING' };
+  }
+  const recordedSet = new Set(recordedIds);
+  const addedUnits = units.filter((unit) => !recordedSet.has(unit.id));
+  if (addedUnits.length === 0) {
+    // Nothing outside the recorded set exists now; either mode is fresh as-is.
+    return {
+      status: 'resolved',
+      scope: { mode: 'FULL_ORDER', unitIds: recordedIds },
+      source: 'recovered',
+    };
+  }
+  if (!task.finishedAt) {
+    return { status: 'unrecoverable', reason: 'SOLVE_TASK_TIME_UNKNOWN' };
+  }
+  const createdRes = await client.query<{ id: string; created_at: Date | string }>(
+    `SELECT id, created_at FROM loading_units
+     WHERE organization_id = $1 AND id = ANY($2::text[])`,
+    [organizationId, addedUnits.map((unit) => unit.id)],
+  );
+  const createdAtById = new Map(
+    createdRes.rows.map((row) => [row.id, new Date(row.created_at).getTime()]),
+  );
+  if (addedUnits.some((unit) => !Number.isFinite(createdAtById.get(unit.id)))) {
+    return { status: 'unrecoverable', reason: 'UNIT_CREATION_TIME_MISSING' };
+  }
+  const startedAtMs = task.startedAt.getTime();
+  const finishedAtMs = task.finishedAt.getTime();
+  let skippedBeforeSolve = false;
+  let createdDuringSolve = false;
+  for (const unit of addedUnits) {
+    const createdMs = createdAtById.get(unit.id)!;
+    if (createdMs <= startedAtMs) {
+      skippedBeforeSolve = true;
+    } else if (createdMs <= finishedAtMs) {
+      createdDuringSolve = true;
+    }
+  }
+  // A current pallet that existed before the solve and was omitted proves explicit selection.
+  if (skippedBeforeSolve) {
+    return {
+      status: 'resolved',
+      scope: { mode: 'EXPLICIT', unitIds: recordedIds },
+      source: 'recovered',
+    };
+  }
+  if (createdDuringSolve) {
+    return { status: 'unrecoverable', reason: 'UNIT_CREATION_DURING_SOLVE' };
+  }
+  // Every unit outside the recorded set appeared after the solve finished: the recorded
+  // set was the full order scope at solve time, so later additions make it stale.
+  return {
+    status: 'resolved',
+    scope: { mode: 'FULL_ORDER', unitIds: recordedIds },
+    source: 'recovered',
+  };
+}
+
+function assertParticipationScopeFresh(
+  resolution: ParticipationScopeResolution,
+  units: LoadingUnit[],
   stage: '选定' | '导出作业步骤表',
-): void {
-  const scope = readParticipationScope(plan.strategy_snapshot_json);
-  if (!scope) return;
+): PlanParticipationScope {
+  if (resolution.status === 'unrecoverable') {
+    throw new AppHttpError(
+      409,
+      'STALE_PLAN_INPUTS',
+      `方案输入已过期：缺少参与范围记录且无法从历史算柜记录恢复（${resolution.reason}），请重新算柜后再${stage}`,
+      { reason: 'PARTICIPATION_SCOPE_UNRECOVERABLE', cause: resolution.reason },
+    );
+  }
+  const scope = resolution.scope;
   const currentById = new Map(units.map((unit) => [unit.id, unit]));
   const scopedIds = new Set(scope.unitIds);
   const missingUnitIds = scope.unitIds.filter((id) => !currentById.has(id));
@@ -434,7 +574,7 @@ function assertParticipationScopeFresh(
         { mode: scope.mode, missingUnitIds },
       );
     }
-    return;
+    return scope;
   }
   const addedUnits = units.filter((unit) => !scopedIds.has(unit.id));
   if (missingUnitIds.length > 0 || addedUnits.length > 0) {
@@ -450,6 +590,7 @@ function assertParticipationScopeFresh(
       },
     );
   }
+  return scope;
 }
 
 type MasterContext = Awaited<ReturnType<typeof loadMasterContext>>;
@@ -602,6 +743,7 @@ function assertCandidateInputsFresh(params: {
   units: LoadingUnit[];
   master: Pick<MasterContext, 'containerSpecs' | 'oceanRules' | 'loadingRule' | 'repackConfig'>;
   orders: KdOrder[];
+  participationScope: ParticipationScopeResolution;
 }): void {
   const unitById = new Map(params.units.map((unit) => [unit.id, unit]));
   const effectiveContainers = params.plan.containers_json.filter((c) => c.status !== 'VOIDED');
@@ -668,9 +810,10 @@ function assertCandidateInputsFresh(params: {
     }
   }
 
-  // R7-P0-2: full-batch candidates must still cover the complete current pallet set
-  // of their orders. A pallet added after the solve makes the stored layout stale.
-  assertParticipationScopeFresh(params.plan, params.units, '导出作业步骤表');
+  // R7-P0-2 / R8-P0-3: full-batch candidates must still cover the complete current
+  // pallet set of their orders. Legacy candidates without a stored scope recover it
+  // from verifiable historical solve records or require a re-solve.
+  assertParticipationScopeFresh(params.participationScope, params.units, '导出作业步骤表');
 
   // R6-P0-1: consume the same pure qualification used by browser print / local step-card
   // output. It re-evaluates each effective container with current master inputs and flags
@@ -882,6 +1025,12 @@ async function evaluateContainerJobOutput(params: {
       loadOrdersForPlan(client, auth.organizationId, plan.order_ids),
       loadUnitsForOrders(client, auth.organizationId, plan.order_ids),
     ]);
+    // R8-P0-3: resolve (or recover from historical solve records) the participating
+    // pallet scope before export qualification so completeness cannot be inferred only
+    // from the plan's own stored layout records.
+    const participationScopeResolution = operationalSelected
+      ? null
+      : await resolvePlanParticipationScope(client, auth.organizationId, plan, planUnits);
     // R5-P0-2: per-pallet physical validation and participating-pallet completeness.
     // Run before the candidate freshness guard so a dangling pallet or unplaced unit
     // keeps its dedicated physical/unplaced error code.
@@ -899,16 +1048,21 @@ async function evaluateContainerJobOutput(params: {
       oceanRules: frozenSnapshot ? frozenSnapshot.oceanRules : master.oceanRules,
       orders: frozenSnapshot ? frozenSnapshot.orders : planOrders,
       fallbackDestCountry: plan.dest_country,
+      ...(participationScopeResolution?.status === 'resolved' &&
+      participationScopeResolution.source === 'recovered'
+        ? { participationUnitIds: participationScopeResolution.scope.unitIds }
+        : {}),
     });
     // R5-P0-4 / R6-P0-1: unselected candidates whose pallet rows or route/rule inputs
     // changed after the snapshot was produced must not emit construction instructions.
     // A selected / operational partially-voided plan keeps operating from its snapshot.
-    if (!operationalSelected) {
+    if (!operationalSelected && participationScopeResolution) {
       assertCandidateInputsFresh({
         plan,
         units: planUnits,
         master,
         orders: planOrders,
+        participationScope: participationScopeResolution,
       });
     }
     eligibility.eligible = true;
@@ -1403,19 +1557,21 @@ export function registerPlanRoutes(
         );
       }
 
+      const participationScope: PlanParticipationScope = {
+        mode: hasExplicitUnitScope ? 'EXPLICIT' : 'FULL_ORDER',
+        unitIds: Array.from(new Set(targetUnits.map((unit) => unit.id))).sort(),
+      };
+
+      // R8-P0-3: persist the participation scope with the historical solve task record
+      // as well as the candidate snapshot so a missing snapshot scope can be recovered.
       const taskId = await startExclusiveSolveTask(client, {
         auth,
         orderIds: uniqueOrderIds,
         brandCode: batchBrand,
         taskNo,
-        strategy: body.strategy,
+        strategy: attachParticipationScope(body.strategy, participationScope),
         solveTimeoutSec: master.thresholds.solve_timeout_sec,
       });
-
-      const participationScope: PlanParticipationScope = {
-        mode: hasExplicitUnitScope ? 'EXPLICIT' : 'FULL_ORDER',
-        unitIds: Array.from(new Set(targetUnits.map((unit) => unit.id))).sort(),
-      };
 
       return {
         taskId,
@@ -2434,10 +2590,25 @@ export function registerPlanRoutes(
         }
         await assertOrdersNotSelected(client, auth.organizationId, orders, plan.id);
         const units = await loadUnitsForOrders(client, auth.organizationId, plan.order_ids);
-        // R7-P0-2: re-check the persisted participation scope under the order locks so a
-        // full-batch candidate can never be selected after a pallet was added/removed.
-        assertParticipationScopeFresh(plan, units, '选定');
-        const planUnitIds = resolvePlanUnitIds(plan, units);
+        // R7-P0-2 / R8-P0-3: re-check the persisted or historically recovered participation
+        // scope under the order locks so a full-batch candidate can never be selected after
+        // a pallet was added/removed, and legacy scope-less candidates are recovered or blocked.
+        const participationResolution = await resolvePlanParticipationScope(
+          client,
+          auth.organizationId,
+          plan,
+          units,
+        );
+        const participationScope = assertParticipationScopeFresh(
+          participationResolution,
+          units,
+          '选定',
+        );
+        const planUnitIds =
+          participationResolution.status === 'resolved' &&
+          participationResolution.source === 'recovered'
+            ? participationScope.unitIds
+            : resolvePlanUnitIds(plan, units);
         const participatingIds = new Set(planUnitIds);
         assertOrderParticipation(plan.order_ids, units.filter((u) => participatingIds.has(u.id)));
         const master = await loadMasterContext(client, auth.organizationId);

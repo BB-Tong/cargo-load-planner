@@ -148,9 +148,12 @@ function createPlansTestPool(users: MockUser[]) {
   const solveTasks: Array<{
     id: string;
     task_no: string;
+    brand_code?: string;
     order_ids: string[];
     status: string;
+    strategy_json?: unknown;
     started_at: Date;
+    finished_at?: Date;
     error_message?: string;
   }> = [];
   const plans: Array<Record<string, unknown>> = [];
@@ -263,6 +266,16 @@ function createPlansTestPool(users: MockUser[]) {
       const rows = units.filter((u) => ids.includes(u.order_id));
       return { rows: rows as unknown as T[], rowCount: rows.length };
     }
+    if (q.startsWith('SELECT id, created_at FROM loading_units WHERE organization_id = $1 AND id = ANY($2::text[])')) {
+      const ids = values[1] as string[];
+      const rows = units
+        .filter((u) => ids.includes(u.id))
+        .map((u) => ({
+          id: u.id,
+          created_at: (u as { created_at?: string }).created_at ?? new Date(0).toISOString(),
+        }));
+      return { rows: rows as unknown as T[], rowCount: rows.length };
+    }
     if (q.includes('FROM kd_order_items WHERE organization_id = $1 AND order_id = ANY($2::text[])')) {
       const ids = values[1] as string[];
       const rows = items.filter((i) => ids.includes(i.order_id));
@@ -274,6 +287,24 @@ function createPlansTestPool(users: MockUser[]) {
         (t) => t.status === 'RUNNING' && t.order_ids.some((id) => targetOrderIds.includes(id)),
       );
       return { rows: running as unknown as T[], rowCount: running.length };
+    }
+    if (q.startsWith('SELECT strategy_json, order_ids, brand_code, status, started_at, finished_at FROM solve_tasks')) {
+      const task = solveTasks
+        .filter((t) => t.task_no === String(values[1]))
+        .sort((a, b) => b.started_at.getTime() - a.started_at.getTime())[0];
+      const rows = task
+        ? [
+            {
+              strategy_json: task.strategy_json ?? {},
+              order_ids: task.order_ids,
+              brand_code: task.brand_code ?? '',
+              status: task.status,
+              started_at: task.started_at,
+              finished_at: task.finished_at ?? null,
+            },
+          ]
+        : [];
+      return { rows: rows as unknown as T[], rowCount: rows.length };
     }
     if (q.startsWith("UPDATE solve_tasks SET status = 'FAILED'")) {
       const targetOrderIds = values[1] as string[];
@@ -298,8 +329,10 @@ function createPlansTestPool(users: MockUser[]) {
       solveTasks.push({
         id,
         task_no: String(values[1]),
+        brand_code: String(values[2]),
         order_ids: values[3] as string[],
         status: 'RUNNING',
+        strategy_json: JSON.parse(String(values[4])),
         started_at: new Date(),
       });
       return { rows: [{ id }] as unknown as T[], rowCount: 1 };
@@ -314,11 +347,16 @@ function createPlansTestPool(users: MockUser[]) {
       }
       const prevStatus = t.status;
       const prevErr = t.error_message;
+      const prevFinishedAt = t.finished_at;
       rollbackStack.push(() => {
         t.status = prevStatus;
         t.error_message = prevErr;
+        t.finished_at = prevFinishedAt;
       });
       t.status = q.includes("status = 'COMPLETED'") ? 'COMPLETED' : String(values[0]);
+      if (q.includes("status = 'COMPLETED'")) {
+        t.finished_at = new Date();
+      }
       if (!q.includes("status = 'COMPLETED'") && typeof values[1] === 'string') {
         t.error_message = values[1];
       }
