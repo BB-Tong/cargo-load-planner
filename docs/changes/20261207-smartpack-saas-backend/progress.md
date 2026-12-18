@@ -664,3 +664,10 @@
 - **真实门禁验证**：`npm run typecheck`（退出码 0）&& `npm test`（退出码 0，48 passed / 6 skipped，554 tests passed / 39 skipped）&& `npm run build`（退出码 0）&& `npm run build:server`（退出码 0）通过 · Commit：`pending-commit`
 - **踩坑 / 新约束**：无
 - **下一棒入口**：`P1-2`
+
+### [2026-12-18 23:33] 棒次 #93｜阶段：fix｜切片：P1-2
+- **结果**：`completed`
+- **本棒完成与改动文件**：`server/routes/plans.ts` 仅在柜状态真实变化（新作废至少一柜或释放托盘）时递增版本并写入 VOID 版本，重复逐柜作废已作废柜时幂等返回且不写版本/ESB/审计，混合新旧作废柜的版本摘要与日志只计新作废柜数；`appendPlanVersionAndTrim` 的裁剪 SQL 增加 `change_type <> 'SELECT'` 保护 SELECT 快照。`server/routes/plans.test.ts` 补齐 Mock DB 裁剪语义并新增 P1-2 路由层用例，覆盖重复作废同一柜、混合新旧作废柜、最后一柜作废、低保留上限（`max_plan_versions = 1`）保护 SELECT 四种场景。
+- **真实门禁验证**：`npm run typecheck`（退出码 0）&& `npm test`（退出码 0，48 passed / 6 skipped，555 passed / 39 skipped）&& `npm run build`（退出码 0）&& `npm run build:server`（退出码 0）通过 · Commit：`pending-commit`
+- **踩坑 / 新约束**：本机无 PostgreSQL/Docker 且未设置 `TEST_DATABASE_ADMIN_URL` / `TEST_DATABASE_URL`（`which psql pg_ctl initdb postgres docker` 无输出），`plans.occupancy.integration.test.ts` 实库套件本次未运行、未扩展；按任务 fallback 先写 `plans.test.ts` 路由层用例，低保留上限的 SELECT 保护由 Mock 按 SQL 语义模拟验证，实库仍未覆盖。
+- **下一棒入口**：`P1-3`；实库/容器门禁待有 PG 环境补跑，并可为 `plans.occupancy.integration.test.ts` 补同四场景实库断言。

@@ -1411,9 +1411,12 @@ async function appendPlanVersionAndTrim(
     ],
   );
 
+  // P1-2: SELECT snapshots are frozen selection evidence and must survive retention
+  // trimming; only non-SELECT versions are eligible for the oldest-first cleanup.
   await client.query(
     `DELETE FROM loading_plan_versions
      WHERE plan_id = $1 AND organization_id = $2
+       AND change_type <> 'SELECT'
        AND version_no NOT IN (
          SELECT version_no FROM loading_plan_versions
          WHERE plan_id = $1 AND organization_id = $2
@@ -3324,14 +3327,21 @@ export function registerPlanRoutes(
           );
         }
 
+        const newlyVoidedContainerIds: string[] = [];
         const releasedUnitIds: string[] = [];
         const nextContainers = plan.containers_json.map((c) => {
-          if (!voidSet.has(c.id)) return c;
-          if (c.status !== 'VOIDED') {
-            for (const p of c.placements) releasedUnitIds.push(p.unitId);
-          }
+          if (!voidSet.has(c.id) || c.status === 'VOIDED') return c;
+          newlyVoidedContainerIds.push(c.id);
+          for (const p of c.placements) releasedUnitIds.push(p.unitId);
           return { ...c, status: 'VOIDED' as const };
         });
+
+        // P1-2: repeated voiding of already-VOIDED containers changes no container
+        // state and releases no pallet, so it must not consume version quota, insert
+        // a VOID snapshot, or write outbound/audit records.
+        if (newlyVoidedContainerIds.length === 0 && releasedUnitIds.length === 0) {
+          return mapPlanRow(plan);
+        }
 
         const allVoided = nextContainers.every((c) => c.status === 'VOIDED');
         const nextStatus: PlanStatus = allVoided ? 'VOIDED' : 'PARTIAL_VOID';
@@ -3396,7 +3406,7 @@ export function registerPlanRoutes(
           plan,
           nextVersionNo,
           changeType: 'VOID',
-          changeSummary: `部分作废 ${body.containerIds.length} 个集装箱并释放 ${releasedUnitIds.length} 托`,
+          changeSummary: `部分作废 ${newlyVoidedContainerIds.length} 个集装箱并释放 ${releasedUnitIds.length} 托`,
           containers: nextContainers,
           metrics,
           maxVersions: master.thresholds.max_plan_versions,
@@ -3412,7 +3422,7 @@ export function registerPlanRoutes(
             plan.brand_code,
             `ESB-PVOID-${Date.now().toString().slice(-6)}`,
             plan.plan_no,
-            `方案 ${plan.plan_no} 作废 ${body.containerIds.length} 个集装箱`,
+            `方案 ${plan.plan_no} 作废 ${newlyVoidedContainerIds.length} 个集装箱`,
           ],
         );
 
@@ -3423,7 +3433,7 @@ export function registerPlanRoutes(
           action: 'VOID_CONTAINERS',
           resourceType: 'LOADING_PLAN',
           resourceId: plan.id,
-          summary: `方案 ${plan.plan_no} 作废 ${body.containerIds.length} 柜`,
+          summary: `方案 ${plan.plan_no} 作废 ${newlyVoidedContainerIds.length} 柜`,
         });
 
         return mapPlanRow(updRes.rows[0]);

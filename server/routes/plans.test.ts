@@ -659,7 +659,26 @@ function createPlansTestPool(users: MockUser[]) {
       return { rows: [row] as T[], rowCount: 1 };
     }
     if (q.startsWith('DELETE FROM loading_plan_versions')) {
-      return { rows: [], rowCount: 0 };
+      const planId = String(values[0]);
+      const maxVersions = Math.max(0, Number(values[2]));
+      const protectsSelect = q.includes("change_type <> 'SELECT'");
+      const newestVersionNos = new Set(
+        versions
+          .filter((v) => v.plan_id === planId)
+          .sort((a, b) => Number(b.version_no) - Number(a.version_no))
+          .slice(0, maxVersions)
+          .map((v) => v.version_no),
+      );
+      let removed = 0;
+      for (let i = versions.length - 1; i >= 0; i -= 1) {
+        const v = versions[i];
+        if (v.plan_id !== planId) continue;
+        if (newestVersionNos.has(v.version_no)) continue;
+        if (protectsSelect && v.change_type === 'SELECT') continue;
+        versions.splice(i, 1);
+        removed += 1;
+      }
+      return { rows: [], rowCount: removed };
     }
     if (q.includes('FROM loading_plan_versions WHERE plan_id = $1 AND organization_id = $2 AND version_no = $3')) {
       const rows = versions.filter((v) => v.plan_id === values[0] && v.version_no === values[2]);
@@ -3357,6 +3376,229 @@ describe('plans solver worker, 3D revalidation, versioning, rollback & RBAC', ()
       await app.close();
     }
   }, 20_000);
+
+  it('skips VOID versions for repeated void-containers and protects SELECT snapshots from version trimming (P1-2)', async () => {
+    const env = loadEnv({ NODE_ENV: 'test' });
+    const { pool, units, thresholds, readyOrder } = createPlansTestPool(users);
+    const runner: PackingRunner = createWorkerPackingRunner();
+    const app = await buildApp({ env, pool, logger: false, packingRunner: runner });
+
+    try {
+      const plannerToken = await signAccessToken(
+        { sub: plannerId, orgId, role: 'LOAD_PLANNER', username: 'planner_aion' },
+        env.JWT_SECRET,
+      );
+      const headers = { authorization: `Bearer ${plannerToken}` };
+
+      const fetchVersions = async (planId: string) => {
+        const res = await app.inject({
+          method: 'GET',
+          url: `/api/v1/plans/${planId}/versions`,
+          headers,
+        });
+        expect(res.statusCode).toBe(200);
+        return (
+          res.json().versions as Array<{
+            versionNo: number;
+            changeType: string;
+            changeSummary: string;
+          }>
+        ).sort((a, b) => a.versionNo - b.versionNo);
+      };
+
+      const solveAndSelect = async () => {
+        const solveRes = await app.inject({
+          method: 'POST',
+          url: '/api/v1/plans/solve',
+          headers,
+          payload: { orderIds: [readyOrder.id], strategy: DEFAULT_STRATEGY },
+        });
+        expect(solveRes.statusCode).toBe(201);
+        const candidates = solveRes.json().plans as LoadingPlanCandidate[];
+        const candidate =
+          candidates.find((p) => p.containers.length >= 2 && p.unplacedCount === 0) ??
+          candidates.find((p) => p.containers.length >= 2)!;
+        expect(candidate).toBeDefined();
+        const selectRes = await app.inject({
+          method: 'POST',
+          url: `/api/v1/plans/${candidate.id}/select`,
+          headers,
+          payload: { expectedVersion: candidate.version },
+        });
+        expect(selectRes.statusCode).toBe(200);
+        return selectRes.json().plan as LoadingPlanCandidate;
+      };
+
+      // Plan 1: repeated void of the same container + mixed old/new voided containers.
+      const selected = await solveAndSelect();
+      expect((await fetchVersions(selected.id)).map((v) => `${v.versionNo}:${v.changeType}`)).toEqual([
+        '1:INITIAL_SOLVE',
+        '2:SELECT',
+      ]);
+      const [firstCtn, secondCtn] = selected.containers;
+      expect(secondCtn).toBeDefined();
+
+      const voidFirst = await app.inject({
+        method: 'POST',
+        url: `/api/v1/plans/${selected.id}/void-containers`,
+        headers,
+        payload: { containerIds: [firstCtn.id], expectedVersion: selected.version },
+      });
+      expect(voidFirst.statusCode).toBe(200);
+      const afterFirst = voidFirst.json().plan as LoadingPlanCandidate;
+      expect(afterFirst.planStatus).toBe('PARTIAL_VOID');
+      expect(afterFirst.version).toBe(selected.version! + 1);
+      expect((await fetchVersions(selected.id)).map((v) => `${v.versionNo}:${v.changeType}`)).toEqual([
+        '1:INITIAL_SOLVE',
+        '2:SELECT',
+        '3:VOID',
+      ]);
+
+      // 1) Repeating the same container void is a no-op: no version bump, no VOID snapshot.
+      const repeatFirst = await app.inject({
+        method: 'POST',
+        url: `/api/v1/plans/${selected.id}/void-containers`,
+        headers,
+        payload: { containerIds: [firstCtn.id], expectedVersion: afterFirst.version },
+      });
+      expect(repeatFirst.statusCode).toBe(200);
+      const repeatFirstPlan = repeatFirst.json().plan as LoadingPlanCandidate;
+      expect(repeatFirstPlan.version).toBe(afterFirst.version);
+      expect(repeatFirstPlan.currentVersionNo).toBe(afterFirst.currentVersionNo);
+      expect(repeatFirstPlan.planStatus).toBe('PARTIAL_VOID');
+      expect(await fetchVersions(selected.id)).toHaveLength(3);
+
+      // 2) Mixing an already-VOIDED container with a new one creates exactly one new VOID
+      // version that counts only the newly voided container and released pallets.
+      const voidMixed = await app.inject({
+        method: 'POST',
+        url: `/api/v1/plans/${selected.id}/void-containers`,
+        headers,
+        payload: {
+          containerIds: [firstCtn.id, secondCtn.id],
+          expectedVersion: repeatFirstPlan.version,
+        },
+      });
+      expect(voidMixed.statusCode).toBe(200);
+      const afterMixed = voidMixed.json().plan as LoadingPlanCandidate;
+      expect(afterMixed.version).toBe(repeatFirstPlan.version! + 1);
+      const mixedVersions = await fetchVersions(selected.id);
+      expect(mixedVersions).toHaveLength(4);
+      expect(`${mixedVersions[3].versionNo}:${mixedVersions[3].changeType}`).toBe('4:VOID');
+      expect(mixedVersions[3].changeSummary).toContain('作废 1 个集装箱');
+      expect(mixedVersions[3].changeSummary).toContain(`释放 ${secondCtn.placements.length} 托`);
+      expect(afterMixed.containers.find((c) => c.id === secondCtn.id)?.status).toBe('VOIDED');
+
+      // Repeating the mixed request (both containers now VOIDED) is also a no-op.
+      const repeatMixed = await app.inject({
+        method: 'POST',
+        url: `/api/v1/plans/${selected.id}/void-containers`,
+        headers,
+        payload: {
+          containerIds: [firstCtn.id, secondCtn.id],
+          expectedVersion: afterMixed.version,
+        },
+      });
+      expect(repeatMixed.statusCode).toBe(200);
+      expect((repeatMixed.json().plan as LoadingPlanCandidate).version).toBe(afterMixed.version);
+      expect(await fetchVersions(selected.id)).toHaveLength(4);
+
+      // Finish voiding plan 1 so the order can be re-solved for the remaining scenarios.
+      const stillActive = afterMixed.containers.filter((c) => c.status !== 'VOIDED');
+      if (stillActive.length > 0) {
+        const finishRes = await app.inject({
+          method: 'POST',
+          url: `/api/v1/plans/${selected.id}/void-containers`,
+          headers,
+          payload: {
+            containerIds: stillActive.map((c) => c.id),
+            expectedVersion: afterMixed.version,
+          },
+        });
+        expect(finishRes.statusCode).toBe(200);
+        expect((finishRes.json().plan as LoadingPlanCandidate).planStatus).toBe('VOIDED');
+      }
+
+      // Plan 2: voiding the last container transitions to VOIDED; low retention keeps SELECT.
+      const selected2 = await solveAndSelect();
+      expect(selected2.planStatus).toBe('SELECTED');
+      expect((await fetchVersions(selected2.id)).map((v) => `${v.versionNo}:${v.changeType}`)).toEqual([
+        '1:INITIAL_SOLVE',
+        '2:SELECT',
+      ]);
+      thresholds.max_plan_versions = 1;
+
+      const activeContainers = selected2.containers.filter((c) => c.status !== 'VOIDED');
+      expect(activeContainers.length).toBeGreaterThanOrEqual(2);
+      const lastCtn = activeContainers[activeContainers.length - 1];
+      const earlierCtns = activeContainers.slice(0, -1);
+
+      // Void all but the last active container -> PARTIAL_VOID. Trimming drops v1 but must
+      // retain the SELECT snapshot (v2) alongside the newly appended VOID (v3).
+      const voidPrefix = await app.inject({
+        method: 'POST',
+        url: `/api/v1/plans/${selected2.id}/void-containers`,
+        headers,
+        payload: {
+          containerIds: earlierCtns.map((c) => c.id),
+          expectedVersion: selected2.version,
+        },
+      });
+      expect(voidPrefix.statusCode).toBe(200);
+      const prefixPlan = voidPrefix.json().plan as LoadingPlanCandidate;
+      expect(prefixPlan.planStatus).toBe('PARTIAL_VOID');
+      expect(prefixPlan.version).toBe(selected2.version! + 1);
+      expect((await fetchVersions(selected2.id)).map((v) => `${v.versionNo}:${v.changeType}`)).toEqual([
+        '2:SELECT',
+        '3:VOID',
+      ]);
+
+      // 3) Voiding the final active container transitions the plan and orders to VOIDED.
+      const voidLast = await app.inject({
+        method: 'POST',
+        url: `/api/v1/plans/${selected2.id}/void-containers`,
+        headers,
+        payload: { containerIds: [lastCtn.id], expectedVersion: prefixPlan.version },
+      });
+      expect(voidLast.statusCode).toBe(200);
+      const voidedPlan = voidLast.json().plan as LoadingPlanCandidate;
+      expect(voidedPlan.planStatus).toBe('VOIDED');
+      expect(voidedPlan.version).toBe(prefixPlan.version! + 1);
+      const activeUnitIds = new Set(activeContainers.flatMap((c) => c.placements.map((p) => p.unitId)));
+      expect(
+        units
+          .filter((u) => activeUnitIds.has(u.id))
+          .every(
+            (u) =>
+              u.plan_status === 'UNPLANNED' &&
+              u.current_plan_id === null &&
+              u.current_container_id === null,
+          ),
+      ).toBe(true);
+
+      // 4) Repeated retention trimming at max_plan_versions = 1 still preserves the SELECT snapshot.
+      expect((await fetchVersions(selected2.id)).map((v) => `${v.versionNo}:${v.changeType}`)).toEqual([
+        '2:SELECT',
+        '4:VOID',
+      ]);
+
+      // Re-voiding the last container after the plan is already VOIDED stays a no-op.
+      const repeatLast = await app.inject({
+        method: 'POST',
+        url: `/api/v1/plans/${selected2.id}/void-containers`,
+        headers,
+        payload: { containerIds: [lastCtn.id], expectedVersion: voidedPlan.version },
+      });
+      expect(repeatLast.statusCode).toBe(200);
+      expect((repeatLast.json().plan as LoadingPlanCandidate).version).toBe(voidedPlan.version);
+      expect((await fetchVersions(selected2.id)).map((v) => `${v.versionNo}:${v.changeType}`)).toEqual([
+        '2:SELECT',
+        '4:VOID',
+      ]);
+    } finally {
+      await app.close();
+    }
+  }, 60_000);
 
   it('keeps remaining effective containers operable after partial void and blocks voided or candidate-partial access (R3-P0-7)', async () => {
     const env = loadEnv({ NODE_ENV: 'test' });
