@@ -736,6 +736,19 @@ export interface ContainerJobOutputEligibility {
   blockers: PlanOutputEligibilityBlocker[];
 }
 
+/**
+ * R8-P0-2: print payload returned together with an eligible verdict so formal printing
+ * consumes the same stored container snapshot the server qualified for that plan version.
+ */
+export interface ContainerJobOutputPrintData {
+  planId: string;
+  planNo: string;
+  planVersion: number;
+  orderNos: string[];
+  containerId: string;
+  container: SolvedContainer;
+}
+
 function toEligibilityBlocker(error: AppHttpError): PlanOutputEligibilityBlocker {
   return {
     statusCode: error.statusCode,
@@ -3076,7 +3089,7 @@ export function registerPlanRoutes(
       if (!Number.isInteger(expectedVersion) || expectedVersion < 1) {
         throw new AppHttpError(400, 'VALIDATION_ERROR', '缺少有效的方案版本号 version');
       }
-      const eligibility = await withTenantTx(pool, auth.organizationId, async (client) => {
+      const qualification = await withTenantTx(pool, auth.organizationId, async (client) => {
         const pRes = await client.query<PlanRow>(
           `SELECT ${PLAN_SELECT_COLS} FROM loading_plans WHERE id = $1 AND organization_id = $2`,
           [req.params.id, auth.organizationId],
@@ -3091,9 +3104,25 @@ export function registerPlanRoutes(
           containerId: req.params.containerId,
           requestedVersion: expectedVersion,
         });
-        return result.eligibility;
+        // R8-P0-2: formal printing re-fetches this verdict at trigger time together with
+        // the exact print data qualified for the requested plan version and container.
+        const printData: ContainerJobOutputPrintData | null =
+          result.eligibility.eligible && result.container
+            ? {
+                planId: plan.id,
+                planNo: plan.plan_no,
+                planVersion: plan.version,
+                orderNos: plan.order_nos,
+                containerId: result.container.id,
+                container: result.container,
+              }
+            : null;
+        return { eligibility: result.eligibility, printData };
       });
-      return reply.status(200).send({ eligibility });
+      return reply.status(200).send({
+        eligibility: qualification.eligibility,
+        printData: qualification.printData,
+      });
     },
   );
 

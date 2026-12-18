@@ -1845,6 +1845,8 @@ export const zh: Record<MessageKey, string> = {
   'sp.workbench.noFeasiblePlanBanner': '无可行方案：全部候选方案均含硬约束失败或存在未装托盘，已禁止推荐、打印与导出作业步骤卡',
   'sp.workbench.saveBeforeSelect': '请先保存修改后再选定方案',
   'sp.toast.jobOutputBlocked': '存在作业资格阻断项，禁止打印或导出作业步骤卡：{reasons}',
+  'sp.toast.printResponseSuperseded': '当前方案或货柜已变更，已拦截迟到的打印资格响应，禁止正式打印',
+  'sp.toast.printQualificationUnavailable': '无法取得服务端打印资格与打印数据，已禁止正式打印',
   'sp.toast.revalidateSelectionOk': '选定复验通过，已按当前柜型与规则固化冻结快照',
   'sp.toast.revalidateSelectionConflict': '方案版本已更新，请刷新后重新执行选定复验',
   'sp.toast.revalidateSelectionFailed': '选定复验失败',

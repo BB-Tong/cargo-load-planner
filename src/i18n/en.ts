@@ -1843,6 +1843,8 @@ export const en = {
   'sp.workbench.noFeasiblePlanBanner': 'No feasible plan: all candidate plans contain hard-constraint failures or unplaced pallets; recommendation, printing and step CSV export are blocked',
   'sp.workbench.saveBeforeSelect': 'Save your changes before selecting the plan',
   'sp.toast.jobOutputBlocked': 'Job-output blockers detected; printing and step CSV export are blocked: {reasons}',
+  'sp.toast.printResponseSuperseded': 'The plan or container changed; the late print qualification response was discarded and formal printing is blocked',
+  'sp.toast.printQualificationUnavailable': 'Failed to fetch server print eligibility and print data; formal printing is blocked',
   'sp.toast.revalidateSelectionOk': 'Selection revalidation passed; frozen snapshot refreshed from current container specs and rules',
   'sp.toast.revalidateSelectionConflict': 'Plan version changed; refresh and run selection revalidation again',
   'sp.toast.revalidateSelectionFailed': 'Selection revalidation failed',

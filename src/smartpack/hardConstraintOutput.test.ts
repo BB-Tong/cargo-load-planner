@@ -7,12 +7,19 @@ import {
   sequencePlacementsWithSteps,
 } from './engine';
 import {
+  buildFormalPrintSession,
   evaluatePlanPrintGate,
   fetchPlanOutputEligibility,
+  fetchPlanOutputPrintPackage,
   getPlanHardConstraintBlockers,
   getPlanJobOutputQualification,
   isOperationalSelectedPlan,
+  reconcilePrintResponseForCurrentView,
   sequencedContainerPlacements,
+  type CurrentPrintViewSnapshot,
+  type PlanOutputPrintData,
+  type PlanOutputServerEligibility,
+  type PrintRequestContext,
 } from './pages/Workbench3DPage';
 import { resolvePlanPlanningInputs, smartpackToPlannerPlan } from './plannerBridge';
 import {
@@ -733,6 +740,248 @@ describe('formal print consumes the server job-output eligibility for the same p
     ]);
     expect(eligibility.eligible).toBe(false);
     expect(eligibility.blockers[0].code).toBe('STALE_PLAN_INPUTS');
+  });
+});
+
+describe('formal print re-verifies eligibility and print data at trigger time (R8-P0-2)', () => {
+  const planId = 'plan-support';
+  const containerId = 'ctn-print';
+  const version = 4;
+  const container = makeContainerWithPlacements(containerId, [makePlacement('u-print', 300)]);
+  const eligibleVerdict: PlanOutputServerEligibility = {
+    eligible: true,
+    planId,
+    containerId,
+    planVersion: version,
+    versionMatch: true,
+    blockers: [],
+  };
+  const printData: PlanOutputPrintData = {
+    planId,
+    planNo: 'PLAN-SUPPORT-01',
+    planVersion: version,
+    orderNos: ['ORD-FLOOR'],
+    containerId,
+    container,
+  };
+  const request: PrintRequestContext = {
+    token: 5,
+    planId,
+    containerId,
+    expectedVersion: version,
+  };
+  const currentView: CurrentPrintViewSnapshot = {
+    planId,
+    planVersion: version,
+    draftDirty: false,
+    containers: [container],
+  };
+
+  it('fetches the same-version qualification and print data package for the same container', async () => {
+    const calls: string[] = [];
+    const pkg = await fetchPlanOutputPrintPackage({
+      planId: 'plan/1',
+      containerId: 'ctn 1',
+      expectedVersion: 7,
+      requester: async <T>(path: string) => {
+        calls.push(path);
+        return {
+          eligibility: { ...eligibleVerdict, planId: 'plan/1', containerId: 'ctn 1', planVersion: 7 },
+          printData: { ...printData, planId: 'plan/1', containerId: 'ctn 1', planVersion: 7 },
+        } as unknown as T;
+      },
+    });
+    expect(calls).toEqual([
+      '/plans/plan%2F1/containers/ctn%201/job-output-qualification?version=7',
+    ]);
+    expect(pkg.eligibility.eligible).toBe(true);
+    expect(pkg.printData?.containerId).toBe('ctn 1');
+    expect(pkg.printData?.planVersion).toBe(7);
+  });
+
+  it('blocks printing when the container is voided after the preview opened', () => {
+    // Preview opened with the server-qualified snapshot.
+    const preview = reconcilePrintResponseForCurrentView({
+      request,
+      latestToken: 5,
+      current: currentView,
+      eligibility: eligibleVerdict,
+      printData,
+    });
+    expect(preview.accepted).toBe(true);
+    expect(preview.allowed).toBe(true);
+    expect(preview.session?.container.id).toBe(containerId);
+    expect(preview.session?.planVersion).toBe(version);
+
+    // Another session voids the container after preview opened: the same-version re-fetch
+    // on the print trigger returns an ineligible verdict with no print data.
+    const voided = reconcilePrintResponseForCurrentView({
+      request,
+      latestToken: 5,
+      current: currentView,
+      eligibility: {
+        eligible: false,
+        planId,
+        containerId,
+        planVersion: version,
+        versionMatch: false,
+        blockers: [
+          {
+            statusCode: 409,
+            code: 'PLAN_VERSION_CONFLICT',
+            message: '方案版本已更新，请刷新后再输出正式施工指令',
+          },
+        ],
+      },
+      printData: null,
+    });
+    expect(voided.accepted).toBe(true);
+    expect(voided.allowed).toBe(false);
+    expect(voided.session).toBeNull();
+    expect(voided.reasons).toContain('方案版本已更新');
+
+    // Even if the local view already dropped the voided container, the trigger is rejected.
+    const locallyVoided = reconcilePrintResponseForCurrentView({
+      request,
+      latestToken: 5,
+      current: { ...currentView, containers: [{ ...container, status: 'VOIDED' }] },
+      eligibility: eligibleVerdict,
+      printData,
+    });
+    expect(locallyVoided.accepted).toBe(false);
+    expect(locallyVoided.allowed).toBe(false);
+    expect(locallyVoided.session).toBeNull();
+  });
+
+  it('blocks printing when a pallet changes after the preview opened', () => {
+    const preview = reconcilePrintResponseForCurrentView({
+      request,
+      latestToken: 5,
+      current: currentView,
+      eligibility: eligibleVerdict,
+      printData,
+    });
+    expect(preview.allowed).toBe(true);
+
+    // 改托: pallet attributes changed after preview opened. The print trigger re-fetch
+    // returns STALE_PLAN_INPUTS with no print payload and the preview must not print.
+    const changed = reconcilePrintResponseForCurrentView({
+      request,
+      latestToken: 5,
+      current: currentView,
+      eligibility: {
+        eligible: false,
+        planId,
+        containerId,
+        planVersion: version,
+        versionMatch: true,
+        blockers: [
+          {
+            statusCode: 409,
+            code: 'STALE_PLAN_INPUTS',
+            message: '方案输入已过期：托盘 PLT-u-print 的重量、尺寸或编号等属性已变更，请重新算柜后再导出作业步骤表',
+          },
+        ],
+      },
+      printData: null,
+    });
+    expect(changed.accepted).toBe(true);
+    expect(changed.allowed).toBe(false);
+    expect(changed.session).toBeNull();
+    expect(changed.reasons).toContain('重量、尺寸或编号等属性已变更');
+  });
+
+  it('intercepts late responses that no longer match the current plan, version, draft or container', () => {
+    const lateByToken = reconcilePrintResponseForCurrentView({
+      request,
+      latestToken: 6,
+      current: currentView,
+      eligibility: eligibleVerdict,
+      printData,
+    });
+    expect(lateByToken.accepted).toBe(false);
+    expect(lateByToken.allowed).toBe(false);
+    expect(lateByToken.session).toBeNull();
+
+    const otherPlan = reconcilePrintResponseForCurrentView({
+      request,
+      latestToken: 5,
+      current: { ...currentView, planId: 'plan-other' },
+      eligibility: eligibleVerdict,
+      printData,
+    });
+    expect(otherPlan.accepted).toBe(false);
+    expect(otherPlan.allowed).toBe(false);
+
+    const newerVersion = reconcilePrintResponseForCurrentView({
+      request,
+      latestToken: 5,
+      current: { ...currentView, planVersion: version + 1 },
+      eligibility: eligibleVerdict,
+      printData,
+    });
+    expect(newerVersion.accepted).toBe(false);
+    expect(newerVersion.allowed).toBe(false);
+
+    const dirtyDraft = reconcilePrintResponseForCurrentView({
+      request,
+      latestToken: 5,
+      current: { ...currentView, draftDirty: true },
+      eligibility: eligibleVerdict,
+      printData,
+    });
+    expect(dirtyDraft.accepted).toBe(false);
+    expect(dirtyDraft.allowed).toBe(false);
+
+    const missingContainer = reconcilePrintResponseForCurrentView({
+      request,
+      latestToken: 5,
+      current: { ...currentView, containers: [] },
+      eligibility: eligibleVerdict,
+      printData,
+    });
+    expect(missingContainer.accepted).toBe(false);
+    expect(missingContainer.allowed).toBe(false);
+  });
+
+  it('requires matching print data and rejects absent or foreign print payloads', () => {
+    const missing = buildFormalPrintSession({
+      planId,
+      containerId,
+      expectedVersion: version,
+      eligibility: eligibleVerdict,
+      printData: null,
+    });
+    expect(missing.allowed).toBe(false);
+    expect(missing.reasons).toContain('打印数据');
+
+    const otherContainer = buildFormalPrintSession({
+      planId,
+      containerId,
+      expectedVersion: version,
+      eligibility: eligibleVerdict,
+      printData: { ...printData, containerId: 'ctn-other' },
+    });
+    expect(otherContainer.allowed).toBe(false);
+    expect(otherContainer.reasons).toContain('不匹配');
+
+    const otherVersion = buildFormalPrintSession({
+      planId,
+      containerId,
+      expectedVersion: version,
+      eligibility: eligibleVerdict,
+      printData: { ...printData, planVersion: version - 1 },
+    });
+    expect(otherVersion.allowed).toBe(false);
+
+    const containerFromOtherPlan = buildFormalPrintSession({
+      planId,
+      containerId,
+      expectedVersion: version,
+      eligibility: eligibleVerdict,
+      printData: { ...printData, container: { ...container, planId: 'plan-other' } },
+    });
+    expect(containerFromOtherPlan.allowed).toBe(false);
   });
 });
 

@@ -291,4 +291,31 @@ describe('independent SmartPack print host outside #root (R8-P0-1)', () => {
       /\.smartpack-print-sheet-heading\s*\{\s*display:\s*none;/,
     );
   });
+
+  it('re-verifies formal print at trigger time from the server-qualified snapshot (R8-P0-2)', () => {
+    const root = process.cwd();
+    const workbenchSource = fs.readFileSync(
+      path.resolve(root, 'src/smartpack/pages/Workbench3DPage.tsx'),
+      'utf8',
+    );
+    const plansSource = fs.readFileSync(path.resolve(root, 'server/routes/plans.ts'), 'utf8');
+
+    // The modal print button must not call window.print() directly; it re-fetches eligibility
+    // and print data for the same plan version and container first.
+    expect(workbenchSource).not.toContain('onClick={() => window.print()}');
+    expect(workbenchSource).toContain('handlePrintFormalSheet');
+    expect(workbenchSource).toContain('fetchPlanOutputPrintPackage');
+    expect(workbenchSource).toContain('reconcilePrintResponseForCurrentView');
+
+    // Preview and print host render the server-qualified snapshot instead of looking up
+    // the container from the mutable draft by id.
+    expect(workbenchSource).toContain('container={activePrintSession.container}');
+    expect(workbenchSource).toContain('orderNos={activePrintSession.orderNos}');
+    expect(workbenchSource).not.toContain('setPrintCtn');
+    expect(workbenchSource).not.toContain('printCtn.id');
+
+    // Server qualification endpoint returns the qualified print payload alongside eligibility.
+    expect(plansSource).toContain('ContainerJobOutputPrintData');
+    expect(plansSource).toContain('printData: qualification.printData');
+  });
 });

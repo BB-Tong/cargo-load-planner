@@ -4087,6 +4087,165 @@ describe('plans solver worker, 3D revalidation, versioning, rollback & RBAC', ()
     }
   }, 20_000);
 
+  it('re-verifies same-version print eligibility and blocks a container voided after preview opened (R8-P0-2)', async () => {
+    const env = loadEnv({ NODE_ENV: 'test' });
+    const { pool, plans, readyOrder } = createPlansTestPool(users);
+    const app = await buildApp({
+      env,
+      pool,
+      logger: false,
+      packingRunner: createWorkerPackingRunner(),
+    });
+    try {
+      const plannerToken = await signAccessToken(
+        { sub: plannerId, orgId, role: 'LOAD_PLANNER', username: 'planner_aion' },
+        env.JWT_SECRET,
+      );
+      const headers = { authorization: `Bearer ${plannerToken}` };
+      const solveRes = await app.inject({
+        method: 'POST',
+        url: '/api/v1/plans/solve',
+        headers,
+        payload: { orderIds: [readyOrder.id], strategy: DEFAULT_STRATEGY },
+      });
+      expect(solveRes.statusCode).toBe(201);
+      const solvedPlans = solveRes.json().plans as LoadingPlanCandidate[];
+      const candidate =
+        solvedPlans.find(
+          (p) => p.containers.length >= 2 && p.unplacedCount === 0 && p.containers[0]?.placements.length,
+        ) ??
+        solvedPlans.find((p) => p.containers[0]?.placements.length && p.unplacedCount === 0) ??
+        solvedPlans.find((p) => p.containers[0]?.placements.length)!;
+      expect(candidate).toBeDefined();
+      const storedPlan = plans.find((p) => p.id === candidate.id)!;
+      const version = Number(storedPlan.version);
+      const ctn = (storedPlan.containers_json as SolvedContainer[])[0];
+      expect(ctn.placements.length).toBeGreaterThan(0);
+      const qualUrl = `/api/v1/plans/${candidate.id}/containers/${encodeURIComponent(
+        ctn.id,
+      )}/job-output-qualification?version=${version}`;
+
+      // Preview opens: same-version qualification is eligible and includes the printable snapshot.
+      const previewRes = await app.inject({ method: 'GET', url: qualUrl, headers });
+      expect(previewRes.statusCode).toBe(200);
+      const preview = previewRes.json();
+      expect(preview.eligibility.eligible).toBe(true);
+      expect(preview.printData).not.toBeNull();
+      expect(preview.printData.planId).toBe(candidate.id);
+      expect(preview.printData.containerId).toBe(ctn.id);
+      expect(preview.printData.planVersion).toBe(version);
+      expect(preview.printData.orderNos).toEqual(storedPlan.order_nos);
+      expect(preview.printData.container.id).toBe(ctn.id);
+      expect(preview.printData.container.placements).toHaveLength(ctn.placements.length);
+
+      // Another session voids the container after the preview opened (plan version advances).
+      const voidRes = await app.inject({
+        method: 'POST',
+        url: `/api/v1/plans/${candidate.id}/void-containers`,
+        headers,
+        payload: { containerIds: [ctn.id], expectedVersion: version },
+      });
+      expect(voidRes.statusCode).toBe(200);
+      expect(Number(voidRes.json().plan.version)).toBe(version + 1);
+
+      // Actual print trigger re-fetches the same plan version and container: the now-stale
+      // preview response is ineligible with no print payload, and CSV export is blocked too.
+      const triggerRes = await app.inject({ method: 'GET', url: qualUrl, headers });
+      expect(triggerRes.statusCode).toBe(200);
+      const trigger = triggerRes.json();
+      expect(trigger.eligibility.eligible).toBe(false);
+      expect(trigger.eligibility.versionMatch).toBe(false);
+      expect(trigger.eligibility.blockers[0].code).toBe('PLAN_VERSION_CONFLICT');
+      expect(trigger.printData).toBeNull();
+      const voidCsv = await app.inject({
+        method: 'GET',
+        url: `/api/v1/plans/${candidate.id}/containers/${encodeURIComponent(ctn.id)}/steps.csv`,
+        headers,
+      });
+      expect(voidCsv.statusCode).toBe(409);
+    } finally {
+      await app.close();
+    }
+  }, 20_000);
+
+  it('blocks formal print re-verification when a pallet changes after preview opened (R8-P0-2)', async () => {
+    const env = loadEnv({ NODE_ENV: 'test' });
+    const { pool, plans, units, readyOrder } = createPlansTestPool(users);
+    const app = await buildApp({
+      env,
+      pool,
+      logger: false,
+      packingRunner: createWorkerPackingRunner(),
+    });
+    try {
+      const plannerToken = await signAccessToken(
+        { sub: plannerId, orgId, role: 'LOAD_PLANNER', username: 'planner_aion' },
+        env.JWT_SECRET,
+      );
+      const headers = { authorization: `Bearer ${plannerToken}` };
+      const solveRes = await app.inject({
+        method: 'POST',
+        url: '/api/v1/plans/solve',
+        headers,
+        payload: { orderIds: [readyOrder.id], strategy: DEFAULT_STRATEGY },
+      });
+      expect(solveRes.statusCode).toBe(201);
+      const solvedPlans = solveRes.json().plans as LoadingPlanCandidate[];
+      const candidate =
+        solvedPlans.find((p) => p.containers[0]?.placements.length && p.unplacedCount === 0) ??
+        solvedPlans.find((p) => p.containers[0]?.placements.length)!;
+      expect(candidate).toBeDefined();
+      const storedPlan = plans.find((p) => p.id === candidate.id)!;
+      const version = Number(storedPlan.version);
+      const ctn = (storedPlan.containers_json as SolvedContainer[])[0];
+      const placement = ctn.placements[0];
+      const placedUnit = units.find((u) => u.id === placement.unitId)!;
+      expect(placedUnit).toBeDefined();
+      const qualUrl = `/api/v1/plans/${candidate.id}/containers/${encodeURIComponent(
+        ctn.id,
+      )}/job-output-qualification?version=${version}`;
+
+      // Preview opens with a qualified print payload.
+      const previewRes = await app.inject({ method: 'GET', url: qualUrl, headers });
+      expect(previewRes.statusCode).toBe(200);
+      const preview = previewRes.json();
+      expect(preview.eligibility.eligible).toBe(true);
+      expect(preview.printData).not.toBeNull();
+      expect(preview.printData.containerId).toBe(ctn.id);
+
+      // 改托: the pallet row changes after the preview opened.
+      const originalWeight = placedUnit.gross_weight_kg;
+      placedUnit.gross_weight_kg = originalWeight + 250;
+
+      // Print trigger re-fetch at the same version returns the same server verdict as CSV.
+      const changedRes = await app.inject({ method: 'GET', url: qualUrl, headers });
+      expect(changedRes.statusCode).toBe(200);
+      const changed = changedRes.json();
+      expect(changed.eligibility.eligible).toBe(false);
+      expect(changed.eligibility.versionMatch).toBe(true);
+      expect(changed.eligibility.blockers[0].code).toBe('STALE_PLAN_INPUTS');
+      expect(changed.printData).toBeNull();
+      const changedCsv = await app.inject({
+        method: 'GET',
+        url: `/api/v1/plans/${candidate.id}/containers/${encodeURIComponent(ctn.id)}/steps.csv`,
+        headers,
+      });
+      expect(changedCsv.statusCode).toBe(409);
+      expect(changedCsv.json().error.code).toBe('STALE_PLAN_INPUTS');
+      expect(changed.eligibility.blockers[0].message).toBe(changedCsv.json().error.message);
+
+      // Restored pallet attributes make the same-version print package eligible again.
+      placedUnit.gross_weight_kg = originalWeight;
+      const restoredRes = await app.inject({ method: 'GET', url: qualUrl, headers });
+      expect(restoredRes.statusCode).toBe(200);
+      const restored = restoredRes.json();
+      expect(restored.eligibility.eligible).toBe(true);
+      expect(restored.printData?.containerId).toBe(ctn.id);
+    } finally {
+      await app.close();
+    }
+  }, 20_000);
+
   it('rejects selecting or exporting a full-batch candidate after a pallet is added post-solve (R7-P0-2)', async () => {
     const env = loadEnv({ NODE_ENV: 'test' });
     const { pool, plans, orders, units, readyOrder } = createPlansTestPool(users);

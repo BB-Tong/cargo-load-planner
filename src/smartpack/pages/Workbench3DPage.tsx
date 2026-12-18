@@ -17,7 +17,7 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { t, useI18n, type MessageKey } from '../../i18n';
 import { Button } from '../../ui/common/Button';
@@ -586,6 +586,65 @@ export function evaluatePlanPrintGate(params: {
   };
 }
 
+export interface PlanOutputPrintData {
+  planId: string;
+  planNo?: string;
+  planVersion: number;
+  orderNos: string[];
+  containerId: string;
+  container: SolvedContainer;
+}
+
+export interface PlanOutputQualificationPackage {
+  eligibility: PlanOutputServerEligibility;
+  printData: PlanOutputPrintData | null;
+}
+
+/**
+ * R8-P0-2: server-qualified construction sheet snapshot used for both preview and the
+ * actual print host. Formal sheets always render this snapshot instead of re-reading the
+ * mutable draft container by id.
+ */
+export interface FormalPrintSession {
+  planId: string;
+  containerId: string;
+  planVersion: number;
+  orderNos: string[];
+  container: SolvedContainer;
+  draftPreview: boolean;
+}
+
+export interface PrintRequestContext {
+  token: number;
+  planId: string;
+  containerId: string;
+  expectedVersion: number;
+}
+
+export interface CurrentPrintViewSnapshot {
+  planId: string;
+  planVersion: number;
+  draftDirty: boolean;
+  containers: SolvedContainer[];
+}
+
+export interface PrintResponseReconciliation {
+  accepted: boolean;
+  allowed: boolean;
+  reasons: string;
+  session: FormalPrintSession | null;
+}
+
+function planOutputEligibilityPath(
+  planId: string,
+  containerId: string,
+  expectedVersion: number,
+): string {
+  return `/plans/${encodeURIComponent(planId)}/containers/${encodeURIComponent(
+    containerId,
+  )}/job-output-qualification?version=${encodeURIComponent(String(expectedVersion))}`;
+}
+
 export async function fetchPlanOutputEligibility(params: {
   planId: string;
   containerId: string;
@@ -593,12 +652,139 @@ export async function fetchPlanOutputEligibility(params: {
   requester?: typeof requestJson;
 }): Promise<PlanOutputServerEligibility> {
   const requester = params.requester ?? requestJson;
-  const res = await requester<{ eligibility: PlanOutputServerEligibility }>(
-    `/plans/${encodeURIComponent(params.planId)}/containers/${encodeURIComponent(
-      params.containerId,
-    )}/job-output-qualification?version=${encodeURIComponent(String(params.expectedVersion))}`,
+  const res = await requester<{
+    eligibility: PlanOutputServerEligibility;
+    printData?: PlanOutputPrintData | null;
+  }>(
+    planOutputEligibilityPath(params.planId, params.containerId, params.expectedVersion),
   );
   return res.eligibility;
+}
+
+/**
+ * R8-P0-2: fetch the same-version, same-container eligibility verdict together with the
+ * exact print payload qualified by the server. Used both when opening the preview and when
+ * the user actually triggers formal printing.
+ */
+export async function fetchPlanOutputPrintPackage(params: {
+  planId: string;
+  containerId: string;
+  expectedVersion: number;
+  requester?: typeof requestJson;
+}): Promise<PlanOutputQualificationPackage> {
+  const requester = params.requester ?? requestJson;
+  const res = await requester<{
+    eligibility: PlanOutputServerEligibility;
+    printData?: PlanOutputPrintData | null;
+  }>(
+    planOutputEligibilityPath(params.planId, params.containerId, params.expectedVersion),
+  );
+  return { eligibility: res.eligibility, printData: res.printData ?? null };
+}
+
+/**
+ * R8-P0-2: validate that a formal print response carries eligible verdict and printable
+ * container data for the exact plan, version and container that were requested.
+ */
+export function buildFormalPrintSession(params: {
+  planId: string;
+  containerId: string;
+  expectedVersion: number;
+  eligibility: PlanOutputServerEligibility | null;
+  printData: PlanOutputPrintData | null | undefined;
+}): { allowed: boolean; reasons: string; session: FormalPrintSession | null } {
+  const gate = evaluatePlanPrintGate({
+    planId: params.planId,
+    containerId: params.containerId,
+    expectedVersion: params.expectedVersion,
+    draftDirty: false,
+    localBlocked: false,
+    serverEligibility: params.eligibility,
+  });
+  if (!gate.allowed) {
+    return { allowed: false, reasons: gate.reasons, session: null };
+  }
+  const printData = params.printData ?? null;
+  if (!printData || !printData.container) {
+    return {
+      allowed: false,
+      reasons: '服务端未返回同版本同柜的打印数据，禁止正式打印',
+      session: null,
+    };
+  }
+  const identityMismatch =
+    printData.planId !== params.planId ||
+    printData.containerId !== params.containerId ||
+    printData.planVersion !== params.expectedVersion ||
+    printData.container.id !== params.containerId ||
+    printData.container.planId !== params.planId ||
+    !Array.isArray(printData.orderNos);
+  if (identityMismatch) {
+    return {
+      allowed: false,
+      reasons: '服务端打印数据与当前方案或货柜不匹配，禁止正式打印',
+      session: null,
+    };
+  }
+  return {
+    allowed: true,
+    reasons: '',
+    session: {
+      planId: params.planId,
+      containerId: params.containerId,
+      planVersion: params.expectedVersion,
+      orderNos: [...printData.orderNos],
+      container: printData.container,
+      draftPreview: false,
+    },
+  };
+}
+
+/**
+ * R8-P0-2: intercept late print responses by re-checking the request token and the
+ * current workbench view (plan id, plan version, dirty state and effective container)
+ * before accepting a verdict or print payload.
+ */
+export function reconcilePrintResponseForCurrentView(params: {
+  request: PrintRequestContext;
+  latestToken: number;
+  current: CurrentPrintViewSnapshot;
+  eligibility: PlanOutputServerEligibility | null;
+  printData: PlanOutputPrintData | null | undefined;
+}): PrintResponseReconciliation {
+  const { request, latestToken, current } = params;
+  const currentContainer =
+    getEffectiveOperationalContainers(current.containers).find(
+      (c) => c.id === request.containerId && c.planId === request.planId,
+    ) ?? null;
+  const tokenStale = request.token !== latestToken;
+  const planStale = current.planId !== request.planId;
+  const versionStale = current.planVersion !== request.expectedVersion;
+  const draftDirty = current.draftDirty;
+  const containerStale = !currentContainer;
+  if (tokenStale || planStale || versionStale || draftDirty || containerStale) {
+    return {
+      accepted: false,
+      allowed: false,
+      reasons: tokenStale
+        ? '打印资格响应已过期（请求已被新请求取代），已拦截迟到响应，禁止正式打印'
+        : '当前方案或货柜已变更，已拦截迟到的打印资格响应，禁止正式打印',
+      session: null,
+    };
+  }
+  const evaluation = buildFormalPrintSession({
+    planId: request.planId,
+    containerId: request.containerId,
+    expectedVersion: request.expectedVersion,
+    eligibility: params.eligibility,
+    printData: params.printData,
+  });
+  return {
+    accepted: true,
+    allowed: evaluation.allowed,
+    reasons: evaluation.reasons,
+    session: evaluation.session,
+  };
 }
 
 const HARD_CHECK_LABEL_KEYS: Record<string, MessageKey> = {
@@ -664,8 +850,17 @@ export function Workbench3DPage() {
   const [rulesModalOpen, setRulesModalOpen] = useState(false);
   const [summaryModalOpen, setSummaryModalOpen] = useState(false);
   const [versionsModalOpen, setVersionsModalOpen] = useState(false);
-  const [printCtn, setPrintCtn] = useState<SolvedContainer | null>(null);
+  const [printSession, setPrintSession] = useState<FormalPrintSession | null>(null);
   const [printCheckPending, setPrintCheckPending] = useState(false);
+  const [printTriggerPending, setPrintTriggerPending] = useState(false);
+  const [pendingPrintSession, setPendingPrintSession] = useState<FormalPrintSession | null>(null);
+  const printRequestTokenRef = useRef(0);
+  const printViewRef = useRef<CurrentPrintViewSnapshot>({
+    planId: '',
+    planVersion: 0,
+    draftDirty: false,
+    containers: [],
+  });
   const [voidSelectionIds, setVoidSelectionIds] = useState<string[]>([]);
   const [dismissedDraftPlanIds, setDismissedDraftPlanIds] = useState<string[]>([]);
   const [revalidatingSelection, setRevalidatingSelection] = useState(false);
@@ -702,6 +897,22 @@ export function Workbench3DPage() {
       setActivePlan(currentPlanId);
     }
   }, [scopeReady, currentPlanId, matchedDraft, setActivePlan]);
+
+  // R8-P0-2: snapshot the current workbench view for late print-response reconciliation.
+  printViewRef.current = {
+    planId: currentPlan?.id ?? '',
+    planVersion: currentPlan ? currentPlan.version ?? currentPlan.currentVersionNo ?? 1 : 0,
+    draftDirty: matchedDraft?.dirty ?? false,
+    containers: matchedDraft?.containers ?? [],
+  };
+
+  // R8-P0-2: only print after the re-verified server print snapshot has rendered into
+  // the independent print host.
+  useEffect(() => {
+    if (!pendingPrintSession) return;
+    window.print();
+    setPendingPrintSession(null);
+  }, [pendingPrintSession]);
 
   if (!scopeReady) {
     return (
@@ -830,11 +1041,19 @@ export function Workbench3DPage() {
 
   const placedInDraftIds = new Set(effectiveContainers.flatMap((c) => c.placements.map((p) => p.unitId)));
   const unplannedUnits = units.filter((u) => currentPlan.orderIds.includes(u.orderId) && !placedInDraftIds.has(u.id));
-  const activePrintCtn = printCtn
-    ? effectiveContainers.find((c) => c.id === printCtn.id && c.planId === currentPlan.id) ?? null
-    : null;
+  const activePrintSession =
+    printSession &&
+    printSession.planId === currentPlan.id &&
+    (printSession.draftPreview ||
+      (printSession.planVersion === plannedVersion &&
+        effectiveContainers.some(
+          (c) => c.id === printSession.containerId && c.planId === currentPlan.id,
+        )))
+      ? printSession
+      : null;
+  const activePrintCtn = activePrintSession?.container ?? null;
   const printHostTarget =
-    activePrintCtn && !jobOutputBlocked ? ensureSmartPackPrintHost(document) : null;
+    activePrintSession && !jobOutputBlocked ? ensureSmartPackPrintHost(document) : null;
 
   const handleRevalidateSelection = async () => {
     if (!currentPlan || revalidatingSelection) return;
@@ -904,38 +1123,119 @@ export function Workbench3DPage() {
     // R7-P0-1: unsaved 3D drafts remain an offline preview with an explicit draft marker.
     if (matchedDraft.dirty) {
       const draftGate = evaluatePlanPrintGate({ ...baseGateParams, draftDirty: true });
-      if (draftGate.allowed) setPrintCtn(ctn);
+      if (draftGate.allowed) {
+        setPrintSession({
+          planId: currentPlan.id,
+          containerId: ctn.id,
+          planVersion: plannedVersion,
+          orderNos: [...currentPlan.orderNos],
+          container: ctn,
+          draftPreview: true,
+        });
+      }
       return;
     }
     if (printCheckPending) return;
+    const token = ++printRequestTokenRef.current;
+    const request: PrintRequestContext = {
+      token,
+      planId: currentPlan.id,
+      containerId: ctn.id,
+      expectedVersion: plannedVersion,
+    };
     setPrintCheckPending(true);
     try {
-      // R7-P0-1: formal printing consumes the same server eligibility verdict as the
-      // step CSV export for this plan version (current pallets, rules and container types).
-      const eligibility = await fetchPlanOutputEligibility({
-        planId: currentPlan.id,
-        containerId: ctn.id,
-        expectedVersion: plannedVersion,
+      // R7-P0-1 / R8-P0-2: formal printing consumes the same server eligibility verdict
+      // and server-qualified print payload as the step CSV export for this plan version.
+      const { eligibility, printData } = await fetchPlanOutputPrintPackage({
+        planId: request.planId,
+        containerId: request.containerId,
+        expectedVersion: request.expectedVersion,
       });
-      const gate = evaluatePlanPrintGate({
-        ...baseGateParams,
-        draftDirty: false,
-        serverEligibility: eligibility,
+      const result = reconcilePrintResponseForCurrentView({
+        request,
+        latestToken: printRequestTokenRef.current,
+        current: printViewRef.current,
+        eligibility,
+        printData,
       });
-      if (!gate.allowed) {
-        showToast(t('sp.toast.jobOutputBlocked', { reasons: gate.reasons }), 'err');
+      if (request.token !== printRequestTokenRef.current) return;
+      if (!result.accepted) {
+        showToast(t('sp.toast.printResponseSuperseded'), 'warn');
         return;
       }
-      setPrintCtn(ctn);
+      if (!result.allowed || !result.session) {
+        showToast(t('sp.toast.jobOutputBlocked', { reasons: result.reasons }), 'err');
+        return;
+      }
+      setPrintSession(result.session);
     } catch (err) {
+      if (request.token !== printRequestTokenRef.current) return;
       showToast(
         err instanceof ApiError
           ? err.message
-          : '无法取得服务端作业资格判定，已禁止正式打印',
+          : t('sp.toast.printQualificationUnavailable'),
         'err',
       );
     } finally {
       setPrintCheckPending(false);
+    }
+  };
+
+  const handlePrintFormalSheet = async () => {
+    const session = activePrintSession;
+    if (!session) return;
+    if (session.draftPreview) {
+      window.print();
+      return;
+    }
+    if (printTriggerPending) return;
+    const token = ++printRequestTokenRef.current;
+    const request: PrintRequestContext = {
+      token,
+      planId: session.planId,
+      containerId: session.containerId,
+      expectedVersion: session.planVersion,
+    };
+    setPrintTriggerPending(true);
+    try {
+      // R8-P0-2: re-verify the same plan version and container with the server right
+      // before printing; a preview invalidated by concurrent void/edit is never printed.
+      const { eligibility, printData } = await fetchPlanOutputPrintPackage({
+        planId: request.planId,
+        containerId: request.containerId,
+        expectedVersion: request.expectedVersion,
+      });
+      const result = reconcilePrintResponseForCurrentView({
+        request,
+        latestToken: printRequestTokenRef.current,
+        current: printViewRef.current,
+        eligibility,
+        printData,
+      });
+      if (request.token !== printRequestTokenRef.current) return;
+      if (!result.accepted) {
+        setPrintSession(null);
+        showToast(t('sp.toast.printResponseSuperseded'), 'warn');
+        return;
+      }
+      if (!result.allowed || !result.session) {
+        setPrintSession(null);
+        showToast(t('sp.toast.jobOutputBlocked', { reasons: result.reasons }), 'err');
+        return;
+      }
+      setPrintSession(result.session);
+      setPendingPrintSession(result.session);
+    } catch (err) {
+      if (request.token !== printRequestTokenRef.current) return;
+      showToast(
+        err instanceof ApiError
+          ? err.message
+          : t('sp.toast.printQualificationUnavailable'),
+        'err',
+      );
+    } finally {
+      setPrintTriggerPending(false);
     }
   };
 
@@ -1782,27 +2082,33 @@ export function Workbench3DPage() {
       )}
 
       {/* Modal 4: Printable Instructions */}
-      {activePrintCtn && !jobOutputBlocked && (
+      {activePrintSession && activePrintCtn && !jobOutputBlocked && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4">
           <Card className="w-full max-w-4xl p-6">
             <div className="flex items-center justify-between border-b border-line pb-3">
               <h3 className="text-base font-semibold text-ink">
-                SmartPack 现场装箱作业指导书{matchedDraft.dirty ? '（草稿预览）' : '（打印预览）'}
+                SmartPack 现场装箱作业指导书{activePrintSession.draftPreview ? '（草稿预览）' : '（打印预览）'}
               </h3>
               <div className="flex items-center gap-2">
-                <Button size="sm" variant="primary" icon={<Printer className="h-3.5 w-3.5" />} onClick={() => window.print()}>
+                <Button
+                  size="sm"
+                  variant="primary"
+                  icon={<Printer className="h-3.5 w-3.5" />}
+                  disabled={printTriggerPending}
+                  onClick={() => void handlePrintFormalSheet()}
+                >
                   打印 / 导出 PDF
                 </Button>
-                <button onClick={() => setPrintCtn(null)} className="rounded p-1 text-muted hover:bg-black/5">
+                <button onClick={() => setPrintSession(null)} className="rounded p-1 text-muted hover:bg-black/5">
                   <X className="h-4 w-4" />
                 </button>
               </div>
             </div>
             <div className="mt-4 max-h-[70vh] space-y-4 overflow-y-auto text-xs">
               <ConstructionPrintSheet
-                container={activePrintCtn}
-                orderNos={currentPlan.orderNos}
-                draftPreview={matchedDraft.dirty}
+                container={activePrintSession.container}
+                orderNos={activePrintSession.orderNos}
+                draftPreview={activePrintSession.draftPreview}
               />
             </div>
           </Card>
@@ -1810,12 +2116,12 @@ export function Workbench3DPage() {
       )}
 
       {/* R8-P0-1: formal construction sheet lives outside #root so @media print { #root: none } does not hide it. */}
-      {activePrintCtn && !jobOutputBlocked && printHostTarget
+      {activePrintSession && !jobOutputBlocked && printHostTarget
         ? createPortal(
             <ConstructionPrintSheet
-              container={activePrintCtn}
-              orderNos={currentPlan.orderNos}
-              draftPreview={matchedDraft.dirty}
+              container={activePrintSession.container}
+              orderNos={activePrintSession.orderNos}
+              draftPreview={activePrintSession.draftPreview}
             />,
             printHostTarget,
           )
