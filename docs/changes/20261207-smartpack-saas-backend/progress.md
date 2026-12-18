@@ -685,3 +685,10 @@
 - **真实门禁验证**：`npm run typecheck`（退出码 0）&& `npm test`（退出码 0，48 passed / 6 skipped，556 passed / 39 skipped）&& `npm run build`（退出码 0）&& `npm run build:server`（退出码 0）通过 · `bash -n deploy/deploy.sh`（退出码 0） · Commit：`pending-commit`
 - **踩坑 / 新约束**：本机无 Docker，证书 SAN 校验通过桩 `docker`/`curl` + 真实 `openssl` 合成证书验证，未启动生产 Compose；`PUBLIC_HOST` 尚未写入 `deploy/.env.example`（本任务范围仅 `deploy/deploy.sh` 与部署测试），可在文档/模板任务中补充说明；macOS `hostname -I` 不可用，未显式设置 `PUBLIC_HOST` 时进入回环验收模式。
 - **下一棒入口**：`P1-4` 已收口；剩余实库/容器门禁（P0-2 生产 Compose 验收）由后续任务执行。
+
+### [2026-12-19 01:26] 棒次 #96｜阶段：fix｜切片：P1-5
+- **结果**：`completed`
+- **本棒完成与改动文件**：完成 R3-P1-7 四组动态核验（拖拽帧写计数、光照坐标等价性、跨 locale 的 sequence/engine 一致性、推荐资格切换），证据记录写入 `docs/changes/20261207-smartpack-saas-backend/dynamic-verification-r12.md`。最小修复 2 处：`src/scene/DragController.tsx:495` 手写 `-cy` 改为 `coords.ts` 的 `setThree`；`src/smartpack/engine.ts:316-320` 的 `canonicalSignatureJson` 对象键排序由宿主 locale 相关的 `localeCompare` 改为码元序比较。新增 17 个回归用例：`src/scene/scene.test.ts`（+7：600 帧连续拖拽仅 1→3 次离散写入、坐标往返与三车型光照中心等价、`coords.ts` 边界源码断言）、`src/sim/sequence.test.ts`（+2：zh/en 下箱式与罐车 fill 步骤深度相等）、`src/smartpack/engine.test.ts`（+3：zh/en 全链路输出一致、宿主 collation 模拟下签名稳定、纯计算层源码扫描）、`src/smartpack/hardConstraintOutput.test.ts`（+5：草稿失效与主数据阈值变化下的推荐/默认切换及回切、locale 无关资格判定、tie-breaker 语义、工作台徽标/批次默认接线）。
+- **真实门禁验证**：变更前基线 `npm test`（退出码 0，48 passed / 6 skipped，556 passed / 39 skipped，595 total）；变更后 `npm run typecheck`（退出码 0）&& `npm test`（退出码 0，48 passed / 6 skipped，573 passed / 39 skipped，612 total）&& `npm run build`（退出码 0）&& `npm run build:server`（退出码 0）通过；定向 `npx vitest run`：`scene.test.ts` 100 passed、`sequence.test.ts` 5 passed、`engine.test.ts` 33 passed、`hardConstraintOutput.test.ts` 26 passed（均退出码 0） · Commit：`pending-commit`
+- **踩坑 / 新约束**：Node 测试环境无法挂载 R3F/WebGL，拖拽验证为纯函数 + Zustand 订阅写入计数与源码契约，未做真实浏览器帧耗时/手势交互实测；范围外仍存在手动坐标翻转（`src/scene/DropController.tsx:368/383/392`、`src/scene/goods/orientation.ts:15`）及服务端 `server/routes/plans.ts:609/615/616` 的 `localeCompare`，已记录在证据文档「仍然存在的问题」。
+- **下一棒入口**：P1-5 已收口；剩余实库/容器门禁（P0-2 生产 Compose 验收等）由后续任务执行。

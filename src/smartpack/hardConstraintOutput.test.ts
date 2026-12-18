@@ -5,7 +5,9 @@ import {
   evaluateContainer,
   getHardConstraintFailures as getHardConstraintFailuresForTest,
   sequencePlacementsWithSteps,
+  type PlanContainerValidationContext,
 } from './engine';
+import workbenchSource from './pages/Workbench3DPage.tsx?raw';
 import {
   buildFormalPrintSession,
   evaluatePlanPrintGate,
@@ -1451,5 +1453,232 @@ describe('workbench current-qualification recommendation selection (R11-P1-5)', 
 
     expect(selection.recommendedPlan).toBeUndefined();
     expect(selection.defaultPlan?.id).toBe('plan-r11-a');
+  });
+});
+
+describe('recommendation eligibility switching regression (R3-P1-7 / P1-5 dynamic verification)', () => {
+  const context: PlanContainerValidationContext = {
+    containerSpecs: SEED_CONTAINERS,
+    loadingRule: SEED_LOADING_RULE,
+    repackConfig: SEED_REPACK_CONFIG,
+    strategySnapshot: DEFAULT_STRATEGY,
+  };
+  const light = makePlacement('u-rec-light', 1200);
+  const lightUnits = makeUnitsFromPlacements([light]);
+
+  it('moves the effective recommendation and batch default away and back as current draft eligibility changes', () => {
+    const planA = makeFullPlan(makeContainerWithPlacements('ctn-rec-a', [light]), {
+      id: 'plan-rec-a',
+      isRecommended: true,
+    });
+    const planB = makeFullPlan(makeContainerWithPlacements('ctn-rec-b', [light]), {
+      id: 'plan-rec-b',
+      isRecommended: false,
+    });
+    const plans = [planA, planB];
+    const currentPlan = planA;
+
+    const selectionFor = (currentContainers: SolvedContainer[]) => {
+      const isEligible = (plan: LoadingPlanCandidate) =>
+        isPlanCurrentlyEligible({
+          plan,
+          currentPlan,
+          currentContainers,
+          context,
+          units: lightUnits,
+        });
+      return { isEligible, ...resolveWorkbenchRecommendedSelection(plans, isEligible) };
+    };
+
+    // Baseline: the persisted recommended plan A is still eligible, so it keeps badge + default.
+    const initial = selectionFor(planA.containers);
+    expect(initial.isEligible(planA)).toBe(true);
+    expect(initial.isEligible(planB)).toBe(true);
+    expect(initial.recommendedPlan?.id).toBe('plan-rec-a');
+    expect(initial.defaultPlan?.id).toBe('plan-rec-a');
+
+    // Drafting a FLOOR_LOAD failure into the current plan A disqualifies only A; badge + default move to B.
+    const failingDraft = makeContainerWithPlacements('ctn-rec-a-draft', [
+      makePlacement('u-rec-heavy', 4800),
+    ]);
+    expect(failingDraft.checks.items.find((item) => item.code === 'FLOOR_LOAD')?.status).toBe('FAIL');
+    const broken = selectionFor([failingDraft]);
+    expect(broken.isEligible(planA)).toBe(false);
+    expect(broken.isEligible(planB)).toBe(true);
+    expect(broken.recommendedPlan?.id).toBe('plan-rec-b');
+    expect(broken.recommendedPlan?.isRecommended).toBe(false);
+    expect(broken.defaultPlan?.id).toBe('plan-rec-b');
+
+    // Undoing the bad draft restores A as the effective recommendation and default.
+    const restored = selectionFor(planA.containers);
+    expect(restored.recommendedPlan?.id).toBe('plan-rec-a');
+    expect(restored.defaultPlan?.id).toBe('plan-rec-a');
+  });
+
+  it('switches the effective recommendation when a master-data limit flips plan eligibility', () => {
+    const tightSpec = { ...c20, unitLengthLoadKgPerM: 1100 };
+    const tightContext: PlanContainerValidationContext = {
+      ...context,
+      containerSpecs: SEED_CONTAINERS.map((spec) => (spec.code === c20.code ? tightSpec : spec)),
+    };
+    const planA = makeFullPlan(
+      makeContainerWithPlacements('ctn-rec-limit-a', [makePlacement('u-rec-1200', 1200)]),
+      { id: 'plan-rec-limit-a', isRecommended: true },
+    );
+    // Plan B's stored snapshot already matches the lowered limit (re-solved after the master change).
+    const containerB = makeContainerWithPlacements('ctn-rec-limit-b', [makePlacement('u-rec-800', 800)]);
+    containerB.checks = evaluateContainer(
+      containerB.placements,
+      tightSpec,
+      SEED_LOADING_RULE,
+      SEED_REPACK_CONFIG,
+      undefined,
+      undefined,
+      DEFAULT_STRATEGY,
+    ).checks;
+    const planB = makeFullPlan(containerB, { id: 'plan-rec-limit-b', isRecommended: false });
+    const plans = [planA, planB];
+    const currentPlan = planA;
+    const units = makeUnitsFromPlacements([
+      makePlacement('u-rec-1200', 1200),
+      makePlacement('u-rec-800', 800),
+    ]);
+
+    const selectionFor = (ctx: PlanContainerValidationContext) => {
+      const isEligible = (plan: LoadingPlanCandidate) =>
+        isPlanCurrentlyEligible({
+          plan,
+          currentPlan,
+          currentContainers: planA.containers,
+          context: ctx,
+          units,
+        });
+      return { isEligible, ...resolveWorkbenchRecommendedSelection(plans, isEligible) };
+    };
+
+    // With the old master limit, A passes and B's snapshot is stale relative to the restored limit.
+    const before = selectionFor(context);
+    expect(before.isEligible(planA)).toBe(true);
+    expect(before.isEligible(planB)).toBe(false);
+    expect(before.recommendedPlan?.id).toBe('plan-rec-limit-a');
+
+    // Lowering the container floor-load limit disqualifies A and promotes B in both the badge and default.
+    const after = selectionFor(tightContext);
+    expect(after.isEligible(planA)).toBe(false);
+    expect(after.isEligible(planB)).toBe(true);
+    expect(after.recommendedPlan?.id).toBe('plan-rec-limit-b');
+    expect(after.defaultPlan?.id).toBe('plan-rec-limit-b');
+
+    // Restoring the master limit flips the recommendation back to the persisted recommended plan.
+    const reverted = selectionFor(context);
+    expect(reverted.recommendedPlan?.id).toBe('plan-rec-limit-a');
+    expect(reverted.defaultPlan?.id).toBe('plan-rec-limit-a');
+  });
+
+  it('keeps the eligibility verdict locale-independent while localized blocker copy follows the locale', () => {
+    const heavyPlan = makeFullPlan(
+      makeContainerWithPlacements('ctn-rec-locale', [makePlacement('u-rec-heavy-locale', 4800)]),
+      { id: 'plan-rec-locale', isRecommended: true },
+    );
+    const cleanPlan = makeFullPlan(makeContainerWithPlacements('ctn-rec-clean', [light]), {
+      id: 'plan-rec-clean',
+      isRecommended: false,
+    });
+
+    const results = (['zh', 'en'] as const).map((locale) => {
+      const isEligible = (plan: LoadingPlanCandidate) =>
+        isPlanCurrentlyEligible({
+          plan,
+          currentPlan: heavyPlan,
+          currentContainers: heavyPlan.containers,
+          context,
+          units: lightUnits,
+          locale,
+        });
+      const selection = resolveWorkbenchRecommendedSelection([heavyPlan, cleanPlan], isEligible);
+      const qualification = getPlanJobOutputQualification({
+        plan: heavyPlan,
+        containers: heavyPlan.containers,
+        context,
+        operationalSelected: false,
+        locale,
+      });
+      return {
+        eligibility: [isEligible(heavyPlan), isEligible(cleanPlan)],
+        recommendedId: selection.recommendedPlan?.id,
+        defaultId: selection.defaultPlan?.id,
+        blocked: qualification.blocked,
+        failureCodes: qualification.blockers.flatMap((b) => b.failures.map((f) => f.code)),
+      };
+    });
+
+    for (const result of results) {
+      expect(result.eligibility).toEqual([false, true]);
+      expect(result.recommendedId).toBe('plan-rec-clean');
+      expect(result.defaultId).toBe('plan-rec-clean');
+      expect(result.blocked).toBe(true);
+      expect(result.failureCodes).toContain('FLOOR_LOAD');
+    }
+    expect(results[0].failureCodes).toEqual(results[1].failureCodes);
+
+    // Localized copy does follow the caller's locale for translated blockers (legacy selected snapshot).
+    const legacySelected = makeFullPlan(makeContainerWithPlacements('ctn-rec-legacy', [light]), {
+      id: 'plan-rec-legacy',
+      planStatus: 'SELECTED',
+      isRecommended: false,
+    });
+    const localeLabels: Record<'zh' | 'en', string> = { zh: '', en: '' };
+    for (const locale of ['zh', 'en'] as const) {
+      const blocked = getPlanJobOutputQualification({
+        plan: legacySelected,
+        containers: legacySelected.containers,
+        context,
+        operationalSelected: true,
+        locale,
+      });
+      expect(blocked.blocked).toBe(true);
+      expect(blocked.blockers[0].failures[0].code).toBe('SELECTION_SNAPSHOT_MISSING');
+      localeLabels[locale] = blocked.blockers[0].failures[0].label;
+    }
+    expect(localeLabels.zh).toBe('选定快照校验');
+    expect(localeLabels.en).toBe('Selection snapshot validation');
+  });
+
+  it('uses persisted isRecommended only as a tie-breaker among currently eligible plans', () => {
+    const eligible = [
+      makeFullPlan(makeContainerWithPlacements('ctn-rec-t1', [light]), { id: 'plan-rec-t1', isRecommended: false }),
+      makeFullPlan(makeContainerWithPlacements('ctn-rec-t2', [light]), { id: 'plan-rec-t2', isRecommended: true }),
+    ];
+    const chosen = resolveWorkbenchRecommendedSelection(eligible, () => true);
+    expect(chosen.recommendedPlan?.id).toBe('plan-rec-t2');
+    expect(chosen.defaultPlan?.id).toBe('plan-rec-t2');
+
+    const noneFlagged = eligible.map((p) => ({ ...p, isRecommended: false }));
+    const first = resolveWorkbenchRecommendedSelection(noneFlagged, () => true);
+    expect(first.recommendedPlan?.id).toBe('plan-rec-t1');
+    expect(first.defaultPlan?.id).toBe('plan-rec-t1');
+
+    // An ineligible persisted recommendation loses even when it appears earlier in the list.
+    const flaggedIneligible = eligible.map((p) => ({ ...p, isRecommended: p.id === 'plan-rec-t1' }));
+    const fallback = resolveWorkbenchRecommendedSelection(flaggedIneligible, (p) => p.id !== 'plan-rec-t1');
+    expect(fallback.recommendedPlan?.id).toBe('plan-rec-t2');
+    expect(fallback.defaultPlan?.id).toBe('plan-rec-t2');
+
+    expect(resolveWorkbenchRecommendedSelection([], () => true)).toEqual({
+      recommendedPlan: undefined,
+      defaultPlan: undefined,
+    });
+  });
+
+  it('wires the current-qualification recommendation into both badges, the batch default and the no-feasible banner', () => {
+    expect(workbenchSource).toContain('const effectiveRecommendedPlan = displaySelection.recommendedPlan;');
+    expect(workbenchSource).toContain('const selection = resolveWorkbenchRecommendedSelection(groupPlans, isPlanEligible);');
+    expect(workbenchSource).toContain('const hasRecommendedCandidate = Boolean(effectiveRecommendedPlan);');
+    expect(workbenchSource).toMatch(/if \(grp\?\.defaultPlan\) setActivePlan\(grp\.defaultPlan\.id\);/);
+    expect(workbenchSource).toMatch(/effectiveRecommendedPlan\?\.id === p\.id && <Award/);
+    expect(workbenchSource).toMatch(/effectiveRecommendedPlan\?\.id === p\.id && <span[^>]*>\{t\('sp\.workbench\.badgeSystemRecommended'\)\}/);
+    // Persisted isRecommended flags must not drive the badge or the batch selection directly.
+    expect(workbenchSource).not.toMatch(/\bp\.isRecommended\s*&&/);
+    expect(workbenchSource).not.toMatch(/\.find\(\(p\)\s*=>\s*p\.isRecommended\)/);
   });
 });

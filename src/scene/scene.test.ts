@@ -5,7 +5,10 @@ import { BUILT_IN_TEMPLATES } from '../data/templates';
 import { allowedOrientations, boxesOverlap, ORIENTATION_AXES, orientedSize, placementBox } from '../domain/geometry';
 import { createVehicle } from '../domain/presets';
 import type { ItemSpec, Orientation, Plan } from '../domain/types';
-import { spanCentreToThree, threeToCargo, toThree, vecToThree } from './coords';
+import { boxToThree, setThree, spanCentreToThree, threeToCargo, toThree, vecToThree, writeThree } from './coords';
+import dragControllerSource from './DragController.tsx?raw';
+import lightingSource from './Lighting.tsx?raw';
+import viewportSource from './Viewport.tsx?raw';
 import {
   currentDragFrame,
   dragStoreCommit,
@@ -136,6 +139,97 @@ describe('coords', () => {
     expect(centre).toEqual([cx, 0, -cy]);
     expect(threeToCargo(new Vector3(...centre))).toEqual({ x: cx, y: cy, z: 0 });
     expect(spanCentreToThree(min, max, 1.5)).toEqual([cx, 1.5, -cy]);
+  });
+});
+
+describe('scene lighting coordinate equivalence (R11-P1-2 / R3-P1-7 dynamic verification)', () => {
+  it('round-trips cargo points, boxes and flat buffers through the coords.ts Y-up boundary', () => {
+    const points: Array<[number, number, number]> = [
+      [0, 0, 0],
+      [1.2, 0.5, 0.3],
+      [-2, 3.5, 1.2],
+      [5.8, 2.3, 0],
+    ];
+    const v = new Vector3();
+    const buffer = new Float32Array(3);
+    for (const [x, y, z] of points) {
+      expect(toThree(x, y, z)).toEqual([x, z, -y]);
+      setThree(v, x, y, z);
+      expect(v.toArray()).toEqual([x, z, -y]);
+      writeThree(buffer, 0, x, y, z);
+      expect(buffer[0]).toBeCloseTo(x, 6);
+      expect(buffer[1]).toBeCloseTo(z, 6);
+      expect(buffer[2]).toBeCloseTo(-y, 6);
+      expect(threeToCargo(new Vector3(...toThree(x, y, z)))).toEqual({ x, y, z });
+    }
+    const box = { min: { x: 1, y: 2, z: 0.5 }, max: { x: 2.5, y: 3, z: 1.75 } };
+    const centre = new Vector3();
+    const size = new Vector3();
+    boxToThree(box, centre, size);
+    expect(centre.toArray()).toEqual([1.75, 1.125, -2.5]);
+    expect(size.toArray()).toEqual([1.5, 1.25, 1]);
+    expect(spanCentreToThree({ x: box.min.x, y: box.min.y }, { x: box.max.x, y: box.max.y }, 0.5)).toEqual([1.75, 0.5, -2.5]);
+  });
+
+  it.each(['us-reefer-53', 'eu-rigid-18', 'id-dump-tronton'])(
+    'derives the lighting centre from cargo extents through spanCentreToThree (%s)',
+    (presetId) => {
+      const vehicle = createVehicle(presetId);
+      const layout = vehicleLayout(vehicle);
+      const dock = dockLayout(vehicle, [
+        { id: 'lane-unit', stopId: 'stop-1', stopSeq: 1, size: { x: 1.2, y: 0.8, z: 1.5 } },
+      ]);
+      const e = layout.extents;
+      const minX = e.minX;
+      const maxX = Math.max(e.maxX, dock.floor.maxX);
+      const minY = Math.min(e.minY, dock.floor.minY);
+      const maxY = Math.max(e.maxY, dock.floor.maxY);
+
+      const centre = spanCentreToThree({ x: minX, y: minY }, { x: maxX, y: maxY });
+      // Equivalent to the legacy hand-written mapping [(minX+maxX)/2, 0, -(minY+maxY)/2].
+      expect(centre[0]).toBeCloseTo((minX + maxX) / 2, 9);
+      expect(centre[1]).toBe(0);
+      expect(centre[2]).toBeCloseTo(-(minY + maxY) / 2, 9);
+      expect(centre).toEqual(toThree((minX + maxX) / 2, (minY + maxY) / 2, 0));
+
+      // Round-trip back to cargo space: the shadow target sits on the cargo floor under the span centre.
+      const cargoCentre = threeToCargo(new Vector3(...centre));
+      expect(cargoCentre.x).toBeCloseTo((minX + maxX) / 2, 9);
+      expect(cargoCentre.y).toBeCloseTo((minY + maxY) / 2, 9);
+      expect(cargoCentre.z).toBe(0);
+      expect(new Vector3(...centre).distanceTo(new Vector3(...toThree(cargoCentre.x, cargoCentre.y, 0)))).toBeLessThan(1e-9);
+
+      // Lighting.tsx consumes the centre directly as three.js coordinates: the sun offset (SUN_DISTANCE = 40)
+      // maps back to +40 m above the cargo floor at the same cargo x / y span centre.
+      const sunPosition = new Vector3(centre[0] - 40 * 0.42, centre[1] + 40, centre[2] + 40 * 0.5);
+      const sunCargo = threeToCargo(sunPosition);
+      expect(sunCargo.x).toBeCloseTo(cargoCentre.x - 16.8, 9);
+      expect(sunCargo.y).toBeCloseTo(cargoCentre.y - 20, 9);
+      expect(sunCargo.z).toBeCloseTo(40, 9);
+    },
+  );
+
+  it('keeps the lighting and drag-ghost coordinate paths on the coords.ts boundary', () => {
+    expect(viewportSource).toContain('spanCentreToThree({ x: minX, y: minY }, { x: maxX, y: maxY })');
+    expect(viewportSource).toMatch(/<Lighting centre=\{sun\.centre\} radius=\{sun\.radius\}/);
+    expect(viewportSource).not.toMatch(/-\s*\(min[XY]\s*\+\s*max[XY]\)/);
+    expect(lightingSource).toContain('const SUN_DISTANCE = 40;');
+    expect(lightingSource).toContain('target.position.set(cx, cy, cz)');
+    expect(lightingSource).toContain('l.position.set(cx - SUN_DISTANCE * 0.42, cy + SUN_DISTANCE, cz + SUN_DISTANCE * 0.5)');
+    expect(dragControllerSource).toContain('setThree(body.position, cx, cy, box.min.z)');
+    expect(dragControllerSource).not.toMatch(/\.position\.set\([^;\n]*-[A-Za-z]/);
+  });
+});
+
+describe('continuous drag frame write path (R3-P1-7 dynamic verification)', () => {
+  it('gates the per-frame update path on transient publishing and guarded discrete commits', () => {
+    expect(dragControllerSource).toContain(
+      'const commit = publishDragPreview(frame, store.ui.drag);',
+    );
+    expect(dragControllerSource).toContain('if (commit) store.setDrag(commit);');
+    expect(dragControllerSource).toContain(
+      'if (!readOnlyRef.current && session.current?.dirty) update();',
+    );
   });
 });
 
@@ -496,6 +590,74 @@ describe('transient drag and drop previews stay out of Zustand (R11-P1-1)', () =
     } finally {
       unsubscribe();
       publishDragFrame(null);
+    }
+  });
+
+  it('bounds Zustand writes to discrete transitions across 600 continuous drag frames (R3-P1-7)', () => {
+    useStore.getState().setDrag(null);
+    let notifications = 0;
+    const unsubscribe = useStore.subscribe((state, prev) => {
+      if (state.ui.drag !== prev.ui.drag) notifications++;
+    });
+    let transientFrames = 0;
+    const unsubscribeFrames = subscribeDragFrame(() => transientFrames++);
+    try {
+      let committed: DragState | null = null;
+      for (let i = 0; i < 600; i++) {
+        const commit = publishDragPreview(dragFrame(i * 0.005), committed);
+        if (commit) {
+          committed = commit;
+          useStore.getState().setDrag(commit);
+        }
+      }
+      expect(notifications).toBe(1);
+      expect(transientFrames).toBe(600);
+      expect(committed).not.toBeNull();
+      // The store snapshot stays at the drag-start position while the transient frame moves.
+      expect(useStore.getState().ui.drag?.ghost.pos.x).toBe(0);
+      expect(currentDragFrame()?.ghost.pos.x).toBeCloseTo(599 * 0.005, 9);
+
+      // A validity / reason flip is discrete: exactly one more store write, then 119 transient frames.
+      const blocked = publishDragPreview(
+        dragFrame(2.995, { valid: false, reasons: ['Blocked'] }),
+        committed,
+      );
+      expect(blocked).toMatchObject({ valid: false, reasons: ['Blocked'] });
+      if (blocked) {
+        committed = blocked;
+        useStore.getState().setDrag(blocked);
+      }
+      const blockedRef = useStore.getState().ui.drag;
+      for (let i = 1; i < 120; i++) {
+        const commit = publishDragPreview(dragFrame(2.995 + i * 0.005, { valid: false, reasons: ['Blocked'] }), committed);
+        expect(commit).toBeNull();
+      }
+      expect(useStore.getState().ui.drag).toBe(blockedRef);
+      expect(notifications).toBe(2);
+      expect(transientFrames).toBe(720);
+
+      // Rotating is discrete; subsequent position-only frames in the rotated state add no writes.
+      const rotated = publishDragPreview(
+        dragFrame(3.6, { ghost: { ...basePlacement, pos: { x: 3.6, y: 0, z: 0 }, orient: 1 } }),
+        committed,
+      );
+      expect(rotated?.ghost.orient).toBe(1);
+      if (rotated) {
+        committed = rotated;
+        useStore.getState().setDrag(rotated);
+      }
+      for (let i = 0; i < 60; i++) {
+        const commit = publishDragPreview(
+          dragFrame(3.6 + i * 0.005, { ghost: { ...basePlacement, pos: { x: 3.6 + i * 0.005, y: 0, z: 0 }, orient: 1 } }),
+          committed,
+        );
+        expect(commit).toBeNull();
+      }
+      expect(notifications).toBe(3);
+      expect(transientFrames).toBe(781);
+    } finally {
+      unsubscribeFrames();
+      unsubscribe();
     }
   });
 

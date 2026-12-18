@@ -19,10 +19,12 @@ import {
   resolveOceanDestRuleForContainer,
   runPrecheck,
   sequencePlacementsBySupport,
+  sequencePlacementsWithSteps,
   solveBatch3Candidates,
   validateUnitMove,
   type RawCheckItem,
 } from './engine';
+import engineSource from './engine.ts?raw';
 import type { ContainerCheckReport, KdOrder, LoadingUnit, OceanDestRule, Placement3D, SolvedContainer } from './types';
 import {
   createInitialSeedState,
@@ -2387,5 +2389,168 @@ describe('locale-independent check text and freshness signatures (R11-P1-3)', ()
       expect(qualification.blockers[0].failures.some((f) => f.code === 'STALE_PLAN_INPUTS')).toBe(true);
     }
     setLocale('en');
+  });
+});
+
+describe('cross-locale engine output consistency (R3-P1-7 dynamic verification)', () => {
+  const c20 = SEED_CONTAINERS.find((c) => c.code === '20GP')!;
+  const localePlacement = (grossWeightKg = 1200): Placement3D => ({
+    unitId: 'u-locale-engine',
+    unitCode: 'PLT-LOCALE-ENGINE',
+    unitName: 'Locale Engine Pallet',
+    partSummary: 'Part',
+    orderId: 'ord-locale-engine',
+    orderNo: 'ORD-LOCALE-ENGINE',
+    loadStepNo: 1,
+    posXMm: 100,
+    posYMm: 0,
+    posZMm: 0,
+    sizeXMm: 1000,
+    sizeYMm: 1000,
+    sizeZMm: 900,
+    rotated90: false,
+    layerNo: 1,
+    grossWeightKg,
+    bearingLevel: 'A',
+    isHazmat: false,
+  });
+
+  it('produces identical precheck, solver, checks, sequence and qualification output under zh and en', () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-12-19T00:00:00.000Z'));
+    try {
+      const compute = (locale: 'zh' | 'en') => {
+        setLocale(locale);
+        const seed = createInitialSeedState();
+        const order = seed.orders.find((o) => o.id === 'ord-aion-001');
+        if (!order) throw new Error('seed order missing');
+        const orderUnits = seed.units.filter((u) => u.orderId === order.id);
+        const orderItems = seed.items.filter((i) => i.orderId === order.id);
+        const precheck = runPrecheck([order], orderItems, orderUnits, SEED_CONTAINERS, DEFAULT_STRATEGY);
+        const plans = solveBatch3Candidates({
+          taskNo: 'TSK-LOCALE-001',
+          orders: [order],
+          units: orderUnits,
+          containers: SEED_CONTAINERS,
+          strategy: DEFAULT_STRATEGY,
+          rule: SEED_LOADING_RULE,
+          repack: SEED_REPACK_CONFIG,
+          destRules: SEED_OCEAN_RULES,
+        });
+        const first = plans[0];
+        const container = first.containers[0];
+        const spec = SEED_CONTAINERS.find((c) => c.code === container.containerCode) ?? SEED_CONTAINERS[0];
+        const evaluation = evaluateContainer(
+          container.placements,
+          spec,
+          SEED_LOADING_RULE,
+          SEED_REPACK_CONFIG,
+          undefined,
+          undefined,
+          first.strategySnapshot,
+        );
+        const qualification = qualifyPlanInputsAgainstCurrentMaster({
+          containers: first.containers,
+          context: {
+            containerSpecs: SEED_CONTAINERS,
+            loadingRule: SEED_LOADING_RULE,
+            repackConfig: SEED_REPACK_CONFIG,
+            strategySnapshot: first.strategySnapshot,
+            oceanRules: SEED_OCEAN_RULES,
+            orders: seed.orders.map((o) => ({
+              id: o.id,
+              destCountry: o.destCountry,
+              shippingLine: o.shippingLine,
+            })),
+            fallbackDestCountry: order.destCountry,
+            weightedLoadPct: first.weightedLoadPct,
+          },
+        });
+        return {
+          precheck,
+          plans,
+          evaluation,
+          qualification,
+          steps: sequencePlacementsWithSteps(container.placements),
+          signature: containerChecksFreshnessSignature(evaluation.checks),
+          csvEn: buildContainerStepsCsv(container, first.orderNos, 'en'),
+          csvZh: buildContainerStepsCsv(container, first.orderNos, 'zh'),
+        };
+      };
+
+      const zh = compute('zh');
+      const en = compute('en');
+
+      expect(zh.plans.length).toBeGreaterThan(0);
+      expect(zh.evaluation.checks.items.length).toBeGreaterThan(0);
+      expect(zh.steps.length).toBeGreaterThan(0);
+      expect(en).toEqual(zh);
+      expect(JSON.stringify(en)).toBe(JSON.stringify(zh));
+      expect(en.signature).toBe(zh.signature);
+    } finally {
+      vi.useRealTimers();
+      setLocale('en');
+    }
+  });
+
+  it('keeps check text, freshness signatures and qualification stable across app and host locales', () => {
+    const evaluation = evaluateContainer(
+      [localePlacement()],
+      c20,
+      SEED_LOADING_RULE,
+      SEED_REPACK_CONFIG,
+      undefined,
+      undefined,
+      DEFAULT_STRATEGY,
+    );
+    const baseline = containerChecksFreshnessSignature(evaluation.checks);
+    const baselineFloor = evaluation.checks.items.find((item) => item.code === 'FLOOR_LOAD');
+    expect(baselineFloor?.actualText).toBe('1,200 kg/m');
+    expect(baselineFloor?.thresholdText).toBe('≤ 4,500 kg/m');
+
+    for (const locale of ['zh', 'en'] as const) {
+      setLocale(locale);
+      const again = evaluateContainer(
+        [localePlacement()],
+        c20,
+        SEED_LOADING_RULE,
+        SEED_REPACK_CONFIG,
+        undefined,
+        undefined,
+        DEFAULT_STRATEGY,
+      );
+      expect(again.checks).toEqual(evaluation.checks);
+      expect(containerChecksFreshnessSignature(again.checks)).toBe(baseline);
+    }
+
+    // Simulate a host runtime with a different collation order: key ordering must not change the signature.
+    const original = String.prototype.localeCompare;
+    String.prototype.localeCompare = function (this: string, that: string) {
+      return original.call(that, this);
+    } as typeof String.prototype.localeCompare;
+    try {
+      expect(containerChecksFreshnessSignature(evaluation.checks)).toBe(baseline);
+      const current = evaluateContainer(
+        [localePlacement()],
+        c20,
+        SEED_LOADING_RULE,
+        SEED_REPACK_CONFIG,
+        undefined,
+        undefined,
+        DEFAULT_STRATEGY,
+      );
+      expect(containerChecksFreshnessSignature(current.checks)).toBe(baseline);
+    } finally {
+      String.prototype.localeCompare = original;
+      setLocale('en');
+    }
+  });
+
+  it('keeps the pure engine free of i18n runtime, host-locale formatting and host-collation sorting', () => {
+    const engineCode = engineSource.replace(/\/\*[\s\S]*?\*\//g, '').replace(/\/\/[^\n]*/g, '');
+    expect(engineCode).not.toMatch(/from\s+['"](?:\.\.\/)+i18n(?:\/index)?['"]/);
+    expect(engineCode).not.toContain('toLocaleString(');
+    expect(engineCode).not.toContain('localeCompare(');
+    expect(engineCode).not.toMatch(/\b(?:window|document|localStorage)\b/);
   });
 });

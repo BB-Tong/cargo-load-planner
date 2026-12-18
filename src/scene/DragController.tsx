@@ -6,7 +6,7 @@ import type { Id, ItemSpec, Orientation, Placement, Vehicle } from '../domain/ty
 import { getLocale, t, useI18n } from '../i18n';
 import { validateMove } from '../rules';
 import { useStore, type DragState } from '../state/store';
-import { boxToThree, threeToCargo, toThree } from './coords';
+import { boxToThree, setThree, threeToCargo, toThree } from './coords';
 import { dragCandidate, dragContext, type DragContext } from './dragMath';
 import { markNextPlacement } from './dropIn';
 import { interaction, syncControls } from './interaction';
@@ -492,7 +492,7 @@ function applyDragGhostFrame(frame: DragPreviewFrame | null, spec: ItemSpec, bod
   const box = placementBox(frame.ghost, spec);
   const cx = (box.min.x + box.max.x) / 2;
   const cy = (box.min.y + box.max.y) / 2;
-  body.position.set(cx, box.min.z, -cy);
+  setThree(body.position, cx, cy, box.min.z);
   boxToThree(box, ghostHullCentre, ghostHullSize);
   hull.position.copy(ghostHullCentre);
   hull.scale.set(ghostHullSize.x + 0.06, ghostHullSize.y + 0.06, ghostHullSize.z + 0.06);
