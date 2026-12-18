@@ -18,6 +18,7 @@ import {
   X,
 } from 'lucide-react';
 import { useEffect, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { t, useI18n, type MessageKey } from '../../i18n';
 import { Button } from '../../ui/common/Button';
 import { Card } from '../../ui/common/Card';
@@ -76,6 +77,138 @@ export function sequencedContainerPlacements(
   placements: SolvedContainer['placements'],
 ): SolvedContainer['placements'] {
   return sequencePlacementsWithSteps(placements);
+}
+
+/**
+ * R8-P0-1: independent print container mounted outside `#root`.
+ * The global print stylesheet hides `#root` (`@media print`), so formal construction sheets
+ * must live in a sibling container and are portalled there instead of printing the dialog
+ * rendered inside the app root.
+ */
+export const SMARTPACK_PRINT_HOST_ID = 'smartpack-print-root';
+export const SMARTPACK_PRINT_HOST_CLASS = 'print-only smartpack-print-only';
+
+export interface SmartPackPrintHostElement {
+  id: string;
+  className: string;
+  setAttribute(name: string, value: string): void;
+}
+
+export interface SmartPackPrintHostDocument<T extends SmartPackPrintHostElement = SmartPackPrintHostElement> {
+  getElementById(id: string): T | null;
+  createElement(tagName: string): T;
+  body: { appendChild(node: T): unknown };
+}
+
+/** Reuses the independent print host outside `#root`, creating it lazily if missing. */
+export function ensureSmartPackPrintHost(doc: Document): HTMLElement;
+export function ensureSmartPackPrintHost<T extends SmartPackPrintHostElement>(
+  doc: SmartPackPrintHostDocument<T>,
+): T;
+export function ensureSmartPackPrintHost(
+  doc: Document | SmartPackPrintHostDocument<SmartPackPrintHostElement>,
+): SmartPackPrintHostElement {
+  const target = doc as unknown as SmartPackPrintHostDocument<SmartPackPrintHostElement>;
+  const existing = target.getElementById(SMARTPACK_PRINT_HOST_ID);
+  if (existing) {
+    if (!existing.className.split(/\s+/).includes('print-only')) {
+      existing.className = SMARTPACK_PRINT_HOST_CLASS;
+    }
+    return existing;
+  }
+  const host = target.createElement('div');
+  host.id = SMARTPACK_PRINT_HOST_ID;
+  host.className = SMARTPACK_PRINT_HOST_CLASS;
+  host.setAttribute('aria-hidden', 'true');
+  target.body.appendChild(host);
+  return host;
+}
+
+export interface ConstructionPrintSheetProps {
+  container: SolvedContainer;
+  orderNos: string[];
+  draftPreview?: boolean;
+}
+
+/**
+ * Formal SmartPack construction sheet shared by the on-screen preview and the independent
+ * print host. Includes pallet step sequence, coordinates, orientation/layer, per-pallet
+ * handling notes and container-level bracing recommendations.
+ */
+export function ConstructionPrintSheet({
+  container,
+  orderNos,
+  draftPreview = false,
+}: ConstructionPrintSheetProps) {
+  const placements = sequencedContainerPlacements(container.placements);
+  const braceSuggestions = container.checks.braceSuggestions ?? [];
+  return (
+    <article className="smartpack-print-sheet">
+      <header className="smartpack-print-sheet-heading border-b border-line pb-2">
+        <h3 className="text-base font-semibold text-ink">
+          SmartPack 现场装箱作业指导书{draftPreview ? '（草稿预览）' : '（打印预览）'}
+        </h3>
+      </header>
+      {draftPreview && (
+        <div className="mt-3 rounded-lg border border-warn/40 bg-warn-soft px-3 py-2 text-[11px] font-medium text-warn">
+          草稿预览：当前布局来自尚未保存至服务端的本地 3D 草稿，仅供核对预览，不作为现场正式施工指令；请先保存修改并选定方案后再输出正式施工单。
+        </div>
+      )}
+      <div className="smartpack-print-kpi mt-3 grid grid-cols-4 gap-3 rounded-lg border border-line bg-canvas p-3">
+        <div>虚拟柜号：<b>{container.virtualCtnNo ?? `草稿#${container.containerSeq}`}</b></div>
+        <div>柜型：<b>{container.containerCode}</b></div>
+        <div>满载率：<b>{container.volumeLoadPct}%</b></div>
+        <div>VGM总重：<b>{container.checks.vgmWeightKg} kg</b></div>
+      </div>
+      {orderNos.length > 0 && (
+        <div className="mt-2 text-[11px] text-muted">
+          关联订单：<b className="text-ink">{orderNos.join(' / ')}</b>
+        </div>
+      )}
+      <table className="mt-3 w-full border-collapse border border-line-strong text-left">
+        <thead>
+          <tr className="bg-canvas">
+            <th className="border border-line-strong px-2 py-1.5">步序</th>
+            <th className="border border-line-strong px-2 py-1.5">托盘号</th>
+            <th className="border border-line-strong px-2 py-1.5">零件名称</th>
+            <th className="border border-line-strong px-2 py-1.5">定位坐标 (mm)</th>
+            <th className="border border-line-strong px-2 py-1.5">朝向与层数</th>
+            <th className="border border-line-strong px-2 py-1.5">加固与作业提示</th>
+            <th className="border border-line-strong px-2 py-1.5">现场核对</th>
+          </tr>
+        </thead>
+        <tbody>
+          {placements.map((p) => (
+            <tr key={p.unitId}>
+              <td className="num border border-line-strong px-2 py-1.5 font-mono font-bold">{p.loadStepNo}</td>
+              <td className="num border border-line-strong px-2 py-1.5 font-mono">{p.unitCode}</td>
+              <td className="border border-line-strong px-2 py-1.5">{p.unitName}</td>
+              <td className="num border border-line-strong px-2 py-1.5 font-mono">
+                X:{p.posXMm} Y:{p.posYMm} Z:{p.posZMm}
+              </td>
+              <td className="border border-line-strong px-2 py-1.5">
+                {p.rotated90 ? '旋转90°' : '顺装'} · 第{p.layerNo}层
+              </td>
+              <td className="border border-line-strong px-2 py-1.5">
+                {p.braceNote ?? (p.layerNo === 1 ? '靠左/靠前紧贴摆放' : '核对下层支承对中度')}
+              </td>
+              <td className="border border-line-strong px-2 py-1.5">☐ 已装</td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+      {braceSuggestions.length > 0 && (
+        <section className="smartpack-print-brace mt-4 rounded-lg border border-warn/40 bg-warn-soft p-3">
+          <h4 className="text-xs font-semibold text-warn">海运防晃动与安全加固提示</h4>
+          <ul className="mt-1 list-disc space-y-1 pl-5 text-[11px] text-ink-soft">
+            {braceSuggestions.map((suggestion, index) => (
+              <li key={index}>{suggestion}</li>
+            ))}
+          </ul>
+        </section>
+      )}
+    </article>
+  );
 }
 
 export interface PlanHardConstraintBlocker {
@@ -700,9 +833,8 @@ export function Workbench3DPage() {
   const activePrintCtn = printCtn
     ? effectiveContainers.find((c) => c.id === printCtn.id && c.planId === currentPlan.id) ?? null
     : null;
-  const sequencedPrintPlacements = activePrintCtn
-    ? sequencedContainerPlacements(activePrintCtn.placements)
-    : [];
+  const printHostTarget =
+    activePrintCtn && !jobOutputBlocked ? ensureSmartPackPrintHost(document) : null;
 
   const handleRevalidateSelection = async () => {
     if (!currentPlan || revalidatingSelection) return;
@@ -1666,50 +1798,28 @@ export function Workbench3DPage() {
                 </button>
               </div>
             </div>
-            {matchedDraft.dirty && (
-              <div className="mt-3 rounded-lg border border-warn/40 bg-warn-soft px-3 py-2 text-[11px] font-medium text-warn">
-                草稿预览：当前布局来自尚未保存至服务端的本地 3D 草稿，仅供核对预览，不作为现场正式施工指令；请先保存修改并选定方案后再输出正式施工单。
-              </div>
-            )}
             <div className="mt-4 max-h-[70vh] space-y-4 overflow-y-auto text-xs">
-              <div className="grid grid-cols-4 gap-3 rounded-lg border border-line bg-canvas p-3">
-                <div>虚拟柜号：<b>{activePrintCtn.virtualCtnNo ?? `草稿#${activePrintCtn.containerSeq}`}</b></div>
-                <div>柜型：<b>{activePrintCtn.containerCode}</b></div>
-                <div>满载率：<b>{activePrintCtn.volumeLoadPct}%</b></div>
-                <div>VGM总重：<b>{activePrintCtn.checks.vgmWeightKg} kg</b></div>
-              </div>
-              <table className="w-full border-collapse border border-line-strong text-left">
-                <thead>
-                  <tr className="bg-canvas">
-                    <th className="border border-line-strong px-2 py-1.5">步序</th>
-                    <th className="border border-line-strong px-2 py-1.5">托盘号</th>
-                    <th className="border border-line-strong px-2 py-1.5">零件名称</th>
-                    <th className="border border-line-strong px-2 py-1.5">定位坐标 (mm)</th>
-                    <th className="border border-line-strong px-2 py-1.5">朝向与层数</th>
-                    <th className="border border-line-strong px-2 py-1.5">现场核对</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {sequencedPrintPlacements.map((p) => (
-                    <tr key={p.unitId}>
-                      <td className="num border border-line-strong px-2 py-1.5 font-mono font-bold">{p.loadStepNo}</td>
-                      <td className="num border border-line-strong px-2 py-1.5 font-mono">{p.unitCode}</td>
-                      <td className="border border-line-strong px-2 py-1.5">{p.unitName}</td>
-                      <td className="num border border-line-strong px-2 py-1.5 font-mono">
-                        X:{p.posXMm} Y:{p.posYMm} Z:{p.posZMm}
-                      </td>
-                      <td className="border border-line-strong px-2 py-1.5">
-                        {p.rotated90 ? '旋转90°' : '顺装'} · 第{p.layerNo}层
-                      </td>
-                      <td className="border border-line-strong px-2 py-1.5">☐ 已装</td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
+              <ConstructionPrintSheet
+                container={activePrintCtn}
+                orderNos={currentPlan.orderNos}
+                draftPreview={matchedDraft.dirty}
+              />
             </div>
           </Card>
         </div>
       )}
+
+      {/* R8-P0-1: formal construction sheet lives outside #root so @media print { #root: none } does not hide it. */}
+      {activePrintCtn && !jobOutputBlocked && printHostTarget
+        ? createPortal(
+            <ConstructionPrintSheet
+              container={activePrintCtn}
+              orderNos={currentPlan.orderNos}
+              draftPreview={matchedDraft.dirty}
+            />,
+            printHostTarget,
+          )
+        : null}
 
       <PlanVersionsModal
         open={versionsModalOpen}

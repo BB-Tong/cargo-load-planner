@@ -44,8 +44,15 @@ body {
   background: rgb(245 158 11 / 0.25);
 }
 
-/* Print-only report (ReportView's PrintHost). Hidden on screen; when printing, only it is shown. */
+/* Print-only hosts (ReportView's PrintHost and the SmartPack construction-sheet host).
+   Hidden on screen; shown when printing. The SmartPack host is mounted outside #root
+   (see main.tsx / ensureSmartPackPrintHost) because @media print hides #root. */
 .print-only {
+  display: none;
+}
+
+/* The formal print sheet supplies its own heading; the modal header shows it on screen. */
+.smartpack-print-sheet-heading {
   display: none;
 }
 
@@ -67,6 +74,50 @@ body {
 
   .print-only {
     display: block;
+  }
+
+  .smartpack-print-sheet {
+    color: #000;
+    font-size: 11px;
+    line-height: 1.45;
+  }
+
+  .smartpack-print-sheet-heading {
+    display: block;
+  }
+
+  /* Multi-page construction sheets: repeat the table header on every page and keep
+     each pallet row / KPI / bracing block together so content is never clipped. */
+  .smartpack-print-sheet + .smartpack-print-sheet {
+    break-before: page;
+  }
+
+  .smartpack-print-sheet table {
+    width: 100%;
+    border-collapse: collapse;
+  }
+
+  .smartpack-print-sheet thead {
+    display: table-header-group;
+  }
+
+  .smartpack-print-sheet tr,
+  .smartpack-print-sheet .smartpack-print-kpi,
+  .smartpack-print-sheet .smartpack-print-brace {
+    break-inside: avoid;
+  }
+
+  .smartpack-print-sheet h3,
+  .smartpack-print-sheet h4 {
+    break-after: avoid;
+  }
+
+  .smartpack-print-sheet th,
+  .smartpack-print-sheet td {
+    border: 1px solid #b9b4a8;
+    padding: 4px 6px;
+    text-align: left;
+    vertical-align: top;
   }
 
   .report {
