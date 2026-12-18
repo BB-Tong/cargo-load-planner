@@ -74,8 +74,8 @@ function createPlansTestPool(users: MockUser[]) {
         unitCode: `PLT-003-${String(idx + 1).padStart(3, '0')}`,
       })),
   ];
-  const oceanRules: OceanDestRule[] = [...SEED_OCEAN_RULES];
-  const loadingRule: LoadingRuleConfig = { ...SEED_LOADING_RULE };
+  const oceanRules: OceanDestRule[] = SEED_OCEAN_RULES.map((r) => structuredClone(r));
+  const loadingRule: LoadingRuleConfig = structuredClone(SEED_LOADING_RULE);
   const containerSpecs = SEED_CONTAINERS.map((s) => ({ ...s }));
 
   const thresholds = {
@@ -476,6 +476,9 @@ function createPlansTestPool(users: MockUser[]) {
       p.unplaced_count = values[6];
       p.unplaced_unit_ids = values[7];
       p.current_version_no = values[8];
+      if (values[13] !== undefined) {
+        p.strategy_snapshot_json = JSON.parse(String(values[13]));
+      }
       p.version = Number(p.version) + 1;
       return { rows: [p] as T[], rowCount: 1 };
     }
@@ -5063,6 +5066,211 @@ describe('plans solver worker, 3D revalidation, versioning, rollback & RBAC', ()
       await app.close();
     }
   }, 20_000);
+
+  it('enforces realtime pallet limit and refreshes full-order scope on order-level repack (R10-P1-1)', async () => {
+    const env = loadEnv({ NODE_ENV: 'test' });
+    const { pool, plans, units, versions, solveTasks, thresholds, readyOrder } =
+      createPlansTestPool(users);
+    const app = await buildApp({
+      env,
+      pool,
+      logger: false,
+      packingRunner: createWorkerPackingRunner(),
+    });
+    try {
+      const plannerToken = await signAccessToken(
+        { sub: plannerId, orgId, role: 'LOAD_PLANNER', username: 'planner_aion' },
+        env.JWT_SECRET,
+      );
+      const headers = { authorization: `Bearer ${plannerToken}` };
+      const solveRes = await app.inject({
+        method: 'POST',
+        url: '/api/v1/plans/solve',
+        headers,
+        payload: { orderIds: [readyOrder.id], strategy: DEFAULT_STRATEGY },
+      });
+      expect(solveRes.statusCode).toBe(201);
+      const solvedPlans = solveRes.json().plans as LoadingPlanCandidate[];
+      const plan = solvedPlans[0];
+      expect(plan).toBeDefined();
+      const initialVersion = plan.version!;
+      const versionsBefore = versions.length;
+      const tasksBefore = solveTasks.length;
+
+      // Manager lowers the live per-solve pallet threshold after the candidate exists.
+      thresholds.max_pallets_per_solve = 5;
+      const limitedRes = await app.inject({
+        method: 'POST',
+        url: `/api/v1/plans/${plan.id}/repack-order`,
+        headers,
+        payload: { expectedVersion: initialVersion },
+      });
+      expect(limitedRes.statusCode).toBe(400);
+      expect(limitedRes.json().error.code).toBe('PALLET_LIMIT_EXCEEDED');
+      expect(plans.find((p) => p.id === plan.id)).toMatchObject({
+        plan_status: 'CANDIDATE',
+        version: initialVersion,
+      });
+      expect(versions).toHaveLength(versionsBefore);
+      expect(solveTasks).toHaveLength(tasksBefore);
+      expect(solveTasks.every((t) => t.status !== 'RUNNING')).toBe(true);
+
+      // Restore the threshold and add a pallet to the order: full-order repack must cover
+      // the new pallet and persist the refreshed scope with the new layout and version.
+      thresholds.max_pallets_per_solve = 300;
+      const addedUnitId = `${orgId}:unit-added-r10p11`;
+      units.push({
+        id: addedUnitId,
+        order_id: readyOrder.id,
+        order_no: readyOrder.orderNo,
+        unit_code: 'PLT-ADD-R10P11',
+        unit_name: '全量重排新增托盘',
+        part_summary: '全量重排新增托盘',
+        length_mm: 1200,
+        width_mm: 1000,
+        height_mm: 900,
+        gross_weight_kg: 500,
+        bearing_level: 'A',
+        bearing_source: 'MANUAL',
+        max_load_on_top_kg: null,
+        allow_yaw_90: true,
+        allow_side_lying: false,
+        load_priority: 1,
+        is_hazmat: false,
+        hazmat_class: null,
+        un_number: null,
+        is_irregular: false,
+        plan_status: 'UNPLANNED',
+        current_plan_id: null,
+        current_container_id: null,
+        version: 1,
+      });
+      const repackRes = await app.inject({
+        method: 'POST',
+        url: `/api/v1/plans/${plan.id}/repack-order`,
+        headers,
+        payload: { expectedVersion: initialVersion },
+      });
+      expect(repackRes.statusCode, repackRes.payload).toBe(200);
+      const repacked = repackRes.json().plan as LoadingPlanCandidate;
+      expect(repacked.version).toBe(initialVersion + 1);
+      const resultIds = new Set([
+        ...repacked.containers.flatMap((c) => c.placements.map((p) => p.unitId)),
+        ...repacked.unplacedUnitIds,
+      ]);
+      const orderUnitIds = units
+        .filter((u) => u.order_id === readyOrder.id)
+        .map((u) => u.id)
+        .sort();
+      expect([...resultIds].sort()).toEqual(orderUnitIds);
+      expect(resultIds.has(addedUnitId)).toBe(true);
+      const stored = plans.find((p) => p.id === plan.id)!;
+      const scope = (stored.strategy_snapshot_json as Record<string, unknown>)
+        .participationScope as { mode?: string; unitIds?: string[] } | undefined;
+      expect(scope).toEqual({ mode: 'FULL_ORDER', unitIds: orderUnitIds });
+      expect(versions.filter((v) => v.plan_id === plan.id)).toHaveLength(2);
+    } finally {
+      await app.close();
+    }
+  }, 40_000);
+
+  it('keeps explicit participation scope during order-level repack after new pallets are added (R10-P1-1)', async () => {
+    const env = loadEnv({ NODE_ENV: 'test' });
+    const { pool, plans, units, solveTasks, readyOrder } = createPlansTestPool(users);
+    const app = await buildApp({
+      env,
+      pool,
+      logger: false,
+      packingRunner: createWorkerPackingRunner(),
+    });
+    try {
+      const plannerToken = await signAccessToken(
+        { sub: plannerId, orgId, role: 'LOAD_PLANNER', username: 'planner_aion' },
+        env.JWT_SECRET,
+      );
+      const headers = { authorization: `Bearer ${plannerToken}` };
+      const explicitUnit = units.find((u) => u.order_id === readyOrder.id)!;
+      const solveRes = await app.inject({
+        method: 'POST',
+        url: '/api/v1/plans/solve',
+        headers,
+        payload: {
+          orderIds: [readyOrder.id],
+          unitIds: [explicitUnit.id],
+          strategy: DEFAULT_STRATEGY,
+        },
+      });
+      expect(solveRes.statusCode).toBe(201);
+      const solvedPlans = solveRes.json().plans as LoadingPlanCandidate[];
+      const plan = solvedPlans[0];
+      expect(plan).toBeDefined();
+      const initialVersion = plan.version!;
+      const tasksBefore = solveTasks.length;
+
+      // An out-of-scope pallet is added to the order after the explicit-scope candidate.
+      const addedUnitId = `${orgId}:unit-added-explicit-r10p11`;
+      units.push({
+        id: addedUnitId,
+        order_id: readyOrder.id,
+        order_no: readyOrder.orderNo,
+        unit_code: 'PLT-ADD-EXPLICIT-R10P11',
+        unit_name: '显式范围外新增托盘',
+        part_summary: '显式范围外新增托盘',
+        length_mm: 1200,
+        width_mm: 1000,
+        height_mm: 900,
+        gross_weight_kg: 500,
+        bearing_level: 'A',
+        bearing_source: 'MANUAL',
+        max_load_on_top_kg: null,
+        allow_yaw_90: true,
+        allow_side_lying: false,
+        load_priority: 1,
+        is_hazmat: false,
+        hazmat_class: null,
+        un_number: null,
+        is_irregular: false,
+        plan_status: 'UNPLANNED',
+        current_plan_id: null,
+        current_container_id: null,
+        version: 1,
+      } as (typeof units)[number]);
+
+      const repackRes = await app.inject({
+        method: 'POST',
+        url: `/api/v1/plans/${plan.id}/repack-order`,
+        headers,
+        payload: { expectedVersion: initialVersion },
+      });
+      expect(repackRes.statusCode).toBe(200);
+      const repacked = repackRes.json().plan as LoadingPlanCandidate;
+      expect(repacked.version).toBe(initialVersion + 1);
+      expect(solveTasks).toHaveLength(tasksBefore + 1);
+      const resultIds = [
+        ...new Set([
+          ...repacked.containers.flatMap((c) => c.placements.map((p) => p.unitId)),
+          ...repacked.unplacedUnitIds,
+        ]),
+      ];
+      expect(resultIds).toEqual([explicitUnit.id]);
+      expect(repacked.unplacedUnitIds).not.toContain(addedUnitId);
+      const stored = plans.find((p) => p.id === plan.id)!;
+      const scope = (stored.strategy_snapshot_json as Record<string, unknown>)
+        .participationScope as { mode?: string; unitIds?: string[] } | undefined;
+      expect(scope).toEqual({ mode: 'EXPLICIT', unitIds: [explicitUnit.id] });
+
+      // The explicit-scope plan stays selectable even though an out-of-scope pallet exists.
+      const selectRes = await app.inject({
+        method: 'POST',
+        url: `/api/v1/plans/${plan.id}/select`,
+        headers,
+        payload: { expectedVersion: repacked.version },
+      });
+      expect(selectRes.statusCode).toBe(200);
+    } finally {
+      await app.close();
+    }
+  }, 30_000);
 
   it('keeps selected and partially-voided operational plans exportable after lowering the same-code container door height (R6-P0-3)', async () => {
     const env = loadEnv({ NODE_ENV: 'test' });

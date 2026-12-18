@@ -552,7 +552,7 @@ async function resolvePlanParticipationScope(
 function assertParticipationScopeFresh(
   resolution: ParticipationScopeResolution,
   units: LoadingUnit[],
-  stage: '选定' | '导出作业步骤表',
+  stage: '选定' | '导出作业步骤表' | '整单重排',
 ): PlanParticipationScope {
   if (resolution.status === 'unrecoverable') {
     throw new AppHttpError(
@@ -2261,16 +2261,74 @@ export function registerPlanRoutes(
         }
         await assertOrdersNotSelected(client, auth.organizationId, orders, plan.id);
         const master = await loadMasterContext(client, auth.organizationId);
-        const units = await loadUnitsForOrders(client, auth.organizationId, plan.order_ids);
+        const allUnits = await loadUnitsForOrders(client, auth.organizationId, plan.order_ids);
+        // R10-P1-1: keep order-level repack inside the plan's original participation scope.
+        // Explicit selections keep their original pallet set even if the order gained new
+        // pallets; full-order plans take every current pallet of the order and write the
+        // refreshed scope back together with the layout and version.
+        const participationResolution = await resolvePlanParticipationScope(
+          client,
+          auth.organizationId,
+          plan,
+          allUnits,
+        );
+        let participationScope: PlanParticipationScope;
+        let targetUnits: LoadingUnit[];
+        if (participationResolution.status === 'unrecoverable') {
+          throw new AppHttpError(
+            409,
+            'STALE_PLAN_INPUTS',
+            `方案输入已过期：缺少参与范围记录且无法从历史算柜记录恢复（${participationResolution.reason}），请重新算柜后再整单重排`,
+            { reason: 'PARTICIPATION_SCOPE_UNRECOVERABLE', cause: participationResolution.reason },
+          );
+        }
+        if (participationResolution.scope.mode === 'EXPLICIT') {
+          participationScope = assertParticipationScopeFresh(
+            participationResolution,
+            allUnits,
+            '整单重排',
+          );
+          const scopedIds = new Set(participationScope.unitIds);
+          targetUnits = allUnits.filter((unit) => scopedIds.has(unit.id));
+        } else {
+          targetUnits = allUnits;
+          participationScope = {
+            mode: 'FULL_ORDER',
+            unitIds: Array.from(new Set(targetUnits.map((unit) => unit.id))).sort(),
+          };
+        }
+        // Validate the current threshold before allocating a solve task so a rejected
+        // repack leaves the plan version and solve_tasks untouched.
+        if (targetUnits.length > master.thresholds.max_pallets_per_solve) {
+          throw new AppHttpError(
+            400,
+            'PALLET_LIMIT_EXCEEDED',
+            `本批待算托盘数（${targetUnits.length} 托）超过系统上限（${master.thresholds.max_pallets_per_solve} 托），请分批算柜`,
+          );
+        }
+        assertOrderParticipation(plan.order_ids, targetUnits);
+        const strategySnapshot = attachParticipationScope(
+          plan.strategy_snapshot_json,
+          participationScope,
+        );
         const taskId = await startExclusiveSolveTask(client, {
           auth,
           orderIds: uniqueOrderIds,
           brandCode: plan.brand_code,
           taskNo: repackTaskNo,
-          strategy: plan.strategy_snapshot_json,
+          strategy: strategySnapshot,
           solveTimeoutSec: master.thresholds.solve_timeout_sec,
         });
-        return { plan, uniqueOrderIds, orders, units, master, taskId };
+        return {
+          plan,
+          uniqueOrderIds,
+          orders,
+          units: targetUnits,
+          master,
+          taskId,
+          participationScope,
+          strategySnapshot,
+        };
       });
 
       let updated: LoadingPlanCandidate;
@@ -2281,7 +2339,7 @@ export function registerPlanRoutes(
             orders: prep.orders,
             units: prep.units,
             containers: prep.master.containerSpecs,
-            strategy: prep.plan.strategy_snapshot_json,
+            strategy: prep.strategySnapshot,
             rule: prep.master.loadingRule,
             repack: prep.master.repackConfig,
             destRules: prep.master.oceanRules,
@@ -2315,8 +2373,22 @@ export function registerPlanRoutes(
           assertMasterInputsUnchanged(prep.master, latestMaster, '整单重排');
           const latestUnits = await loadUnitsForOrders(client, auth.organizationId, prep.plan.order_ids);
           assertParticipatingUnitsUnchanged(prep.units, latestUnits, '整单重排', {
-            requireSameSet: true,
+            requireSameSet: prep.participationScope.mode === 'FULL_ORDER',
           });
+          const expectedResultIds = new Set(prep.units.map((unit) => unit.id));
+          const matchedResultIds = matched
+            ? [
+                ...matched.containers.flatMap((c) => c.placements.map((p) => p.unitId)),
+                ...matched.unplacedUnitIds,
+              ]
+            : [];
+          if (!matched || !sameIds(matchedResultIds, expectedResultIds)) {
+            throw new AppHttpError(
+              409,
+              'OPTIMISTIC_LOCK_CONFLICT',
+              '整单重排结果与参与托盘范围不一致，请重新算柜',
+            );
+          }
 
           const rawContainers = matched.containers.map((c) => ({
             ...c,
@@ -2331,7 +2403,7 @@ export function registerPlanRoutes(
             containerSpecs: prep.master.containerSpecs,
             rule: prep.master.loadingRule,
             repack: prep.master.repackConfig,
-            strategySnapshot: prep.plan.strategy_snapshot_json,
+            strategySnapshot: prep.strategySnapshot,
             oceanRules: prep.master.oceanRules,
             orders: prep.orders,
             fallbackDestCountry: prep.plan.dest_country,
@@ -2345,7 +2417,8 @@ export function registerPlanRoutes(
              SET containers_json = $1::jsonb, total_containers = $2, total_teu = $3,
                  weighted_load_pct = $4, min_ctn_load_pct = $5, total_cargo_kg = $6,
                  unplaced_count = $7, unplaced_unit_ids = $8::text[],
-                 current_version_no = $9, version = version + 1, updated_by = $10, updated_at = NOW()
+                 current_version_no = $9, strategy_snapshot_json = $14::jsonb,
+                 version = version + 1, updated_by = $10, updated_at = NOW()
              WHERE id = $11 AND organization_id = $12 AND version = $13
              RETURNING ${PLAN_SELECT_COLS}`,
             [
@@ -2362,6 +2435,7 @@ export function registerPlanRoutes(
               prep.plan.id,
               auth.organizationId,
               body.expectedVersion,
+              JSON.stringify(prep.strategySnapshot),
             ],
           );
           if (updRes.rows.length === 0) {

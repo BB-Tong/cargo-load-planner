@@ -18,7 +18,7 @@
 
 ### P1 · 高优先级上线前修复
 
-- [ ] **R10-P1-1 · 整单重排保持原参与范围并应用实时 `max_pallets_per_solve` 上限**。范围为 `server/routes/plans.ts` 及路由/实库测试。整单重排按方案原 `participationScope` 确定参与托盘集合（显式选托保持原集合不扩大，全量模式取当前订单全部托盘并将新范围随布局、版本一同写回），启动 Worker 前校验实时 `max_pallets_per_solve` 上限；补调低阈值、订单新增托盘及原显式选托范围的回归断言，拒绝时版本与任务保持不变。 [复审 P1 #1](review-10.md#L25)
+- [x] **R10-P1-1 · 整单重排保持原参与范围并应用实时 `max_pallets_per_solve` 上限**。范围为 `server/routes/plans.ts` 及路由/实库测试。整单重排按方案原 `participationScope` 确定参与托盘集合（显式选托保持原集合不扩大，全量模式取当前订单全部托盘并将新范围随布局、版本一同写回），启动 Worker 前校验实时 `max_pallets_per_solve` 上限；补调低阈值、订单新增托盘及原显式选托范围的回归断言，拒绝时版本与任务保持不变。 [复审 P1 #1](review-10.md#L25)
 - [ ] **R10-P1-2 · 草稿保存与版本回滚复用主数据提交锁消除规则并发窗口**。范围为 `server/routes/plans.ts`、`server/routes/masterData.ts` 及双连接实库并发测试。让草稿保存和版本回滚在订单锁内复用与选定、单柜重排一致的共享主数据提交锁及锁顺序，防止并发修改柜型或规则导致旧参数复验结果落库；补双连接实库并发回归测试。 [复审 P1 #2](review-10.md#L26)
 - [ ] **R10-P1-3 · 整单作废检测到关联订单集合扩大时回滚并按完整集合有序重取锁**。范围为 `server/routes/plans.ts` 及占用/并发实库集成测试。整单作废在持锁后重新查询关联方案与订单，若实际受影响订单集合扩大则回滚并按完整有序集合重试取锁后再协调状态；补与并发算柜、选定交错后的实库一致性回归。 [复审 P1 #3](review-10.md#L27)
 - [ ] **R10-P1-4 · 危险品矩阵 `separate` 隔离间距接入共享硬校验**。范围为 `src/smartpack/engine.ts`、`src/smartpack/hazmatMatrixHardConstraint.test.ts` 及相关规则测试。复用 `src/domain/settings.ts` 与 `src/rules/geometry.ts` 的 `hazmatSeparationM` 隔离距离契约（换算为毫米并允许规则配置覆盖），把 `hazmatMatrix` 中 `separate` 组合的最小间距要求接入共享逐托与柜级硬校验；补贴靠拒止、临界间距与满足隔离距离放行的对照测试。 [复审 P1 #4](review-10.md#L28)

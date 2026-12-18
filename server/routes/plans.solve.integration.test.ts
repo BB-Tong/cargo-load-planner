@@ -1663,6 +1663,192 @@ describe.skipIf(!hasLivePg)(
       }
     }, 60_000);
 
+    it('keeps order-level repack within original participation scope and applies live pallet limit (R10-P1-1)', async () => {
+      await resetOrderState(orderIds);
+      const suffix = crypto.randomBytes(3).toString('hex');
+      const addedUnitIds: string[] = [];
+      const app = await buildApp({
+        env,
+        pool: appPool,
+        logger: false,
+        packingRunner: createWorkerPackingRunner(),
+      });
+      try {
+        const headers = { authorization: `Bearer ${plannerToken}` };
+        const readPlanScope = async (planId: string) =>
+          withTenantTx(appPool, orgId, async (client) => {
+            const res = await client.query<{ strategy_snapshot_json: Record<string, unknown> }>(
+              'SELECT strategy_snapshot_json FROM loading_plans WHERE id = $1 AND organization_id = $2',
+              [planId, orgId],
+            );
+            return res.rows[0]?.strategy_snapshot_json.participationScope as
+              | { mode?: string; unitIds?: string[] }
+              | undefined;
+          });
+        const readLimits = async (planId: string) =>
+          withTenantTx(appPool, orgId, async (client) => {
+            const planRow = (
+              await client.query<{ plan_status: string; version: number }>(
+                'SELECT plan_status, version FROM loading_plans WHERE id = $1 AND organization_id = $2',
+                [planId, orgId],
+              )
+            ).rows[0];
+            const versions = (
+              await client.query<{ cnt: string }>(
+                'SELECT COUNT(*)::text AS cnt FROM loading_plan_versions WHERE organization_id = $1 AND plan_id = $2',
+                [orgId, planId],
+              )
+            ).rows[0];
+            const tasks = (
+              await client.query<{ cnt: string }>(
+                'SELECT COUNT(*)::text AS cnt FROM solve_tasks WHERE organization_id = $1',
+                [orgId],
+              )
+            ).rows[0];
+            return {
+              planStatus: planRow?.plan_status,
+              version: planRow?.version,
+              versions: Number(versions?.cnt ?? 0),
+              tasks: Number(tasks?.cnt ?? 0),
+            };
+          });
+
+        // Part A: full-order repack takes the current order pallet set and writes the new
+        // scope back, but rejects once the live threshold is lowered below the pallet count.
+        const fullSolve = await app.inject({
+          method: 'POST',
+          url: '/api/v1/plans/solve',
+          headers,
+          payload: { orderIds: [orderIds[0]], strategy: DEFAULT_STRATEGY },
+        });
+        expect(fullSolve.statusCode).toBe(201);
+        const fullPlans = fullSolve.json().plans as LoadingPlanCandidate[];
+        const fullCandidate =
+          fullPlans.find((p) => p.unplacedCount === 0 && p.containers[0]?.placements.length) ??
+          fullPlans.find((p) => p.containers[0]?.placements.length)!;
+        expect(fullCandidate).toBeDefined();
+        const fullInitialVersion = fullCandidate.version!;
+        const addedUnitId = await addPalletViaApi(
+          app,
+          headers,
+          orderIds[0],
+          `PLT-R10P11-FULL-${suffix}`,
+        );
+        addedUnitIds.push(addedUnitId);
+
+        await withTenantTx(adminPool, orgId, async (client) => {
+          await client.query(
+            'UPDATE system_thresholds SET max_pallets_per_solve = 1 WHERE organization_id = $1',
+            [orgId],
+          );
+        });
+        const beforeReject = await readLimits(fullCandidate.id);
+        const limitedRes = await app.inject({
+          method: 'POST',
+          url: `/api/v1/plans/${encodeURIComponent(fullCandidate.id)}/repack-order`,
+          headers,
+          payload: { expectedVersion: fullInitialVersion },
+        });
+        expect(limitedRes.statusCode).toBe(400);
+        expect(limitedRes.json().error.code).toBe('PALLET_LIMIT_EXCEEDED');
+        expect(await readLimits(fullCandidate.id)).toEqual(beforeReject);
+
+        await withTenantTx(adminPool, orgId, async (client) => {
+          await client.query(
+            'UPDATE system_thresholds SET max_pallets_per_solve = 300 WHERE organization_id = $1',
+            [orgId],
+          );
+        });
+        const fullRepack = await app.inject({
+          method: 'POST',
+          url: `/api/v1/plans/${encodeURIComponent(fullCandidate.id)}/repack-order`,
+          headers,
+          payload: { expectedVersion: fullInitialVersion },
+        });
+        expect(fullRepack.statusCode).toBe(200);
+        const fullRepacked = fullRepack.json().plan as LoadingPlanCandidate;
+        expect(fullRepacked.version).toBe(fullInitialVersion + 1);
+        const fullResultIds = new Set([
+          ...fullRepacked.containers.flatMap((c) => c.placements.map((p) => p.unitId)),
+          ...fullRepacked.unplacedUnitIds,
+        ]);
+        expect(fullResultIds.has(addedUnitId)).toBe(true);
+        const fullScope = await readPlanScope(fullCandidate.id);
+        expect(fullScope?.mode).toBe('FULL_ORDER');
+        expect(fullScope?.unitIds).toContain(addedUnitId);
+
+        // Part B: explicit selection keeps only its original pallet set after a new pallet
+        // is added, so repack neither expands the scope nor drops the original pallet.
+        await deleteAddedUnits(addedUnitIds);
+        addedUnitIds.length = 0;
+        await resetOrderState(orderIds);
+        const originalUnitId = await withTenantTx(appPool, orgId, async (client) => {
+          const res = await client.query<{ id: string }>(
+            `SELECT id FROM loading_units
+             WHERE organization_id = $1 AND order_id = $2
+             ORDER BY id ASC LIMIT 1`,
+            [orgId, orderIds[0]],
+          );
+          return res.rows[0].id;
+        });
+        const explicitSolve = await app.inject({
+          method: 'POST',
+          url: '/api/v1/plans/solve',
+          headers,
+          payload: {
+            orderIds: [orderIds[0]],
+            unitIds: [originalUnitId],
+            strategy: DEFAULT_STRATEGY,
+          },
+        });
+        expect(explicitSolve.statusCode).toBe(201);
+        const explicitPlans = explicitSolve.json().plans as LoadingPlanCandidate[];
+        const explicitCandidate =
+          explicitPlans.find((p) => p.unplacedCount === 0 && p.containers[0]?.placements.length) ??
+          explicitPlans.find((p) => p.containers[0]?.placements.length)!;
+        expect(explicitCandidate).toBeDefined();
+        const explicitInitialVersion = explicitCandidate.version!;
+        const explicitAddedUnitId = await addPalletViaApi(
+          app,
+          headers,
+          orderIds[0],
+          `PLT-R10P11-EXPL-${suffix}`,
+        );
+        addedUnitIds.push(explicitAddedUnitId);
+
+        const explicitRepack = await app.inject({
+          method: 'POST',
+          url: `/api/v1/plans/${encodeURIComponent(explicitCandidate.id)}/repack-order`,
+          headers,
+          payload: { expectedVersion: explicitInitialVersion },
+        });
+        expect(explicitRepack.statusCode).toBe(200);
+        const explicitRepacked = explicitRepack.json().plan as LoadingPlanCandidate;
+        expect(explicitRepacked.version).toBe(explicitInitialVersion + 1);
+        const explicitResultIds = [
+          ...new Set([
+            ...explicitRepacked.containers.flatMap((c) => c.placements.map((p) => p.unitId)),
+            ...explicitRepacked.unplacedUnitIds,
+          ]),
+        ];
+        expect(explicitResultIds).toEqual([originalUnitId]);
+        expect(await readPlanScope(explicitCandidate.id)).toEqual({
+          mode: 'EXPLICIT',
+          unitIds: [originalUnitId],
+        });
+      } finally {
+        await withTenantTx(adminPool, orgId, async (client) => {
+          await client.query(
+            'UPDATE system_thresholds SET max_pallets_per_solve = 300 WHERE organization_id = $1',
+            [orgId],
+          );
+        });
+        await app.close();
+        await deleteAddedUnits(addedUnitIds);
+        await resetOrderState(orderIds);
+      }
+    }, 120_000);
+
     it('recovers legacy candidates from historical solve records and blocks unrecoverable scope until re-solve (R8-P0-3)', async () => {
       await resetOrderState(orderIds);
       const suffix = crypto.randomBytes(3).toString('hex');
