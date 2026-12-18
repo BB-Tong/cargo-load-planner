@@ -692,3 +692,10 @@
 - **真实门禁验证**：变更前基线 `npm test`（退出码 0，48 passed / 6 skipped，556 passed / 39 skipped，595 total）；变更后 `npm run typecheck`（退出码 0）&& `npm test`（退出码 0，48 passed / 6 skipped，573 passed / 39 skipped，612 total）&& `npm run build`（退出码 0）&& `npm run build:server`（退出码 0）通过；定向 `npx vitest run`：`scene.test.ts` 100 passed、`sequence.test.ts` 5 passed、`engine.test.ts` 33 passed、`hardConstraintOutput.test.ts` 26 passed（均退出码 0） · Commit：`pending-commit`
 - **踩坑 / 新约束**：Node 测试环境无法挂载 R3F/WebGL，拖拽验证为纯函数 + Zustand 订阅写入计数与源码契约，未做真实浏览器帧耗时/手势交互实测；范围外仍存在手动坐标翻转（`src/scene/DropController.tsx:368/383/392`、`src/scene/goods/orientation.ts:15`）及服务端 `server/routes/plans.ts:609/615/616` 的 `localeCompare`，已记录在证据文档「仍然存在的问题」。
 - **下一棒入口**：P1-5 已收口；剩余实库/容器门禁（P0-2 生产 Compose 验收等）由后续任务执行。
+
+### [2026-12-19 02:09] 棒次 #97｜阶段：fix｜切片：P2-4
+- **结果**：`completed`
+- **本棒完成与改动文件**：将 `src/smartpack/pages/Workbench3DPage.tsx` 中 R3-P1-2 既有残余的 92 行硬编码中文中的 91 行迁入 `src/i18n/zh.ts` 与 `src/i18n/en.ts`（同键新增 94 个 `sp.workbench.*` 键，含计数/状态/版本号/编号/尺寸坐标等参数化占位符与英文 `{plural}` 形态），组件一律改为 `t(...)`；P2-4 点名的 `选定此方案`、`废止重算`、`保存修改`、`在 3D 中查看` 等示例行均已迁走。仅保留 `Workbench3DPage.tsx:1192` 的 `h.action.startsWith('无可行方案：')`——它匹配 `src/smartpack/engine.ts:2718` 由纯计算层发出的规则轨迹前缀，是逻辑匹配 token 而非界面文案。同时把阻断原因拼接的 `、` / `；` 改为与文件既有做法一致的 locale 感知分隔符（`locale === 'zh' ? '、' : ', '` / `'；' : '; '`）。`src/smartpack/workbenchCopy.test.ts` 新增 5 例（按 key 而非注释标记/字面量断言：源码仅剩 1 行 CJK 且为引擎匹配 token、全部 94 个新键均通过 `t('...')` 引用、en/zh 键集一致、每个新键 en 无 CJK / zh 含 CJK、英文插值与中文逐字等价）。迁前 `grep -cP '[\x{4e00}-\x{9fff}]'` = 92，迁后 = 1；en/zh 条目数均为 2065（`sp.workbench.*` 各 118），`i18n.test.ts` 键集与占位符一致性断言通过。
+- **真实门禁验证**：`npm run typecheck`（退出码 0）&& `npm test`（退出码 0，48 passed / 6 skipped，578 passed / 39 skipped，617 total）&& `npm run build`（退出码 0）&& `npm run build:server`（退出码 0）通过 · Commit：`pending-commit`
+- **踩坑 / 新约束**：`无可行方案：` 前缀来自纯计算层 `engine.ts` 的中文规则轨迹文本，本切片按要求未改 `engine.ts`，英文 locale 下该规则轨迹诊断仍由引擎输出原样显示；后续若做引擎规则轨迹 i18n，应同步把该匹配改为结构化字段。`docs/changes/20261207-smartpack-saas-backend/state.json` 新增 `P2-4`（`R11-P1`，`done`）并更新 `updatedAt`。
+- **下一棒入口**：P2-4 已收口；剩余 review-p1-batch 中的 P2/P3 非阻断项与实库/容器门禁由后续任务处理。

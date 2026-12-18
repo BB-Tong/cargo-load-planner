@@ -472,8 +472,15 @@
       "status": "done",
       "commit": null,
       "lastError": null
+    },
+    {
+      "id": "P2-4",
+      "milestone": "R11-P1",
+      "status": "done",
+      "commit": null,
+      "lastError": null
     }
   ],
   "blockedReason": null,
-  "updatedAt": "2026-12-19T01:25:44+08:00"
+  "updatedAt": "2026-12-19T02:09:36+08:00"
 }

@@ -1076,8 +1076,8 @@ export function Workbench3DPage() {
   if (!scopeReady) {
     return (
       <Card className="p-8 text-center">
-        <div className="text-sm font-semibold text-ink">正在同步当前账号的装柜工作台…</div>
-        <p className="mt-1 text-xs text-muted">完成当前身份与授权范围校验后显示方案数据。</p>
+        <div className="text-sm font-semibold text-ink">{t('sp.workbench.syncingTitle')}</div>
+        <p className="mt-1 text-xs text-muted">{t('sp.workbench.syncingHint')}</p>
       </Card>
     );
   }
@@ -1085,10 +1085,10 @@ export function Workbench3DPage() {
   if (!currentPlan) {
     return (
       <Card className="p-8 text-center">
-        <div className="text-sm font-semibold text-ink">暂无装柜方案</div>
-        <p className="mt-1 text-xs text-muted">请先前往「① 订单与打托」选择 KD 订单并生成装柜方案。</p>
+        <div className="text-sm font-semibold text-ink">{t('sp.workbench.noPlanTitle')}</div>
+        <p className="mt-1 text-xs text-muted">{t('sp.workbench.noPlanHint')}</p>
         <Button className="mt-4" variant="primary" onClick={() => setPage('orders')}>
-          前往订单与打托
+          {t('sp.workbench.goToOrders')}
         </Button>
       </Card>
     );
@@ -1097,8 +1097,8 @@ export function Workbench3DPage() {
   if (!matchedDraft) {
     return (
       <Card className="p-8 text-center">
-        <div className="text-sm font-semibold text-ink">正在切换装柜方案视图…</div>
-        <p className="mt-1 text-xs text-muted">等待当前方案与 3D 草稿绑定完成后再渲染视口。</p>
+        <div className="text-sm font-semibold text-ink">{t('sp.workbench.switchingPlanTitle')}</div>
+        <p className="mt-1 text-xs text-muted">{t('sp.workbench.switchingPlanHint')}</p>
       </Card>
     );
   }
@@ -1166,6 +1166,8 @@ export function Workbench3DPage() {
     locale,
   });
   const jobOutputBlocked = planQualification.blocked;
+  const listSeparator = locale === 'zh' ? '、' : ', ';
+  const entrySeparator = locale === 'zh' ? '；' : '; ';
   const blockerReasons = [
     ...planQualification.blockers.map((b) =>
       t('sp.workbench.blockerItem', {
@@ -1176,14 +1178,16 @@ export function Workbench3DPage() {
             (f) =>
               `${t(HARD_CHECK_LABEL_KEYS[f.code] ?? 'sp.check.UNKNOWN')}(${f.actualText} / ${f.thresholdText})`,
           )
-          .join('、'),
+          .join(listSeparator),
       }),
     ),
     ...(planQualification.unplacedCount > 0
       ? [t('sp.workbench.unplacedBlockers', { count: planQualification.unplacedCount })]
       : []),
-  ].join('；');
+  ].join(entrySeparator);
   const hasRecommendedCandidate = Boolean(effectiveRecommendedPlan);
+  // Domain rule-hit text is emitted by the pure engine layer in zh; this prefix is a
+  // machine-matched token used to pick the no-feasible-plan diagnostics, not UI copy.
   const noFeasibleDiagnostics = currentPlan.ruleHits
     .filter((h) => h.stepNo === 10 && h.action.startsWith('无可行方案：'))
     .map((h) => h.action);
@@ -1461,7 +1465,7 @@ export function Workbench3DPage() {
       <Card className="flex flex-wrap items-center justify-between gap-2.5 px-4 py-2.5">
         <div className="flex flex-wrap items-center gap-2">
           <select
-            aria-label="切换订单批次方案"
+            aria-label={t('sp.workbench.taskSwitcherAriaLabel')}
             value={currentPlan.taskNo}
             onChange={(e) => {
               const grp = taskGroups.find((g) => g.taskNo === e.target.value);
@@ -1481,7 +1485,11 @@ export function Workbench3DPage() {
             {displayPlans.map((p) => {
               const active = p.id === currentPlan.id;
               const shortTitle =
-                p.strategyCode === 'MAX_UTIL' ? '方案A · 极致' : p.strategyCode === 'MIN_TEU' ? '方案B · 少当量' : '方案C · 均衡';
+                p.strategyCode === 'MAX_UTIL'
+                  ? t('sp.workbench.strategyMaxUtil')
+                  : p.strategyCode === 'MIN_TEU'
+                    ? t('sp.workbench.strategyMinTeu')
+                    : t('sp.workbench.strategyBalanced');
               return (
                 <button
                   key={p.id}
@@ -1501,13 +1509,13 @@ export function Workbench3DPage() {
           </div>
 
           <Button size="sm" variant="ghost" icon={<Columns3 className="h-3.5 w-3.5" />} onClick={() => setCompareModalOpen(true)}>
-            并排对比
+            {t('sp.workbench.compareButton')}
           </Button>
           <Button size="sm" variant="ghost" icon={<ListChecks className="h-3.5 w-3.5" />} onClick={() => setRulesModalOpen(true)}>
-            规则轨迹 ({currentPlan.ruleHits.length})
+            {t('sp.workbench.ruleTraceButton', { count: currentPlan.ruleHits.length })}
           </Button>
           <Button size="sm" variant="ghost" icon={<FileSpreadsheet className="h-3.5 w-3.5" />} onClick={() => setSummaryModalOpen(true)}>
-            柜级总览 ({effectiveContainers.length})
+            {t('sp.workbench.containerSummaryButton', { count: effectiveContainers.length })}
           </Button>
         </div>
 
@@ -1517,7 +1525,7 @@ export function Workbench3DPage() {
             v{currentVersionNo}
           </span>
           <span className="rounded bg-canvas px-2 py-1 text-[11px] font-semibold text-ink-soft">
-            状态: {currentPlan.planStatus}
+            {t('sp.workbench.statusLabel', { status: currentPlan.planStatus })}
           </span>
           <Button
             size="sm"
@@ -1528,7 +1536,7 @@ export function Workbench3DPage() {
               void fetchPlanVersions(currentPlan.id);
             }}
           >
-            历史版本
+            {t('sp.workbench.historyButton')}
           </Button>
           {canEditPlan && currentPlan.planStatus === 'CANDIDATE' && (
             <>
@@ -1556,7 +1564,7 @@ export function Workbench3DPage() {
                 }
                 onClick={() => selectPlan(currentPlan.id)}
               >
-                选定此方案
+                {t('sp.workbench.selectPlan')}
               </Button>
             </>
           )}
@@ -1586,7 +1594,7 @@ export function Workbench3DPage() {
           )}
           {canWriteRole && currentPlan.planStatus === 'SELECTED' && currentPlan.orderIds[0] && (
             <Button size="sm" variant="danger" icon={<Ban className="h-3.5 w-3.5" />} onClick={() => voidOrderPlans(currentPlan.orderIds[0])}>
-              废止重算
+              {t('sp.workbench.voidOrderPlans')}
             </Button>
           )}
         </div>
@@ -1701,10 +1709,14 @@ export function Workbench3DPage() {
           <Lock className="h-3.5 w-3.5 shrink-0 text-muted" />
           <span>
             {isLockedStatus
-              ? `当前方案状态为 ${currentPlan.planStatus}，已进入锁定只读模式（仅可查看 3D、导出施工图/步骤卡${
-                  canWriteRole && currentPlan.planStatus === 'SELECTED' ? '，或点击「废止重算」重新排柜' : ''
-                }）。`
-              : '当前账号角色仅支持 3D 只读预览、查看版本历史与导出步骤卡，无方案修改权限。'}
+              ? t('sp.workbench.lockedStatusBanner', {
+                  status: currentPlan.planStatus,
+                  replanHint:
+                    canWriteRole && currentPlan.planStatus === 'SELECTED'
+                      ? t('sp.workbench.lockedStatusReplanHint')
+                      : '',
+                })
+              : t('sp.workbench.readOnlyRoleBanner')}
           </span>
         </div>
       )}
@@ -1715,10 +1727,10 @@ export function Workbench3DPage() {
         <Card className="flex w-full shrink-0 flex-col gap-3 p-3.5 lg:w-60">
           <div className="flex items-center justify-between border-b border-line pb-2">
             <div>
-              <div className="text-xs font-semibold text-ink">本方案柜清单</div>
+              <div className="text-xs font-semibold text-ink">{t('sp.workbench.containerListTitle')}</div>
               <div className="num font-mono text-[10.5px] text-muted">{currentPlan.planNo}</div>
             </div>
-            {matchedDraft.dirty && <span className="rounded bg-warn-soft px-1.5 py-0.5 text-[10px] font-semibold text-warn">未保存</span>}
+            {matchedDraft.dirty && <span className="rounded bg-warn-soft px-1.5 py-0.5 text-[10px] font-semibold text-warn">{t('sp.workbench.unsavedBadge')}</span>}
           </div>
 
           {canEditPlan && (
@@ -1730,7 +1742,7 @@ export function Workbench3DPage() {
               onClick={repackDraftOrder}
               className="w-full"
             >
-              {savingDraft ? '服务端算柜中...' : '订单全量重算'}
+              {savingDraft ? t('sp.workbench.repackOrderBusy') : t('sp.workbench.repackOrderButton')}
             </Button>
           )}
 
@@ -1757,8 +1769,14 @@ export function Workbench3DPage() {
                     <span className="num font-mono font-semibold text-ok">{c.volumeLoadPct}%</span>
                   </div>
                   <div className="num mt-1 flex items-center justify-between font-mono text-[10.5px] text-muted">
-                    <span>{c.unitCount}托 · {c.cargoWeightKg}kg</span>
-                    <span>{c.virtualCtnNo ? c.virtualCtnNo.slice(-5) : '草稿'}</span>
+                    <span>
+                      {t('sp.workbench.containerUnitsMeta', {
+                        unitCount: c.unitCount,
+                        cargoWeightKg: c.cargoWeightKg,
+                        plural: c.unitCount === 1 ? '' : 's',
+                      })}
+                    </span>
+                    <span>{c.virtualCtnNo ? c.virtualCtnNo.slice(-5) : t('sp.workbench.draftLabel')}</span>
                   </div>
                 </div>
               );
@@ -1766,12 +1784,12 @@ export function Workbench3DPage() {
           </div>
 
           <div className="mt-auto border-t border-line pt-2.5 text-[11px] text-muted">
-            <div className="mb-1.5 font-semibold uppercase tracking-wider text-[10px]">承重等级与危规图例</div>
+            <div className="mb-1.5 font-semibold uppercase tracking-wider text-[10px]">{t('sp.workbench.bearingLegendTitle')}</div>
             <div className="grid grid-cols-2 gap-1">
-              <span className="flex items-center gap-1"><i className="h-2.5 w-2.5 rounded-sm bg-[#1e40af]" /> A 只能放底</span>
-              <span className="flex items-center gap-1"><i className="h-2.5 w-2.5 rounded-sm bg-[#0284c7]" /> B 可放底</span>
-              <span className="flex items-center gap-1"><i className="h-2.5 w-2.5 rounded-sm bg-[#15803d]" /> C 可叠放</span>
-              <span className="flex items-center gap-1"><i className="h-2.5 w-2.5 rounded-sm bg-[#f59e0b]" /> D 必须顶层</span>
+              <span className="flex items-center gap-1"><i className="h-2.5 w-2.5 rounded-sm bg-[#1e40af]" /> {t('sp.workbench.bearingLegendA')}</span>
+              <span className="flex items-center gap-1"><i className="h-2.5 w-2.5 rounded-sm bg-[#0284c7]" /> {t('sp.workbench.bearingLegendB')}</span>
+              <span className="flex items-center gap-1"><i className="h-2.5 w-2.5 rounded-sm bg-[#15803d]" /> {t('sp.workbench.bearingLegendC')}</span>
+              <span className="flex items-center gap-1"><i className="h-2.5 w-2.5 rounded-sm bg-[#f59e0b]" /> {t('sp.workbench.bearingLegendD')}</span>
             </div>
           </div>
         </Card>
@@ -1784,20 +1802,23 @@ export function Workbench3DPage() {
                 <div className="text-xs text-muted">
                   {canEditDraft ? (
                     <>
-                      拖拽调位（红框阻断）· 月台拖入 · <kbd className="rounded border border-line px-1 font-mono">R</kbd> 旋转 ·{' '}
-                      <kbd className="rounded border border-line px-1 font-mono">Del</kbd> 移至月台
+                      {t('sp.workbench.editHintDrag')}
+                      <kbd className="rounded border border-line px-1 font-mono">R</kbd>
+                      {t('sp.workbench.editHintAfterRotateKey')}
+                      <kbd className="rounded border border-line px-1 font-mono">Del</kbd>
+                      {t('sp.workbench.editHintAfterDelKey')}
                     </>
                   ) : (
                     <span>
                       {draftEditLocked
                         ? t('sp.workbench.draftEditLocked')
-                        : '只读预览模式 · 可自由旋转/缩放视角并点击托盘核对步骤明细'}
+                        : t('sp.workbench.readOnlyViewportHint')}
                     </span>
                   )}
                 </div>
                 <div className="flex flex-wrap items-center gap-2 text-xs">
                   <div className="flex items-center gap-1">
-                    <span className="text-muted">柜型</span>
+                    <span className="text-muted">{t('sp.workbench.containerTypeLabel')}</span>
                     <select
                       disabled={!canEditDraft || savingDraft}
                       value={activeCtn.containerCode}
@@ -1820,7 +1841,7 @@ export function Workbench3DPage() {
                         disabled={savingDraft || draftEditLocked}
                         onClick={() => repackDraftSingleContainer(activeCtn.id)}
                       >
-                        单柜重算
+                        {t('sp.workbench.repackContainerButton')}
                       </Button>
                       <Button
                         size="sm"
@@ -1829,7 +1850,7 @@ export function Workbench3DPage() {
                         disabled={savingDraft || draftEditLocked}
                         onClick={saveEditorDraft}
                       >
-                        {savingDraft ? '保存中...' : '保存修改'}
+                        {savingDraft ? t('sp.workbench.savingButton') : t('sp.workbench.saveButton')}
                       </Button>
                     </>
                   )}
@@ -1858,22 +1879,34 @@ export function Workbench3DPage() {
                 <div className="flex items-center justify-between font-semibold text-ink">
                   <span className="truncate">{selectedPlacement.unitName}</span>
                   <span className="num rounded bg-ink px-1.5 py-0.5 font-mono text-[10px] text-white">
-                    第{selectedPlacement.loadStepNo}步
+                    {t('sp.workbench.stepBadge', { step: selectedPlacement.loadStepNo })}
                   </span>
                 </div>
                 <div className="num mt-1 font-mono text-[11px] text-ink-soft">
-                  {selectedPlacement.unitCode} · 承重 {selectedPlacement.bearingLevel} · {selectedPlacement.grossWeightKg}kg
+                  {t('sp.workbench.unitMetaLine', {
+                    unitCode: selectedPlacement.unitCode,
+                    bearingLevel: selectedPlacement.bearingLevel,
+                    grossWeightKg: selectedPlacement.grossWeightKg,
+                  })}
                 </div>
                 <div className="num mt-0.5 font-mono text-[11px] text-muted">
-                  尺寸 {selectedPlacement.sizeXMm}×{selectedPlacement.sizeYMm}×{selectedPlacement.sizeZMm}mm
+                  {t('sp.workbench.unitSizeLine', {
+                    x: selectedPlacement.sizeXMm,
+                    y: selectedPlacement.sizeYMm,
+                    z: selectedPlacement.sizeZMm,
+                  })}
                 </div>
                 <div className="num mt-0.5 font-mono text-[11px] text-accent-strong">
-                  坐标 ({selectedPlacement.posXMm}, {selectedPlacement.posYMm}, {selectedPlacement.posZMm}) mm
+                  {t('sp.workbench.unitPositionLine', {
+                    x: selectedPlacement.posXMm,
+                    y: selectedPlacement.posYMm,
+                    z: selectedPlacement.posZMm,
+                  })}
                 </div>
                 {canEditPlan && (
                   <div className="mt-2 flex gap-1.5">
                     <Button size="sm" variant="secondary" icon={<RotateCw className="h-3 w-3" />} onClick={handleRotateSelected} disabled={draftEditLocked} className="flex-1">
-                      旋转90°
+                      {t('sp.workbench.rotate90Button')}
                     </Button>
                     <Button
                       size="sm"
@@ -1883,22 +1916,22 @@ export function Workbench3DPage() {
                       disabled={draftEditLocked}
                       className="flex-1"
                     >
-                      移出
+                      {t('sp.workbench.removeButton')}
                     </Button>
                   </div>
                 )}
               </div>
             ) : (
               <div className="rounded-lg border border-line bg-canvas p-3 text-xs text-muted">
-                点击 3D 场景中的任意托盘或底部表格行，可查看精准坐标与进行旋转/移出操作。
+                {t('sp.workbench.selectUnitHint')}
               </div>
             )}
 
             {/* CTU 3-Segment Axial Balance Bar */}
             <div className="rounded-lg border border-line bg-canvas/50 p-3 text-xs">
               <div className="flex items-center justify-between font-semibold text-ink">
-                <span>CTU 轴向 3 段配重</span>
-                <span className="num font-mono text-[10.5px] text-muted">上限 ≤45%</span>
+                <span>{t('sp.workbench.ctuBalanceTitle')}</span>
+                <span className="num font-mono text-[10.5px] text-muted">{t('sp.workbench.ctuBalanceLimit')}</span>
               </div>
               <div className="mt-2 grid grid-cols-3 gap-1.5 text-center font-mono text-[11px]">
                 {activeCtn.checks.segmentSharesPct.map((pct, i) => {
@@ -1906,7 +1939,13 @@ export function Workbench3DPage() {
                   const over = isEnd && pct > 45;
                   return (
                     <div key={i} className="rounded border border-line bg-card p-1.5">
-                      <div className="text-[10px] text-muted">{i === 0 ? '前段' : i === 1 ? '中段' : '门段'}</div>
+                      <div className="text-[10px] text-muted">
+                        {i === 0
+                          ? t('sp.workbench.segmentFront')
+                          : i === 1
+                            ? t('sp.workbench.segmentMiddle')
+                            : t('sp.workbench.segmentDoor')}
+                      </div>
                       <div className={`num font-semibold ${over ? 'text-bad' : 'text-ink'}`}>{pct}%</div>
                       <div className="mt-1 h-1.5 w-full overflow-hidden rounded-full bg-canvas">
                         <div className={`h-full ${over ? 'bg-bad' : 'bg-accent'}`} style={{ width: `${Math.min(100, pct * 1.6)}%` }} />
@@ -1920,7 +1959,7 @@ export function Workbench3DPage() {
             {/* Maritime Tri-State Checks */}
             <div className="space-y-1.5 text-xs">
               <div className="flex items-center justify-between font-semibold text-ink">
-                <span>海运物理三态体检</span>
+                <span>{t('sp.workbench.triStateTitle')}</span>
                 <span
                   className={`rounded px-1.5 py-0.5 text-[10px] font-semibold ${
                     activeCtn.checks.triState === 'PASS'
@@ -1952,7 +1991,7 @@ export function Workbench3DPage() {
             {/* Maritime Sway Bracing Suggestions */}
             {activeCtn.checks.braceSuggestions.length > 0 && (
               <div className="mt-auto rounded-lg border border-warn/30 bg-warn-soft p-2.5 text-[11px] text-warn">
-                <div className="font-semibold">海运加固与安全提示</div>
+                <div className="font-semibold">{t('sp.workbench.braceSuggestionsTitle')}</div>
                 <ul className="mt-1 list-disc space-y-0.5 pl-4">
                   {activeCtn.checks.braceSuggestions.map((s, i) => (
                     <li key={i}>{s}</li>
@@ -1980,7 +2019,9 @@ export function Workbench3DPage() {
               ]}
             />
             <span className="num font-mono text-xs text-muted">
-              当前柜 VGM: <b className="text-ink">{activeCtn.checks.vgmWeightKg.toLocaleString()} kg</b> · 满载率{' '}
+              {t('sp.workbench.currentVgmPrefix')}
+              <b className="text-ink">{activeCtn.checks.vgmWeightKg.toLocaleString()} kg</b>
+              {t('sp.workbench.currentVgmSeparator')}
               <b className="text-ok">{activeCtn.volumeLoadPct}%</b>
             </span>
           </div>
@@ -1990,13 +2031,13 @@ export function Workbench3DPage() {
               <table className="w-full text-left text-xs">
                 <thead className="border-b border-line bg-canvas/70 text-muted">
                   <tr>
-                    <th className="px-2 py-2 font-medium">进门步序</th>
-                    <th className="px-2 py-2 font-medium">托盘号</th>
-                    <th className="px-2 py-2 font-medium">零件名称</th>
-                    <th className="px-2 py-2 font-medium">长×宽×高 (mm)</th>
-                    <th className="px-2 py-2 font-medium">定位坐标 (X,Y,Z)</th>
-                    <th className="px-2 py-2 font-medium">承重 / 危规</th>
-                    <th className="px-2 py-2 text-right font-medium">操作</th>
+                    <th className="px-2 py-2 font-medium">{t('sp.workbench.colLoadingStep')}</th>
+                    <th className="px-2 py-2 font-medium">{t('sp.workbench.colPalletNo')}</th>
+                    <th className="px-2 py-2 font-medium">{t('sp.workbench.colPartName')}</th>
+                    <th className="px-2 py-2 font-medium">{t('sp.workbench.colDimensionsMm')}</th>
+                    <th className="px-2 py-2 font-medium">{t('sp.workbench.colPositionXyz')}</th>
+                    <th className="px-2 py-2 font-medium">{t('sp.workbench.colBearingHazmat')}</th>
+                    <th className="px-2 py-2 text-right font-medium">{t('sp.workbench.colActions')}</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -2008,7 +2049,7 @@ export function Workbench3DPage() {
                         p.unitId === matchedDraft.selectedUnitId ? 'bg-accent-soft/60' : 'hover:bg-black/[0.02]'
                       }`}
                     >
-                      <td className="num px-2 py-1.5 font-mono font-semibold text-accent-strong">第 {p.loadStepNo} 步</td>
+                      <td className="num px-2 py-1.5 font-mono font-semibold text-accent-strong">{t('sp.workbench.stepCell', { step: p.loadStepNo })}</td>
                       <td className="num px-2 py-1.5 font-mono">{p.unitCode}</td>
                       <td className="px-2 py-1.5 text-ink">{p.unitName}</td>
                       <td className="num px-2 py-1.5 font-mono text-ink-soft">
@@ -2018,7 +2059,7 @@ export function Workbench3DPage() {
                         ({p.posXMm}, {p.posYMm}, {p.posZMm})
                       </td>
                       <td className="px-2 py-1.5 font-mono">
-                        {p.bearingLevel} · {p.isHazmat ? <span className="text-bad">危品</span> : '普货'}
+                        {p.bearingLevel} · {p.isHazmat ? <span className="text-bad">{t('sp.workbench.hazmatTag')}</span> : t('sp.workbench.generalCargoTag')}
                       </td>
                       <td className="px-2 py-1.5 text-right">
                         {canEditPlan ? (
@@ -2031,10 +2072,10 @@ export function Workbench3DPage() {
                               removeUnitFromDraft(activeCtn.id, p.unitId);
                             }}
                           >
-                            移出
+                            {t('sp.workbench.removeButton')}
                           </Button>
                         ) : (
-                          <span className="text-[11px] text-muted">只读</span>
+                          <span className="text-[11px] text-muted">{t('sp.workbench.readOnlyTag')}</span>
                         )}
                       </td>
                     </tr>
@@ -2047,12 +2088,12 @@ export function Workbench3DPage() {
               <table className="w-full text-left text-xs">
                 <thead className="border-b border-line bg-canvas/70 text-muted">
                   <tr>
-                    <th className="px-2 py-2 font-medium">托盘号</th>
-                    <th className="px-2 py-2 font-medium">零件名称</th>
-                    <th className="px-2 py-2 font-medium">长×宽×高 (mm)</th>
-                    <th className="px-2 py-2 font-medium">毛重 (kg)</th>
-                    <th className="px-2 py-2 font-medium">承重等级</th>
-                    <th className="px-2 py-2 text-right font-medium">操作</th>
+                    <th className="px-2 py-2 font-medium">{t('sp.workbench.colPalletNo')}</th>
+                    <th className="px-2 py-2 font-medium">{t('sp.workbench.colPartName')}</th>
+                    <th className="px-2 py-2 font-medium">{t('sp.workbench.colDimensionsMm')}</th>
+                    <th className="px-2 py-2 font-medium">{t('sp.workbench.colGrossWeightKg')}</th>
+                    <th className="px-2 py-2 font-medium">{t('sp.workbench.colBearingLevel')}</th>
+                    <th className="px-2 py-2 text-right font-medium">{t('sp.workbench.colActions')}</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -2074,10 +2115,10 @@ export function Workbench3DPage() {
                             disabled={draftEditLocked}
                             onClick={() => addUnitToDraft(activeCtn.id, u.id)}
                           >
-                            装入当前柜
+                            {t('sp.workbench.loadIntoContainer')}
                           </Button>
                         ) : (
-                          <span className="text-[11px] text-muted">只读</span>
+                          <span className="text-[11px] text-muted">{t('sp.workbench.readOnlyTag')}</span>
                         )}
                       </td>
                     </tr>
@@ -2085,7 +2126,7 @@ export function Workbench3DPage() {
                   {(bottomTab === 'removed' ? matchedDraft.removedUnits : unplannedUnits).length === 0 && (
                     <tr>
                       <td colSpan={6} className="py-6 text-center text-muted">
-                        当前列表为空
+                        {t('sp.workbench.emptyList')}
                       </td>
                     </tr>
                   )}
@@ -2101,7 +2142,7 @@ export function Workbench3DPage() {
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4">
           <Card className="w-full max-w-5xl p-6">
             <div className="flex items-center justify-between border-b border-line pb-3">
-              <h3 className="text-base font-semibold text-ink">3 套候选装柜方案并排指标对比</h3>
+              <h3 className="text-base font-semibold text-ink">{t('sp.workbench.compareModalTitle')}</h3>
               <button onClick={() => setCompareModalOpen(false)} className="rounded p-1 text-muted hover:bg-black/5">
                 <X className="h-4 w-4" />
               </button>
@@ -2116,11 +2157,11 @@ export function Workbench3DPage() {
                   </div>
                   <div className="mt-1 font-medium text-ink-soft">{p.strategyLabel}</div>
                   <div className="mt-3 space-y-1.5 rounded-lg bg-canvas p-3 font-mono">
-                    <div className="flex justify-between"><span>加权平均装载率</span><b className="text-ok">{p.weightedLoadPct}%</b></div>
-                    <div className="flex justify-between"><span>最低单柜装载率</span><b>{p.minCtnLoadPct}%</b></div>
-                    <div className="flex justify-between"><span>总柜数 / 当量</span><b>{p.totalContainers} 柜 / {p.totalTeu} TEU</b></div>
-                    <div className="flex justify-between"><span>总货重</span><b>{p.totalCargoKg.toLocaleString()} kg</b></div>
-                    <div className="flex justify-between"><span>柜型组合</span><b>{p.containers.map((c) => c.containerCode).join('+')}</b></div>
+                    <div className="flex justify-between"><span>{t('sp.workbench.compareWeightedLoad')}</span><b className="text-ok">{p.weightedLoadPct}%</b></div>
+                    <div className="flex justify-between"><span>{t('sp.workbench.compareMinContainerLoad')}</span><b>{p.minCtnLoadPct}%</b></div>
+                    <div className="flex justify-between"><span>{t('sp.workbench.compareTotalContainers')}</span><b>{t('sp.workbench.compareTotalContainersValue', { containers: p.totalContainers, teu: p.totalTeu, plural: p.totalContainers === 1 ? '' : 's' })}</b></div>
+                    <div className="flex justify-between"><span>{t('sp.workbench.compareTotalCargoWeight')}</span><b>{p.totalCargoKg.toLocaleString()} kg</b></div>
+                    <div className="flex justify-between"><span>{t('sp.workbench.compareContainerMix')}</span><b>{p.containers.map((c) => c.containerCode).join('+')}</b></div>
                   </div>
                   {p.vetoReason && <div className="mt-2 rounded bg-bad-soft p-2 text-[11px] text-bad">{p.vetoReason}</div>}
                   <div className="mt-3 flex justify-end gap-2">
@@ -2132,7 +2173,7 @@ export function Workbench3DPage() {
                         setCompareModalOpen(false);
                       }}
                     >
-                      在 3D 中查看
+                      {t('sp.workbench.viewIn3d')}
                     </Button>
                     {canWriteRole && p.planStatus === 'CANDIDATE' && (
                       <Button
@@ -2149,7 +2190,7 @@ export function Workbench3DPage() {
                           setCompareModalOpen(false);
                         }}
                       >
-                        选定此方案
+                        {t('sp.workbench.selectPlan')}
                       </Button>
                     )}
                   </div>
@@ -2165,7 +2206,7 @@ export function Workbench3DPage() {
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4">
           <Card className="w-full max-w-2xl p-6">
             <div className="flex items-center justify-between border-b border-line pb-3">
-              <h3 className="text-sm font-semibold text-ink">规则命中轨迹（第 1–10 步）· {currentPlan.planNo}</h3>
+              <h3 className="text-sm font-semibold text-ink">{t('sp.workbench.rulesModalTitle', { planNo: currentPlan.planNo })}</h3>
               <button onClick={() => setRulesModalOpen(false)} className="rounded p-1 text-muted hover:bg-black/5">
                 <X className="h-4 w-4" />
               </button>
@@ -2175,7 +2216,7 @@ export function Workbench3DPage() {
                 <div key={r.seq} className="rounded-lg border border-line bg-canvas/50 p-2.5">
                   <div className="flex items-center justify-between">
                     <span className="font-semibold text-ink">
-                      步骤 {r.stepNo} · {r.ruleName}
+                      {t('sp.workbench.ruleStepLine', { step: r.stepNo, ruleName: r.ruleName })}
                     </span>
                     <span
                       className={`rounded px-1.5 py-0.5 text-[10px] font-semibold ${
@@ -2198,7 +2239,7 @@ export function Workbench3DPage() {
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4">
           <Card className="w-full max-w-4xl p-6">
             <div className="flex items-center justify-between border-b border-line pb-3">
-              <h3 className="text-sm font-semibold text-ink">柜级方案总览与部分废止 · {currentPlan.planNo}</h3>
+              <h3 className="text-sm font-semibold text-ink">{t('sp.workbench.summaryModalTitle', { planNo: currentPlan.planNo })}</h3>
               <button onClick={() => setSummaryModalOpen(false)} className="rounded p-1 text-muted hover:bg-black/5">
                 <X className="h-4 w-4" />
               </button>
@@ -2207,14 +2248,14 @@ export function Workbench3DPage() {
               <table className="w-full text-left text-xs">
                 <thead className="border-b border-line bg-canvas/70 text-muted">
                   <tr>
-                    <th className="px-2 py-2">选框</th>
-                    <th className="px-2 py-2">虚拟柜号</th>
-                    <th className="px-2 py-2">柜型</th>
-                    <th className="px-2 py-2">货重 / VGM</th>
-                    <th className="px-2 py-2">满载率</th>
-                    <th className="px-2 py-2">3段配重</th>
-                    <th className="px-2 py-2">状态</th>
-                    <th className="px-2 py-2 text-right">操作</th>
+                    <th className="px-2 py-2">{t('sp.workbench.colSelect')}</th>
+                    <th className="px-2 py-2">{t('sp.workbench.colVirtualCtnNo')}</th>
+                    <th className="px-2 py-2">{t('sp.workbench.containerTypeLabel')}</th>
+                    <th className="px-2 py-2">{t('sp.workbench.colCargoWeightVgm')}</th>
+                    <th className="px-2 py-2">{t('sp.workbench.colVolumeLoad')}</th>
+                    <th className="px-2 py-2">{t('sp.workbench.colSegmentBalance')}</th>
+                    <th className="px-2 py-2">{t('sp.workbench.colStatus')}</th>
+                    <th className="px-2 py-2 text-right">{t('sp.workbench.colActions')}</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -2231,12 +2272,18 @@ export function Workbench3DPage() {
                           className="accent-accent"
                         />
                       </td>
-                      <td className="num px-2 py-2 font-mono font-semibold">{c.virtualCtnNo ?? `草稿#${c.containerSeq}`}</td>
+                      <td className="num px-2 py-2 font-mono font-semibold">{c.virtualCtnNo ?? t('sp.workbench.draftContainerNo', { seq: c.containerSeq })}</td>
                       <td className="px-2 py-2 font-semibold">{c.containerCode}</td>
                       <td className="num px-2 py-2 font-mono">{c.cargoWeightKg} / {c.checks.vgmWeightKg}kg</td>
                       <td className="num px-2 py-2 font-mono font-semibold text-ok">{c.volumeLoadPct}%</td>
                       <td className="num px-2 py-2 font-mono">{c.checks.segmentSharesPct.join(' / ')}%</td>
-                      <td className="px-2 py-2">{c.status === 'WAIT_OP' ? '待作业' : c.status === 'OPERATED' ? '已作业' : '废止'}</td>
+                      <td className="px-2 py-2">
+                        {c.status === 'WAIT_OP'
+                          ? t('sp.workbench.containerStatusWaitOp')
+                          : c.status === 'OPERATED'
+                            ? t('sp.workbench.containerStatusOperated')
+                            : t('sp.workbench.containerStatusVoided')}
+                      </td>
                       <td className="px-2 py-2 text-right">
                         <Button
                           size="sm"
@@ -2246,7 +2293,7 @@ export function Workbench3DPage() {
                             setSummaryModalOpen(false);
                           }}
                         >
-                          切到此柜
+                          {t('sp.workbench.switchToContainer')}
                         </Button>
                       </td>
                     </tr>
@@ -2266,7 +2313,7 @@ export function Workbench3DPage() {
                     setSummaryModalOpen(false);
                   }}
                 >
-                  取消选中柜 (部分废止释放托盘)
+                  {t('sp.workbench.voidSelectedContainers')}
                 </Button>
               </div>
             )}
