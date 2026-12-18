@@ -132,8 +132,9 @@ UNTRACKED_OUTSIDE="$(
   done
 )"
 if [[ -n "$UNTRACKED_OUTSIDE" ]]; then
-  echo "[PREFLIGHT WARN] Untracked files outside $CHANGE_DIR detected (not blocking):" >&2
+  echo "[PREFLIGHT FAIL] Untracked files outside $CHANGE_DIR detected. Commit, stash, or remove them before running:" >&2
   echo "$UNTRACKED_OUTSIDE" | sed 's/^/  - /' >&2
+  exit 1
 fi
 
 # 7. Required CLIs in PATH

@@ -524,13 +524,55 @@ def restore_clean_worktree(
             target.unlink(missing_ok=True)
 
 
-def safe_auto_commit(repo_root: Path, commit_msg: str) -> str | None:
-    run_cmd(["git", "add", "-A"], repo_root)
+def _is_sensitive_path(rel_path: str) -> bool:
+    norm = rel_path.strip()
+    return any(norm == p or norm.startswith(p) or f"/{p}" in norm for p in SENSITIVE_PATH_PATTERNS)
+
+
+def safe_auto_commit(
+    repo_root: Path,
+    commit_msg: str,
+    *,
+    allowed_paths: list[str] | None = None,
+    exclude_untracked: set[str] | None = None,
+) -> str | None:
+    excluded = set(exclude_untracked or set())
+    if allowed_paths is not None:
+        to_stage: list[str] = []
+        for rel in allowed_paths:
+            norm = rel.strip()
+            if not norm or _is_sensitive_path(norm) or norm in excluded:
+                continue
+            tracked = run_cmd(["git", "ls-files", "--error-unmatch", "--", norm], repo_root).returncode == 0
+            if tracked or (repo_root / norm).exists():
+                to_stage.append(norm)
+        if to_stage:
+            run_cmd(["git", "add", "--", *to_stage], repo_root)
+    else:
+        run_cmd(["git", "add", "-u"], repo_root)
+        new_untracked = [
+            rel
+            for rel in sorted(get_untracked_files(repo_root) - excluded)
+            if not _is_sensitive_path(rel)
+        ]
+        if new_untracked:
+            run_cmd(["git", "add", "--", *new_untracked], repo_root)
+
     staged = run_cmd(["git", "diff", "--cached", "--name-only"], repo_root)
-    for rel in staged.stdout.splitlines():
-        norm = rel.strip()
-        if any(norm == p or norm.startswith(p) or f"/{p}" in norm for p in SENSITIVE_PATH_PATTERNS):
+    staged_lines = [line.strip() for line in staged.stdout.splitlines() if line.strip()]
+    leaked_excluded: list[str] = []
+    for norm in staged_lines:
+        if _is_sensitive_path(norm):
             run_cmd(["git", "reset", "-q", "--", norm], repo_root)
+        elif norm in excluded:
+            run_cmd(["git", "reset", "-q", "--", norm], repo_root)
+            leaked_excluded.append(norm)
+        elif allowed_paths is not None and norm not in allowed_paths:
+            run_cmd(["git", "reset", "-q", "--", norm], repo_root)
+            leaked_excluded.append(norm)
+
+    if leaked_excluded:
+        raise RuntimeError(f"Refused to stage out-of-scope files: {', '.join(leaked_excluded)}")
 
     still_staged = run_cmd(["git", "diff", "--cached", "--quiet"], repo_root)
     if still_staged.returncode == 0:
@@ -925,7 +967,11 @@ def main() -> int:
             if sha:
                 target["commit"] = sha
                 save_state(state_file, state)
-                safe_auto_commit(repo_root, f"chore({args.epic}): record commit {sha} for {slice_id}")
+                safe_auto_commit(
+                    repo_root,
+                    f"chore({args.epic}): record commit {sha} for {slice_id}",
+                    allowed_paths=[str(state_file.relative_to(repo_root))],
+                )
         print(f"[PASS] {slice_id} verified from worktree and committed.")
         notify_macos("Long-Run 工作区验收通过", f"{args.epic}: {slice_id} 已通过门禁并提交。", notify_enabled)
         return 0
@@ -961,7 +1007,11 @@ def main() -> int:
                 state["retries"] = 0
                 save_state(state_file, state)
                 if not args.no_auto_commit:
-                    safe_auto_commit(repo_root, f"chore({args.epic}): advance state to review phase")
+                    safe_auto_commit(
+                        repo_root,
+                        f"chore({args.epic}): advance state to review phase",
+                        allowed_paths=[str(state_file.relative_to(repo_root))],
+                    )
                 phase = "review"
             else:
                 slice_id = target["id"]
@@ -1046,7 +1096,14 @@ def main() -> int:
                         epic=args.epic,
                     )
                     if not args.no_auto_commit:
-                        safe_auto_commit(repo_root, f"chore({args.epic}): halt on fatal CLI error during {slice_id}")
+                        safe_auto_commit(
+                            repo_root,
+                            f"chore({args.epic}): halt on fatal CLI error during {slice_id}",
+                            allowed_paths=[
+                                str(state_file.relative_to(repo_root)),
+                                str(blocked_file.relative_to(repo_root)),
+                            ],
+                        )
                     notify_macos("Long-Run CLI 熔断", f"{args.epic}: 遇到 {fatal_match}，已立即停机。", notify_enabled)
                     return 2
 
@@ -1099,11 +1156,19 @@ def main() -> int:
 
                     if not args.no_auto_commit:
                         prefix = "fix" if phase == "fix" else "feat"
-                        sha = safe_auto_commit(repo_root, f"{prefix}({args.epic}): complete {slice_id}")
+                        sha = safe_auto_commit(
+                            repo_root,
+                            f"{prefix}({args.epic}): complete {slice_id}",
+                            exclude_untracked=untracked_before,
+                        )
                         if sha:
                             target["commit"] = sha
                             save_state(state_file, state)
-                            safe_auto_commit(repo_root, f"chore({args.epic}): record commit {sha} for {slice_id}")
+                            safe_auto_commit(
+                                repo_root,
+                                f"chore({args.epic}): record commit {sha} for {slice_id}",
+                                allowed_paths=[str(state_file.relative_to(repo_root))],
+                            )
                     print(f"[PASS] {slice_id} completed and verified.")
                     continue
 
@@ -1150,13 +1215,28 @@ def main() -> int:
                         epic=args.epic,
                     )
                     if not args.no_auto_commit:
-                        safe_auto_commit(repo_root, f"chore({args.epic}): record blocked state after {slice_id} failures")
+                        safe_auto_commit(
+                            repo_root,
+                            f"chore({args.epic}): record blocked state after {slice_id} failures",
+                            allowed_paths=[
+                                str(state_file.relative_to(repo_root)),
+                                str(progress_file.relative_to(repo_root)),
+                                str(blocked_file.relative_to(repo_root)),
+                            ],
+                        )
                     notify_macos("Long-Run 熔断挂起", f"{args.epic}: {slice_id} 连败 {retries} 次已停机。", notify_enabled)
                     return 2
 
                 save_state(state_file, state)
                 if not args.no_auto_commit:
-                    safe_auto_commit(repo_root, f"chore({args.epic}): record retry {retries} for {slice_id}")
+                    safe_auto_commit(
+                        repo_root,
+                        f"chore({args.epic}): record retry {retries} for {slice_id}",
+                        allowed_paths=[
+                            str(state_file.relative_to(repo_root)),
+                            str(progress_file.relative_to(repo_root)),
+                        ],
+                    )
                 print(f"[RETRY] {slice_id} failed ({retries}/{max_retries}), worktree restored.")
                 continue
 
