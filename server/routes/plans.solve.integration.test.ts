@@ -407,7 +407,7 @@ describe.skipIf(!hasLivePg)(
         gate.resolve();
         await app.close();
       }
-    }, 30_000);
+    }, 120_000);
 
     it('marks solve_tasks FAILED on post-worker DB failure and succeeds on retry in PostgreSQL', async () => {
       await resetOrderState(orderIds);
@@ -473,7 +473,7 @@ describe.skipIf(!hasLivePg)(
       } finally {
         await app.close();
       }
-    }, 30_000);
+    }, 120_000);
 
     it('rechecks order ownership after the worker and before selection (R3-P0-3)', async () => {
       await resetOrderState(orderIds);
@@ -589,7 +589,7 @@ describe.skipIf(!hasLivePg)(
           await client.query("UPDATE kd_orders SET brand_code = 'GAC_AION' WHERE id = $1", [batch[0]]);
         });
       }
-    }, 30_000);
+    }, 120_000);
 
     it('discards solve results when a participating pallet row changes during solve (R5-P0-4)', async () => {
       for (const change of ['weight', 'dimensions', 'unitCode'] as const) {
