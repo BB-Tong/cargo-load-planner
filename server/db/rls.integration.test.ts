@@ -137,6 +137,9 @@ describe('PostgreSQL RLS schema, deployment suite & tenant tx guards', () => {
     expect(deploySh).toContain('https://');
 
     // P1-4: certificate SAN covers the access host and HTTPS probes verify TLS.
+    // Dynamic end-to-end scenarios (SAN mismatch exit code, --cacert probe without -k,
+    // --connect-to for a PUBLIC_HOST-only certificate) are executed by
+    // server/db/deploy-script.test.ts as part of `npm test`.
     expect(deploySh).toContain('PUBLIC_HOST');
     expect(deploySh).toContain('normalize_host');
     expect(deploySh).toContain('cert_covers_host');

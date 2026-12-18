@@ -35,6 +35,7 @@
 | **Codex** | 原生读取 `AGENTS.md` | Step 3 明确切片实现、单元测试补全（Vitest） | 把 `tasks.md` 单个切片与精确路径直接喂给它 |
 
 - **本仓库强制门禁命令**：`npm run typecheck && npm test && npm run build`（无 `lint` 脚本，与 `.github/workflows/deploy.yml` 一致）。
+- **部署脚本动态场景回归（P3-4）**：`npx vitest run server/db/deploy-script.test.ts`（同样包含在 `npm test` 中；用合成自签证书 + 桩 `docker`/`curl` 在临时目录实际执行 `deploy/deploy.sh`，覆盖 SAN 不匹配退出码 1、`--cacert` 探针不含 `-k`、`--connect-to` 回环连接，无需 Docker 守护进程或网络）。
 
 ---
 

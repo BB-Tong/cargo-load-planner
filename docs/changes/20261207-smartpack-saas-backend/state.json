@@ -486,8 +486,36 @@
       "status": "done",
       "commit": null,
       "lastError": null
+    },
+    {
+      "id": "P3-1",
+      "milestone": "R11-P1",
+      "status": "done",
+      "commit": null,
+      "lastError": null
+    },
+    {
+      "id": "P3-2",
+      "milestone": "R11-P1",
+      "status": "done",
+      "commit": null,
+      "lastError": null
+    },
+    {
+      "id": "P3-3",
+      "milestone": "R11-P1",
+      "status": "done",
+      "commit": null,
+      "lastError": null
+    },
+    {
+      "id": "P3-4",
+      "milestone": "R11-P1",
+      "status": "done",
+      "commit": null,
+      "lastError": null
     }
   ],
   "blockedReason": null,
-  "updatedAt": "2026-12-19T02:34:06+08:00"
+  "updatedAt": "2026-12-19T02:44:03+08:00"
 }

@@ -165,6 +165,26 @@ function createPlansTestPool(users: MockUser[]) {
   }> = [];
   const plans: Array<Record<string, unknown>> = [];
   const versions: Array<Record<string, unknown>> = [];
+  const auditLogs: Array<{
+    organizationId: unknown;
+    actorUserId: unknown;
+    actorUsername: unknown;
+    action: unknown;
+    resourceType: unknown;
+    resourceId: unknown;
+    summary: unknown;
+    payload: unknown;
+  }> = [];
+  const esbOutboundLogs: Array<{
+    id: unknown;
+    organizationId: unknown;
+    brandCode: unknown;
+    traceId: unknown;
+    bizType: unknown;
+    bizRefNo: unknown;
+    sendStatus: unknown;
+    summary: unknown;
+  }> = [];
   const acquiredLocks: string[] = [];
   const executedQueries: string[] = [];
   const activeLocks = new Map<string, { holder: symbol; waiters: Array<() => void> }>();
@@ -224,13 +244,37 @@ function createPlansTestPool(users: MockUser[]) {
       await acquireAdvisoryLock(String(values[0]), holder, held);
       return { rows: [], rowCount: 0 };
     }
-    if (
-      q === 'BEGIN' ||
-      q.startsWith("SELECT set_config('app.current_org_id'") ||
-      q.startsWith('INSERT INTO audit_logs') ||
-      q.startsWith('INSERT INTO esb_outbound_logs')
-    ) {
+    if (q === 'BEGIN' || q.startsWith("SELECT set_config('app.current_org_id'")) {
       return { rows: [], rowCount: 0 };
+    }
+    // P3-1: record audit_logs / esb_outbound_logs INSERTs so tests can assert
+    // both that no-op void requests write nothing and that real voids do write.
+    if (q.startsWith('INSERT INTO audit_logs')) {
+      auditLogs.push({
+        organizationId: values[0],
+        actorUserId: values[1],
+        actorUsername: values[2],
+        action: values[3],
+        resourceType: values[4],
+        resourceId: values[5],
+        summary: values[6],
+        payload: values[7],
+      });
+      return { rows: [], rowCount: 1 };
+    }
+    if (q.startsWith('INSERT INTO esb_outbound_logs')) {
+      const bizTypeMatch = /'([A-Z][A-Z_]+)'/.exec(q);
+      esbOutboundLogs.push({
+        id: values[0],
+        organizationId: values[1],
+        brandCode: values[2],
+        traceId: values[3],
+        bizType: bizTypeMatch?.[1] ?? null,
+        bizRefNo: values[4],
+        sendStatus: q.includes("'SUCCESS'") ? 'SUCCESS' : null,
+        summary: values[5],
+      });
+      return { rows: [], rowCount: 1 };
     }
     if (q.includes('FROM users WHERE id = $1 AND organization_id = $2')) {
       const found = users.filter((u) => u.id === values[0] && u.organization_id === values[1]);
@@ -683,14 +727,32 @@ function createPlansTestPool(users: MockUser[]) {
       }
       return { rows: [], rowCount: removed };
     }
+    // P3-2: mirror PostgreSQL column projection for loading_plan_versions SELECTs.
+    // The summary list selects metadata columns only; the rollback snapshot
+    // selects containers_json / unplaced_unit_ids. Returning only the selected
+    // columns makes the mock distinguish the two shapes instead of always
+    // handing back the whole in-memory row.
+    const projectVersionRow = (sql: string, row: Record<string, unknown>): Record<string, unknown> => {
+      const selectMatch = /^SELECT\s+([\s\S]+?)\s+FROM\s+loading_plan_versions\b/i.exec(sql);
+      if (!selectMatch) return row;
+      const columns = selectMatch[1]
+        .split(',')
+        .map((col) => col.trim().replace(/\s+AS\s+\w+$/i, '').trim())
+        .filter(Boolean);
+      if (columns.includes('*')) return row;
+      return Object.fromEntries(columns.map((column) => [column, column in row ? row[column] : null]));
+    };
     if (q.includes('FROM loading_plan_versions WHERE plan_id = $1 AND organization_id = $2 AND version_no = $3')) {
-      const rows = versions.filter((v) => v.plan_id === values[0] && v.version_no === values[2]);
+      const rows = versions
+        .filter((v) => v.plan_id === values[0] && v.version_no === values[2])
+        .map((v) => projectVersionRow(q, v));
       return { rows: rows as T[], rowCount: rows.length };
     }
     if (q.includes('FROM loading_plan_versions WHERE plan_id = $1 AND organization_id = $2 ORDER BY version_no DESC')) {
       const rows = versions
         .filter((v) => v.plan_id === values[0])
-        .sort((a, b) => Number(b.version_no) - Number(a.version_no));
+        .sort((a, b) => Number(b.version_no) - Number(a.version_no))
+        .map((v) => projectVersionRow(q, v));
       return { rows: rows as T[], rowCount: rows.length };
     }
     throw new Error(`Unhandled query in plans test mock: ${q}`);
@@ -717,6 +779,8 @@ function createPlansTestPool(users: MockUser[]) {
     solveTasks,
     plans,
     versions,
+    auditLogs,
+    esbOutboundLogs,
     orders,
     units,
     oceanRules,
@@ -3383,7 +3447,8 @@ describe('plans solver worker, 3D revalidation, versioning, rollback & RBAC', ()
 
   it('skips VOID versions for repeated void-containers and protects SELECT snapshots from version trimming (P1-2)', async () => {
     const env = loadEnv({ NODE_ENV: 'test' });
-    const { pool, units, thresholds, readyOrder } = createPlansTestPool(users);
+    const { pool, units, thresholds, readyOrder, auditLogs, esbOutboundLogs, executedQueries } =
+      createPlansTestPool(users);
     const runner: PackingRunner = createWorkerPackingRunner();
     const app = await buildApp({ env, pool, logger: false, packingRunner: runner });
 
@@ -3442,6 +3507,9 @@ describe('plans solver worker, 3D revalidation, versioning, rollback & RBAC', ()
       const [firstCtn, secondCtn] = selected.containers;
       expect(secondCtn).toBeDefined();
 
+      const auditBeforeVoid = auditLogs.length;
+      const esbBeforeVoid = esbOutboundLogs.length;
+
       const voidFirst = await app.inject({
         method: 'POST',
         url: `/api/v1/plans/${selected.id}/void-containers`,
@@ -3452,13 +3520,35 @@ describe('plans solver worker, 3D revalidation, versioning, rollback & RBAC', ()
       const afterFirst = voidFirst.json().plan as LoadingPlanCandidate;
       expect(afterFirst.planStatus).toBe('PARTIAL_VOID');
       expect(afterFirst.version).toBe(selected.version! + 1);
+      // P3-1: a real void writes exactly one audit_logs and one esb_outbound_logs row.
+      expect(auditLogs).toHaveLength(auditBeforeVoid + 1);
+      expect(auditLogs.at(-1)).toMatchObject({
+        organizationId: orgId,
+        action: 'VOID_CONTAINERS',
+        resourceType: 'LOADING_PLAN',
+        resourceId: selected.id,
+      });
+      expect(String(auditLogs.at(-1)?.summary)).toContain('作废 1 柜');
+      expect(esbOutboundLogs).toHaveLength(esbBeforeVoid + 1);
+      expect(esbOutboundLogs.at(-1)).toMatchObject({
+        organizationId: orgId,
+        brandCode: selected.brandCode,
+        bizType: 'PLAN_VOIDED',
+        bizRefNo: selected.planNo,
+        sendStatus: 'SUCCESS',
+      });
+      expect(String(esbOutboundLogs.at(-1)?.summary)).toContain('作废 1 个集装箱');
       expect((await fetchVersions(selected.id)).map((v) => `${v.versionNo}:${v.changeType}`)).toEqual([
         '1:INITIAL_SOLVE',
         '2:SELECT',
         '3:VOID',
       ]);
 
-      // 1) Repeating the same container void is a no-op: no version bump, no VOID snapshot.
+      // 1) Repeating the same container void is a no-op: no version bump, no VOID snapshot,
+      // and no ESB outbound or audit_logs write.
+      const auditBeforeRepeat = auditLogs.length;
+      const esbBeforeRepeat = esbOutboundLogs.length;
+      const queriesBeforeRepeat = executedQueries.length;
       const repeatFirst = await app.inject({
         method: 'POST',
         url: `/api/v1/plans/${selected.id}/void-containers`,
@@ -3470,10 +3560,18 @@ describe('plans solver worker, 3D revalidation, versioning, rollback & RBAC', ()
       expect(repeatFirstPlan.version).toBe(afterFirst.version);
       expect(repeatFirstPlan.currentVersionNo).toBe(afterFirst.currentVersionNo);
       expect(repeatFirstPlan.planStatus).toBe('PARTIAL_VOID');
+      expect(auditLogs).toHaveLength(auditBeforeRepeat);
+      expect(esbOutboundLogs).toHaveLength(esbBeforeRepeat);
+      const repeatQueries = executedQueries.slice(queriesBeforeRepeat);
+      expect(repeatQueries.some((qq) => qq.startsWith('INSERT INTO audit_logs'))).toBe(false);
+      expect(repeatQueries.some((qq) => qq.startsWith('INSERT INTO esb_outbound_logs'))).toBe(false);
+      expect(repeatQueries.some((qq) => qq.startsWith('INSERT INTO loading_plan_versions'))).toBe(false);
       expect(await fetchVersions(selected.id)).toHaveLength(3);
 
       // 2) Mixing an already-VOIDED container with a new one creates exactly one new VOID
       // version that counts only the newly voided container and released pallets.
+      const auditBeforeMixed = auditLogs.length;
+      const esbBeforeMixed = esbOutboundLogs.length;
       const voidMixed = await app.inject({
         method: 'POST',
         url: `/api/v1/plans/${selected.id}/void-containers`,
@@ -3486,6 +3584,14 @@ describe('plans solver worker, 3D revalidation, versioning, rollback & RBAC', ()
       expect(voidMixed.statusCode).toBe(200);
       const afterMixed = voidMixed.json().plan as LoadingPlanCandidate;
       expect(afterMixed.version).toBe(repeatFirstPlan.version! + 1);
+      expect(auditLogs).toHaveLength(auditBeforeMixed + 1);
+      expect(auditLogs.at(-1)).toMatchObject({
+        action: 'VOID_CONTAINERS',
+        resourceId: selected.id,
+      });
+      expect(String(auditLogs.at(-1)?.summary)).toContain('作废 1 柜');
+      expect(esbOutboundLogs).toHaveLength(esbBeforeMixed + 1);
+      expect(String(esbOutboundLogs.at(-1)?.summary)).toContain('作废 1 个集装箱');
       const mixedVersions = await fetchVersions(selected.id);
       expect(mixedVersions).toHaveLength(4);
       expect(`${mixedVersions[3].versionNo}:${mixedVersions[3].changeType}`).toBe('4:VOID');
@@ -3493,7 +3599,10 @@ describe('plans solver worker, 3D revalidation, versioning, rollback & RBAC', ()
       expect(mixedVersions[3].changeSummary).toContain(`释放 ${secondCtn.placements.length} 托`);
       expect(afterMixed.containers.find((c) => c.id === secondCtn.id)?.status).toBe('VOIDED');
 
-      // Repeating the mixed request (both containers now VOIDED) is also a no-op.
+      // Repeating the mixed request (both containers now VOIDED) is also a no-op and
+      // writes no version snapshot, ESB outbound log, or audit log.
+      const auditBeforeRepeatMixed = auditLogs.length;
+      const esbBeforeRepeatMixed = esbOutboundLogs.length;
       const repeatMixed = await app.inject({
         method: 'POST',
         url: `/api/v1/plans/${selected.id}/void-containers`,
@@ -3505,6 +3614,8 @@ describe('plans solver worker, 3D revalidation, versioning, rollback & RBAC', ()
       });
       expect(repeatMixed.statusCode).toBe(200);
       expect((repeatMixed.json().plan as LoadingPlanCandidate).version).toBe(afterMixed.version);
+      expect(auditLogs).toHaveLength(auditBeforeRepeatMixed);
+      expect(esbOutboundLogs).toHaveLength(esbBeforeRepeatMixed);
       expect(await fetchVersions(selected.id)).toHaveLength(4);
 
       // Finish voiding plan 1 so the order can be re-solved for the remaining scenarios.
@@ -3586,7 +3697,10 @@ describe('plans solver worker, 3D revalidation, versioning, rollback & RBAC', ()
         '4:VOID',
       ]);
 
-      // Re-voiding the last container after the plan is already VOIDED stays a no-op.
+      // Re-voiding the last container after the plan is already VOIDED stays a no-op
+      // and must not emit another version, ESB outbound log, or audit log.
+      const auditBeforeRepeatLast = auditLogs.length;
+      const esbBeforeRepeatLast = esbOutboundLogs.length;
       const repeatLast = await app.inject({
         method: 'POST',
         url: `/api/v1/plans/${selected2.id}/void-containers`,
@@ -3595,6 +3709,8 @@ describe('plans solver worker, 3D revalidation, versioning, rollback & RBAC', ()
       });
       expect(repeatLast.statusCode).toBe(200);
       expect((repeatLast.json().plan as LoadingPlanCandidate).version).toBe(voidedPlan.version);
+      expect(auditLogs).toHaveLength(auditBeforeRepeatLast);
+      expect(esbOutboundLogs).toHaveLength(esbBeforeRepeatLast);
       expect((await fetchVersions(selected2.id)).map((v) => `${v.versionNo}:${v.changeType}`)).toEqual([
         '2:SELECT',
         '4:VOID',
@@ -3687,7 +3803,9 @@ describe('plans solver worker, 3D revalidation, versioning, rollback & RBAC', ()
         );
         expect(v).not.toHaveProperty('containers');
         expect(v).not.toHaveProperty('containersJson');
+        expect(v).not.toHaveProperty('containers_json');
         expect(v).not.toHaveProperty('unplacedUnitIds');
+        expect(v).not.toHaveProperty('unplaced_unit_ids');
       }
 
       executedQueries.length = 0;
@@ -3707,12 +3825,24 @@ describe('plans solver worker, 3D revalidation, versioning, rollback & RBAC', ()
       expect(rollbackQuery).toContain('containers_json');
       expect(rollbackQuery).toContain('unplaced_unit_ids');
 
+      // P3-2: the mock projects version rows to the columns each query selected, so the
+      // summary SELECT (metadata only) and rollback SELECT (full snapshot) return different
+      // shapes. Rollback must still receive the full layout fields from the snapshot row,
+      // otherwise revalidation would fail or return an empty layout.
       const restoredPlan = rollbackRes.json().plan as LoadingPlanCandidate;
       expect(restoredPlan.currentVersionNo).toBe(candidate.version! + 2);
       expect(Array.isArray(restoredPlan.containers)).toBe(true);
       expect(restoredPlan.containers.length).toBe(candidate.containers.length);
+      expect(restoredPlan.containers.map((c) => c.id)).toEqual(candidate.containers.map((c) => c.id));
       expect(restoredPlan.containers[0].placements.length).toBeGreaterThan(0);
+      expect(restoredPlan.containers.flatMap((c) => c.placements).length).toBe(
+        candidate.containers.flatMap((c) => c.placements).length,
+      );
+      expect(new Set(restoredPlan.containers.flatMap((c) => c.placements.map((p) => p.unitId)))).toEqual(
+        new Set(candidate.containers.flatMap((c) => c.placements.map((p) => p.unitId))),
+      );
       expect(Array.isArray(restoredPlan.unplacedUnitIds)).toBe(true);
+      expect(restoredPlan.unplacedUnitIds).toEqual(candidate.unplacedUnitIds);
     } finally {
       await app.close();
     }

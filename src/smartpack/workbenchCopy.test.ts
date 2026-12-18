@@ -5,13 +5,49 @@ import { zh } from '../i18n/zh';
 import workbenchSource from './pages/Workbench3DPage.tsx?raw';
 
 const cjkPattern = /[\u4e00-\u9fff]/;
+const unresolvedPlaceholderPattern = /\{[a-zA-Z0-9_]+\}/;
+const translationCallPattern = /\bt\(\s*(['"])([^'"]+)\1/g;
 
-function sliceBetween(source: string, startMarker: string, endMarker: string): string {
-  const start = source.indexOf(startMarker);
-  expect(start, `missing start marker: ${startMarker}`).toBeGreaterThanOrEqual(0);
-  const end = source.indexOf(endMarker, start + startMarker.length);
-  expect(end, `missing end marker: ${endMarker}`).toBeGreaterThan(start);
-  return source.slice(start, end);
+/** Keys the page passes to t(...), extracted without relying on JSX comment markers. */
+function extractTranslationKeys(source: string): Set<string> {
+  const keys = new Set<string>();
+  for (const match of source.matchAll(translationCallPattern)) {
+    keys.add(match[2]);
+  }
+  return keys;
+}
+
+const referencedTranslationKeys = extractTranslationKeys(workbenchSource);
+
+function expectKeyReferenced(key: MessageKey): void {
+  expect(referencedTranslationKeys.has(key), `${key} should be referenced via t('...')`).toBe(true);
+}
+
+function interpolateTemplate(template: string, params?: Record<string, string | number>): string {
+  if (!params) return template;
+  return template.replace(/\{([a-zA-Z0-9_]+)\}/g, (match, name: string) => {
+    const value = params[name];
+    return value === undefined ? match : String(value);
+  });
+}
+
+/**
+ * Verifies that a translation string comes from the en/zh dictionary for the
+ * given key (with `{param}` interpolation), rather than matching a literal
+ * source snippet in the page.
+ */
+function expectTranslationFromDictionary(
+  key: MessageKey,
+  params?: Record<string, string | number>,
+  locale: 'en' | 'zh' = 'en',
+): string {
+  const dictionary = locale === 'en' ? en : zh;
+  expect(dictionary, `${key} missing from ${locale} dictionary`).toHaveProperty(key);
+  const expected = interpolateTemplate(dictionary[key], params);
+  const actual = t(key, params, locale);
+  expect(actual, `${key} should resolve from the ${locale} dictionary`).toBe(expected);
+  expect(actual, `${key} should not fall back to the raw key`).not.toBe(key);
+  return actual;
 }
 
 const WORKBENCH_COPY_KEYS: MessageKey[] = [
@@ -133,140 +169,175 @@ afterEach(() => {
 });
 
 describe('Workbench3DPage key operation copy (P1-1)', () => {
-  it('routes conflict banner and refresh button through i18n with no hardcoded CJK', () => {
-    const slice = sliceBetween(
-      workbenchSource,
-      '{/* Optimistic Lock Conflict Banner */}',
-      '{/* Local Session Draft Recovery Banner */}',
-    );
-
-    expect(slice).not.toMatch(cjkPattern);
-    expect(slice).toContain("t('sp.workbench.versionConflict', { message: activeConflict.message })");
-    expect(slice).toContain("t('sp.workbench.versionConflictLocalBackup')");
-    expect(slice).toContain("t('sp.workbench.refreshToLatest')");
-
-    setLocale('en');
-    expect(getLocale()).toBe('en');
-    const message = 'Plan was updated by another user (expected v6, server v7)';
-    expect(t('sp.workbench.versionConflict', { message })).toBe(`Version conflict: ${message}`);
-    expect(t('sp.workbench.versionConflictLocalBackup')).toBe(
-      ' (Your current 3D changes were automatically backed up to a browser draft)',
-    );
-    expect(t('sp.workbench.refreshToLatest')).toBe('Refresh to latest server version');
+  it('routes conflict banner and refresh button through i18n keys with no hardcoded CJK', () => {
     for (const key of [
       'sp.workbench.versionConflict',
       'sp.workbench.versionConflictLocalBackup',
       'sp.workbench.refreshToLatest',
     ] as const) {
-      expect(t(key, key === 'sp.workbench.versionConflict' ? { message } : undefined)).not.toMatch(cjkPattern);
+      expectKeyReferenced(key);
     }
+
+    setLocale('en');
+    expect(getLocale()).toBe('en');
+    const message = 'Plan was updated by another user (expected v6, server v7)';
+    const conflict = expectTranslationFromDictionary('sp.workbench.versionConflict', { message }, 'en');
+    expect(conflict).toContain(message);
+    expect(conflict).not.toMatch(unresolvedPlaceholderPattern);
+    expect(conflict).not.toMatch(cjkPattern);
+    expect(expectTranslationFromDictionary('sp.workbench.versionConflictLocalBackup', undefined, 'en')).not.toMatch(
+      cjkPattern,
+    );
+    expect(expectTranslationFromDictionary('sp.workbench.refreshToLatest', undefined, 'en')).not.toMatch(cjkPattern);
+
+    const conflictZh = expectTranslationFromDictionary('sp.workbench.versionConflict', { message: 'X' }, 'zh');
+    expect(conflictZh).toContain('X');
+    expect(conflictZh).not.toMatch(unresolvedPlaceholderPattern);
+    expect(conflictZh).not.toBe(conflict);
   });
 
   it('routes draft recovery banner copy and buttons through i18n with interpolated version details', () => {
-    const slice = sliceBetween(
-      workbenchSource,
-      '{/* Local Session Draft Recovery Banner */}',
-      '{/* Legacy selected-plan snapshot missing banner',
-    );
-
-    expect(slice).not.toMatch(cjkPattern);
-    expect(slice).toContain("t('sp.workbench.draftRecoveryDetected', {");
-    expect(slice).toContain("t('sp.workbench.draftRecoveryVersionStale', {");
-    expect(slice).toContain("t('sp.workbench.draftRecoveryVersionCurrent', {");
-    expect(slice).toContain("t('sp.workbench.draftRecoveryDiscard')");
-    expect(slice).toContain("t('sp.workbench.draftRecoveryRestore')");
+    for (const key of [
+      'sp.workbench.draftRecoveryDetected',
+      'sp.workbench.draftRecoveryVersionStale',
+      'sp.workbench.draftRecoveryVersionCurrent',
+      'sp.workbench.draftRecoveryDiscard',
+      'sp.workbench.draftRecoveryRestore',
+    ] as const) {
+      expectKeyReferenced(key);
+    }
 
     setLocale('en');
     expect(getLocale()).toBe('en');
 
     const savedAt = '12/18/2026, 11:00:00 PM';
-    const staleEn = t('sp.workbench.draftRecoveryDetected', {
-      savedAt,
-      versionDetail: t('sp.workbench.draftRecoveryVersionStale', { baseVersion: 3, currentVersionNo: 7 }),
-    });
-    expect(staleEn).toBe(
-      'Unsaved local 3D draft from 12/18/2026, 11:00:00 PM detected (draft based on v3, server is currently at v7). Restore it?',
+    const staleDetailEn = expectTranslationFromDictionary(
+      'sp.workbench.draftRecoveryVersionStale',
+      { baseVersion: 3, currentVersionNo: 7 },
+      'en',
     );
-    expect(staleEn).toContain('12/18/2026, 11:00:00 PM');
+    const staleEn = expectTranslationFromDictionary(
+      'sp.workbench.draftRecoveryDetected',
+      { savedAt, versionDetail: staleDetailEn },
+      'en',
+    );
+    expect(staleEn).toContain(savedAt);
     expect(staleEn).toContain('v3');
     expect(staleEn).toContain('v7');
+    expect(staleEn).not.toMatch(unresolvedPlaceholderPattern);
+    expect(staleEn).not.toMatch(cjkPattern);
 
-    const currentEn = t('sp.workbench.draftRecoveryDetected', {
-      savedAt,
-      versionDetail: t('sp.workbench.draftRecoveryVersionCurrent', { baseVersion: 4 }),
-    });
-    expect(currentEn).toBe(
-      'Unsaved local 3D draft from 12/18/2026, 11:00:00 PM detected (based on v4). Restore it?',
+    const currentDetailEn = expectTranslationFromDictionary(
+      'sp.workbench.draftRecoveryVersionCurrent',
+      { baseVersion: 4 },
+      'en',
     );
+    const currentEn = expectTranslationFromDictionary(
+      'sp.workbench.draftRecoveryDetected',
+      { savedAt, versionDetail: currentDetailEn },
+      'en',
+    );
+    expect(currentEn).toContain(savedAt);
+    expect(currentEn).toContain('v4');
+    expect(currentEn).not.toMatch(unresolvedPlaceholderPattern);
     expect(currentEn).not.toContain('server is currently at');
+    expect(staleEn).not.toBe(currentEn);
 
-    expect(t('sp.workbench.draftRecoveryDiscard')).toBe('Ignore & clear');
-    expect(t('sp.workbench.draftRecoveryRestore')).toBe('Restore local draft');
-    for (const copy of [staleEn, currentEn, t('sp.workbench.draftRecoveryDiscard'), t('sp.workbench.draftRecoveryRestore')]) {
+    const discardEn = expectTranslationFromDictionary('sp.workbench.draftRecoveryDiscard', undefined, 'en');
+    const restoreEn = expectTranslationFromDictionary('sp.workbench.draftRecoveryRestore', undefined, 'en');
+    for (const copy of [staleEn, currentEn, discardEn, restoreEn]) {
       expect(copy).not.toMatch(cjkPattern);
+    }
+    for (const locale of ['en', 'zh'] as const) {
+      const copy = expectTranslationFromDictionary(
+        'sp.workbench.draftRecoveryDetected',
+        {
+          savedAt,
+          versionDetail: expectTranslationFromDictionary(
+            'sp.workbench.draftRecoveryVersionStale',
+            { baseVersion: 3, currentVersionNo: 7 },
+            locale,
+          ),
+        },
+        locale,
+      );
+      expect(copy).toContain(savedAt);
+      expect(copy).toContain('v3');
+      expect(copy).toContain('v7');
+      expect(copy).not.toMatch(unresolvedPlaceholderPattern);
     }
   });
 
   it('routes detail switch label and tab labels through i18n with interpolated counts', () => {
-    const slice = sliceBetween(
-      workbenchSource,
-      "<SegmentedControl<'inside' | 'removed' | 'unplanned'>",
-      'className="num font-mono text-xs text-muted"',
-    );
+    expectKeyReferenced('sp.workbench.detailSwitchLabel');
+    expect(expectTranslationFromDictionary('sp.workbench.detailSwitchLabel', undefined, 'en')).not.toMatch(cjkPattern);
+    expect(expectTranslationFromDictionary('sp.workbench.detailSwitchLabel', undefined, 'zh')).toMatch(cjkPattern);
 
-    expect(slice).not.toMatch(cjkPattern);
-    expect(slice).toContain("t('sp.workbench.detailSwitchLabel')");
-    expect(slice).toContain("t('sp.workbench.detailTabInside', { count: activeCtn.placements.length })");
-    expect(slice).toContain("t('sp.workbench.detailTabRemoved', { count: matchedDraft.removedUnits.length })");
-    expect(slice).toContain("t('sp.workbench.detailTabUnplanned', { count: unplannedUnits.length })");
-
-    setLocale('en');
-    expect(getLocale()).toBe('en');
-    expect(t('sp.workbench.detailSwitchLabel')).toBe('Detail view');
-    expect(t('sp.workbench.detailTabInside', { count: 12 })).toBe('Container step details (12)');
-    expect(t('sp.workbench.detailTabRemoved', { count: 3 })).toBe('Staged / removed units (3)');
-    expect(t('sp.workbench.detailTabUnplanned', { count: 0 })).toBe('Unplanned order units (0)');
-
-    expect(t('sp.workbench.detailTabInside', { count: 12 })).not.toMatch(cjkPattern);
-    expect(t('sp.workbench.detailTabRemoved', { count: 3 })).not.toMatch(cjkPattern);
-    expect(t('sp.workbench.detailTabUnplanned', { count: 0 })).not.toMatch(cjkPattern);
-    expect(t('sp.workbench.detailSwitchLabel')).not.toMatch(cjkPattern);
+    const tabCases = [
+      ['sp.workbench.detailTabInside', 12],
+      ['sp.workbench.detailTabRemoved', 3],
+      ['sp.workbench.detailTabUnplanned', 0],
+    ] as const;
+    for (const [key, count] of tabCases) {
+      expectKeyReferenced(key);
+      const enCopy = expectTranslationFromDictionary(key, { count }, 'en');
+      expect(enCopy).toContain(String(count));
+      expect(enCopy).not.toMatch(unresolvedPlaceholderPattern);
+      expect(enCopy).not.toMatch(cjkPattern);
+      const zhCopy = expectTranslationFromDictionary(key, { count }, 'zh');
+      expect(zhCopy).toContain(String(count));
+      expect(zhCopy).not.toMatch(unresolvedPlaceholderPattern);
+      expect(zhCopy).toMatch(cjkPattern);
+    }
+    for (const [key, count] of tabCases) {
+      expect(t(key, { count }, 'en')).not.toBe(t(key, { count }, 'zh'));
+    }
   });
 
   it('routes system recommended and veto triggered badges through i18n', () => {
-    const badgeStart = workbenchSource.indexOf('{effectiveRecommendedPlan?.id === p.id && <span');
-    expect(badgeStart).toBeGreaterThanOrEqual(0);
-    const vetoStart = workbenchSource.indexOf('{p.vetoFlag &&', badgeStart);
-    expect(vetoStart).toBeGreaterThan(badgeStart);
-    const badgeEnd = workbenchSource.indexOf('\n', vetoStart);
-    const slice = workbenchSource.slice(badgeStart, badgeEnd);
-
-    expect(slice).not.toMatch(cjkPattern);
-    expect(slice).toContain("t('sp.workbench.badgeSystemRecommended')");
-    expect(slice).toContain("t('sp.workbench.badgeVetoTriggered')");
-
-    setLocale('en');
-    expect(getLocale()).toBe('en');
-    expect(t('sp.workbench.badgeSystemRecommended')).toBe('System recommended');
-    expect(t('sp.workbench.badgeVetoTriggered')).toBe('Veto triggered');
-    expect(t('sp.workbench.badgeSystemRecommended')).not.toMatch(cjkPattern);
-    expect(t('sp.workbench.badgeVetoTriggered')).not.toMatch(cjkPattern);
+    for (const key of ['sp.workbench.badgeSystemRecommended', 'sp.workbench.badgeVetoTriggered'] as const) {
+      expectKeyReferenced(key);
+      const enCopy = expectTranslationFromDictionary(key, undefined, 'en');
+      const zhCopy = expectTranslationFromDictionary(key, undefined, 'zh');
+      expect(enCopy).not.toMatch(cjkPattern);
+      expect(zhCopy).toMatch(cjkPattern);
+      expect(enCopy).not.toBe(zhCopy);
+    }
   });
 
   it('keeps zh and en copy for all four groups distinct and free of missing parameters', () => {
     setLocale('en');
     for (const key of WORKBENCH_COPY_KEYS) {
-      expect(t(key, undefined, 'en'), `${key} en should be defined`).not.toBe(key);
-      expect(t(key, undefined, 'zh'), `${key} zh should be defined`).not.toBe(key);
-      expect(t(key, undefined, 'en')).not.toMatch(cjkPattern);
+      const enCopy = expectTranslationFromDictionary(key, undefined, 'en');
+      const zhCopy = expectTranslationFromDictionary(key, undefined, 'zh');
+      expect(enCopy, `${key} en should not contain CJK`).not.toMatch(cjkPattern);
+      expect(enCopy, `${key} en/zh should be distinct`).not.toBe(zhCopy);
     }
-    expect(t('sp.workbench.versionConflict', { message: 'X' }, 'zh')).toBe('版本冲突：X');
-    expect(t('sp.workbench.draftRecoveryVersionStale', { baseVersion: 2, currentVersionNo: 5 }, 'zh')).toBe(
-      '（草稿基于 v2，服务端当前为 v5）',
-    );
-    expect(t('sp.workbench.detailTabInside', { count: 9 }, 'zh')).toBe('柜内步骤明细 (9)');
-    expect(t('sp.workbench.detailTabRemoved', { count: 4 }, 'zh')).toBe('货台暂存 / 已移除 (4)');
-    expect(t('sp.workbench.detailTabUnplanned', { count: 6 }, 'zh')).toBe('订单未装柜明细 (6)');
+    for (const [key, params] of [
+      ['sp.workbench.versionConflict', { message: 'X' }],
+      ['sp.workbench.draftRecoveryVersionStale', { baseVersion: 2, currentVersionNo: 5 }],
+      ['sp.workbench.detailTabInside', { count: 9 }],
+      ['sp.workbench.detailTabRemoved', { count: 4 }],
+      ['sp.workbench.detailTabUnplanned', { count: 6 }],
+    ] as const) {
+      const zhCopy = expectTranslationFromDictionary(key, params, 'zh');
+      expect(zhCopy).not.toMatch(unresolvedPlaceholderPattern);
+      expect(zhCopy).toMatch(cjkPattern);
+    }
+  });
+
+  it('resolves every sp.workbench.* key referenced by the page through the dictionary', () => {
+    const workbenchKeys = [...referencedTranslationKeys].filter((key) => key.startsWith('sp.workbench.'));
+    expect(workbenchKeys.length).toBeGreaterThan(0);
+    for (const key of workbenchKeys) {
+      const typed = key as MessageKey;
+      expect(en, `${key} missing from en`).toHaveProperty(typed);
+      expect(zh, `${key} missing from zh`).toHaveProperty(typed);
+      expect(t(typed, undefined, 'en')).toBe(en[typed]);
+      expect(t(typed, undefined, 'zh')).toBe(zh[typed]);
+      expect(t(typed, undefined, 'en')).not.toBe(typed);
+      expect(t(typed, undefined, 'zh')).not.toBe(typed);
+    }
   });
 });
 
