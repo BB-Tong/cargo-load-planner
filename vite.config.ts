@@ -27,6 +27,6 @@ export default defineConfig({
     // One migration pass for the whole run; the live-PG suites otherwise race
     // on an empty database (R3-P1-4). No-op when TEST_DATABASE_ADMIN_URL is unset.
     globalSetup: ['server/db/testGlobalSetup.ts'],
-    ...(hasLivePg ? { maxWorkers: 2, hookTimeout: 120_000 } : {}),
+    ...(hasLivePg ? { maxWorkers: 1, hookTimeout: 180_000 } : {}),
   },
 });

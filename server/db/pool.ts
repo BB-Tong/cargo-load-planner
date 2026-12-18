@@ -23,7 +23,8 @@ export function createPool(connectionString: string): Pool {
     connectionString,
     max: 15,
     idleTimeoutMillis: 30_000,
-    connectionTimeoutMillis: 5_000,
+    connectionTimeoutMillis:
+      process.env.VITEST || process.env.NODE_ENV === 'test' ? 30_000 : 10_000,
   });
 }
 

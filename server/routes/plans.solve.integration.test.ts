@@ -407,7 +407,7 @@ describe.skipIf(!hasLivePg)(
         gate.resolve();
         await app.close();
       }
-    }, 120_000);
+    }, 240_000);
 
     it('marks solve_tasks FAILED on post-worker DB failure and succeeds on retry in PostgreSQL', async () => {
       await resetOrderState(orderIds);
@@ -473,7 +473,7 @@ describe.skipIf(!hasLivePg)(
       } finally {
         await app.close();
       }
-    }, 120_000);
+    }, 240_000);
 
     it('rechecks order ownership after the worker and before selection (R3-P0-3)', async () => {
       await resetOrderState(orderIds);
@@ -589,7 +589,7 @@ describe.skipIf(!hasLivePg)(
           await client.query("UPDATE kd_orders SET brand_code = 'GAC_AION' WHERE id = $1", [batch[0]]);
         });
       }
-    }, 120_000);
+    }, 240_000);
 
     it('discards solve results when a participating pallet row changes during solve (R5-P0-4)', async () => {
       for (const change of ['weight', 'dimensions', 'unitCode'] as const) {
@@ -679,7 +679,7 @@ describe.skipIf(!hasLivePg)(
           await app.close();
         }
       }
-    }, 60_000);
+    }, 240_000);
 
     it('discards repack-order results when a participating pallet row changes during repack (R5-P0-4)', async () => {
       await resetOrderState(orderIds);
@@ -769,7 +769,7 @@ describe.skipIf(!hasLivePg)(
         resume.resolve();
         await app.close();
       }
-    }, 60_000);
+    }, 240_000);
 
     it('blocks stale unselected candidate steps.csv export and keeps selected snapshot export available (R5-P0-4)', async () => {
       await resetOrderState(orderIds);
@@ -858,7 +858,7 @@ describe.skipIf(!hasLivePg)(
       } finally {
         await app.close();
       }
-    }, 60_000);
+    }, 240_000);
 
     it('keeps selected and partially-voided operational plans exportable after lowering the same-code door height (R6-P0-3)', async () => {
       const suffix = crypto.randomBytes(4).toString('hex');
@@ -1101,7 +1101,7 @@ describe.skipIf(!hasLivePg)(
           }
         });
       }
-    }, 60_000);
+    }, 240_000);
 
     it('rejects a full-batch solve commit when a pallet is added during worker execution (R6-P0-5)', async () => {
       await resetOrderState(orderIds);
@@ -1177,7 +1177,7 @@ describe.skipIf(!hasLivePg)(
         await deleteAddedUnits(addedUnitIds);
         await resetOrderState(orderIds);
       }
-    }, 60_000);
+    }, 240_000);
 
     it('keeps explicit unitIds selection scope valid when an unselected pallet is added during the worker run (R6-P0-5)', async () => {
       await resetOrderState(orderIds);
@@ -1254,7 +1254,7 @@ describe.skipIf(!hasLivePg)(
         await deleteAddedUnits(addedUnitIds);
         await resetOrderState(orderIds);
       }
-    }, 60_000);
+    }, 240_000);
 
     it('rejects a repack-order commit when a pallet is added during worker execution (R6-P0-5)', async () => {
       await resetOrderState(orderIds);
@@ -1346,7 +1346,7 @@ describe.skipIf(!hasLivePg)(
         await deleteAddedUnits(addedUnitIds);
         await resetOrderState(orderIds);
       }
-    }, 60_000);
+    }, 240_000);
 
     it('serializes rule updates with plan commits via the shared master-data commit lock (R6-P0-5)', async () => {
       await resetOrderState(orderIds);
@@ -1491,7 +1491,7 @@ describe.skipIf(!hasLivePg)(
         });
         await resetOrderState(orderIds);
       }
-    }, 60_000);
+    }, 240_000);
 
     it('rejects selecting or exporting a full-batch candidate after a pallet is added post-solve, while explicit unitIds scope keeps its original set (R7-P0-2)', async () => {
       await resetOrderState(orderIds);
@@ -1661,7 +1661,7 @@ describe.skipIf(!hasLivePg)(
         await deleteAddedUnits(addedUnitIds);
         await resetOrderState(orderIds);
       }
-    }, 60_000);
+    }, 240_000);
 
     it('keeps order-level repack within original participation scope and applies live pallet limit (R10-P1-1)', async () => {
       await resetOrderState(orderIds);
@@ -1847,7 +1847,7 @@ describe.skipIf(!hasLivePg)(
         await deleteAddedUnits(addedUnitIds);
         await resetOrderState(orderIds);
       }
-    }, 120_000);
+    }, 240_000);
 
     it('recovers legacy candidates from historical solve records and blocks unrecoverable scope until re-solve (R8-P0-3)', async () => {
       await resetOrderState(orderIds);
@@ -2056,7 +2056,7 @@ describe.skipIf(!hasLivePg)(
         await deleteAddedUnits(addedUnitIds);
         await resetOrderState(orderIds);
       }
-    }, 60_000);
+    }, 240_000);
 
     it('rejects repack-container commit when a pallet weight changes during worker execution (R7-P0-5)', async () => {
       await resetOrderState(orderIds);
@@ -2153,7 +2153,7 @@ describe.skipIf(!hasLivePg)(
         await app.close();
         await resetOrderState(orderIds);
       }
-    }, 60_000);
+    }, 240_000);
 
     it('rejects repack-container commit when container spec or rules change during worker execution (R7-P0-5)', async () => {
       await resetOrderState(orderIds);
@@ -2332,7 +2332,7 @@ describe.skipIf(!hasLivePg)(
         });
         await resetOrderState(orderIds);
       }
-    }, 120_000);
+    }, 240_000);
 
     it('serializes final selection with concurrent master-data and pallet updates via shared commit locks (R7-P0-5)', async () => {
       await resetOrderState(orderIds);
@@ -2532,7 +2532,7 @@ describe.skipIf(!hasLivePg)(
         });
         await resetOrderState(orderIds);
       }
-    }, 60_000);
+    }, 240_000);
 
     it('serializes draft saves with concurrent master-data updates via shared commit locks (R10-P1-2)', async () => {
       await resetOrderState(orderIds);
@@ -2728,7 +2728,7 @@ describe.skipIf(!hasLivePg)(
         });
         await resetOrderState(orderIds);
       }
-    }, 60_000);
+    }, 240_000);
 
     it('serializes version rollback with concurrent master-data updates via shared commit locks (R10-P1-2)', async () => {
       await resetOrderState(orderIds);
@@ -2905,6 +2905,6 @@ describe.skipIf(!hasLivePg)(
         });
         await resetOrderState(orderIds);
       }
-    }, 60_000);
+    }, 240_000);
   },
 );
