@@ -678,3 +678,10 @@
 - **真实门禁验证**：`npm run typecheck`（退出码 0）&& `npm test`（退出码 0，48 passed / 6 skipped，556 passed / 39 skipped）&& `npm run build`（退出码 0）&& `npm run build:server`（退出码 0）通过 · Commit：`pending-commit`
 - **踩坑 / 新约束**：无
 - **下一棒入口**：`P1-4`；实库/容器门禁待有 PG 环境补跑。
+
+### [2026-12-19 01:01] 棒次 #95｜阶段：fix｜切片：P1-4
+- **结果**：`completed`
+- **本棒完成与改动文件**：`deploy/deploy.sh` 新增访问主机解析（`PUBLIC_HOST` 来自环境变量或 `deploy/.env`，缺失时回退 `hostname -I` 首个地址，再缺失才回退 `localhost` 并进入显式回环验收模式、打印警告与提示）；自签证书 `subjectAltName` 纳入实际访问主机（`DNS:<host>` 或 `IP:<host>`）；启动前用 `cert_covers_host` + `openssl x509` 校验证书 SAN 是否覆盖访问主机（支持单层通配符与 IP，不匹配则退出 1 并给出修复选项）；HTTPS 健康探针去掉 `curl -k`，改为 `--cacert`（自签证书或 `TLS_CA_BUNDLE`）或系统信任链并保留主机名校验，仅在证书只覆盖 `PUBLIC_HOST` 时用 `--connect-to` 连回环并保留 SNI/Host 校验；输出新增 Host source 与回环验收提示。`server/db/rls.integration.test.ts` 的部署套件断言新增 P1-4 静态检查（`PUBLIC_HOST`、`cert_covers_host`、`subjectAltName=${CERT_SAN}`、`--cacert`、禁止 `curl -k`/`-kfsS`/`--insecure`、禁止 `HOST_IP` 静默默认 localhost）。用桩 `docker`/`curl` 在临时目录端到端跑通 loopback、DNS、IP、不匹配失败、仅域名证书（`--connect-to`）、通配符证书六种场景，并用 `openssl verify -verify_ip/-verify_hostname` 与本地 `openssl s_server` 做合成证书校验。
+- **真实门禁验证**：`npm run typecheck`（退出码 0）&& `npm test`（退出码 0，48 passed / 6 skipped，556 passed / 39 skipped）&& `npm run build`（退出码 0）&& `npm run build:server`（退出码 0）通过 · `bash -n deploy/deploy.sh`（退出码 0） · Commit：`pending-commit`
+- **踩坑 / 新约束**：本机无 Docker，证书 SAN 校验通过桩 `docker`/`curl` + 真实 `openssl` 合成证书验证，未启动生产 Compose；`PUBLIC_HOST` 尚未写入 `deploy/.env.example`（本任务范围仅 `deploy/deploy.sh` 与部署测试），可在文档/模板任务中补充说明；macOS `hostname -I` 不可用，未显式设置 `PUBLIC_HOST` 时进入回环验收模式。
+- **下一棒入口**：`P1-4` 已收口；剩余实库/容器门禁（P0-2 生产 Compose 验收）由后续任务执行。

@@ -136,6 +136,22 @@ describe('PostgreSQL RLS schema, deployment suite & tenant tx guards', () => {
     expect(deploySh).toContain('tls.crt');
     expect(deploySh).toContain('https://');
 
+    // P1-4: certificate SAN covers the access host and HTTPS probes verify TLS.
+    expect(deploySh).toContain('PUBLIC_HOST');
+    expect(deploySh).toContain('normalize_host');
+    expect(deploySh).toContain('cert_covers_host');
+    expect(deploySh).toContain('subjectAltName=${CERT_SAN}');
+    expect(deploySh).toContain('DNS:localhost,IP:127.0.0.1');
+    expect(deploySh).toContain('IP:${PUBLIC_HOST}');
+    expect(deploySh).toContain('DNS:${PUBLIC_HOST}');
+    expect(deploySh).toContain('--cacert');
+    expect(deploySh).toContain('cert_is_self_signed');
+    expect(deploySh).toContain('loopback-only acceptance');
+    expect(deploySh).not.toContain('curl -k');
+    expect(deploySh).not.toContain('-kfsS');
+    expect(deploySh).not.toContain('--insecure');
+    expect(deploySh).not.toContain('HOST_IP="${HOST_IP:-localhost}"');
+
     expect(gitignore).toMatch(/^release\/$/m);
     expect(gitignore).toMatch(/^\.env$/m);
   });

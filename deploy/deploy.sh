@@ -56,6 +56,112 @@ is_placeholder_secret() {
   return 1
 }
 
+to_lower() {
+  printf '%s' "$1" | tr '[:upper:]' '[:lower:]'
+}
+
+normalize_host() {
+  local h="$1"
+  h="${h#https://}"
+  h="${h#http://}"
+  h="${h%%/*}"
+  if [[ "${h}" == \[*\] ]]; then
+    h="${h#\[}"
+    h="${h%\]}"
+  fi
+  # Strip :port from hostnames / IPv4 literals, keep IPv6 literals intact.
+  if [[ "${h}" != *:*:* ]] && [[ "${h}" == *:* ]]; then
+    h="${h%:*}"
+  fi
+  printf '%s' "${h}"
+}
+
+is_ip_literal() {
+  local host="$1"
+  if [[ "${host}" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]]; then
+    return 0
+  fi
+  if [[ "${host}" == *:* ]]; then
+    return 0
+  fi
+  return 1
+}
+
+cert_san_raw() {
+  local cert="$1"
+  local san
+  san="$(openssl x509 -in "${cert}" -noout -ext subjectAltName 2>/dev/null || true)"
+  if [[ -n "${san}" ]]; then
+    printf '%s\n' "${san}"
+    return 0
+  fi
+  # Fallback for OpenSSL/LibreSSL builds without `-ext`
+  openssl x509 -in "${cert}" -noout -text 2>/dev/null \
+    | awk '/X509v3 Subject Alternative Name/ { if (getline line > 0) print line; exit }'
+}
+
+list_cert_dns_names() {
+  cert_san_raw "$1" | tr ',' '\n' | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' \
+    | grep -iE '^DNS:' | sed 's/^[^:]*:[[:space:]]*//' || true
+}
+
+list_cert_ip_addrs() {
+  cert_san_raw "$1" | tr ',' '\n' | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' \
+    | grep -iE '^(IP Address|IP):' | sed 's/^[^:]*:[[:space:]]*//' || true
+}
+
+dns_pattern_matches() {
+  local pattern
+  local host
+  pattern="$(to_lower "$1")"
+  host="$(to_lower "$2")"
+  pattern="${pattern%.}"
+  host="${host%.}"
+  if [[ "${pattern}" == "${host}" ]]; then
+    return 0
+  fi
+  # Single-label wildcard match, e.g. DNS:*.example.com covers app.example.com
+  if [[ "${pattern}" == "*."* ]]; then
+    local suffix="${pattern#??}"
+    local rest="${host#*.}"
+    if [[ "${rest}" == "${suffix}" ]] && [[ "${host}" != "${rest}" ]]; then
+      return 0
+    fi
+  fi
+  return 1
+}
+
+cert_covers_host() {
+  local cert="$1"
+  local host="$2"
+  local entry
+  if is_ip_literal "${host}"; then
+    while IFS= read -r entry; do
+      [[ -z "${entry}" ]] && continue
+      if [[ "$(to_lower "${entry}")" == "$(to_lower "${host}")" ]]; then
+        return 0
+      fi
+    done < <(list_cert_ip_addrs "${cert}")
+    return 1
+  fi
+  while IFS= read -r entry; do
+    [[ -z "${entry}" ]] && continue
+    if dns_pattern_matches "${entry}" "${host}"; then
+      return 0
+    fi
+  done < <(list_cert_dns_names "${cert}")
+  return 1
+}
+
+cert_is_self_signed() {
+  local cert="$1"
+  local subj_hash
+  local iss_hash
+  subj_hash="$(openssl x509 -in "${cert}" -noout -subject_hash 2>/dev/null || true)"
+  iss_hash="$(openssl x509 -in "${cert}" -noout -issuer_hash 2>/dev/null || true)"
+  [[ -n "${subj_hash}" && "${subj_hash}" == "${iss_hash}" ]]
+}
+
 if [[ ! -f "${ENV_FILE}" ]]; then
   if [[ ! -f "${ENV_EXAMPLE}" ]]; then
     echo "Error: ${ENV_EXAMPLE} not found." >&2
@@ -135,31 +241,145 @@ else
   TLS_CERT_HOST_DIR="${APP_DIR}/${TLS_CERT_DIR_RAW#./}"
 fi
 
-if [[ ! -f "${TLS_CERT_HOST_DIR}/tls.crt" ]] || [[ ! -f "${TLS_CERT_HOST_DIR}/tls.key" ]]; then
+# --- Access host & certificate SAN policy (P1-4) ---------------------------
+# PUBLIC_HOST is the hostname or IP users actually type in the browser. It can
+# be provided via the shell environment or deploy/.env. When unset, fall back to
+# the first address reported by `hostname -I`; only if that is unavailable fall
+# back to `localhost` and run in an explicit loopback-only acceptance mode (a
+# warning is printed and remote clients will see a certificate mismatch).
+PUBLIC_HOST_RAW="${PUBLIC_HOST:-}"
+if [[ -z "${PUBLIC_HOST_RAW}" ]]; then
+  PUBLIC_HOST_RAW="$(read_env_var PUBLIC_HOST "")"
+fi
+if [[ -n "${PUBLIC_HOST_RAW}" ]]; then
+  PUBLIC_HOST="$(normalize_host "${PUBLIC_HOST_RAW}")"
+  HOST_SOURCE="PUBLIC_HOST (environment or ${ENV_FILE})"
+else
+  DETECTED_HOST="$(hostname -I 2>/dev/null | awk '{print $1}' || true)"
+  if [[ -n "${DETECTED_HOST}" ]]; then
+    PUBLIC_HOST="$(normalize_host "${DETECTED_HOST}")"
+    HOST_SOURCE="hostname -I auto-detection"
+  else
+    PUBLIC_HOST="localhost"
+    HOST_SOURCE="loopback fallback (PUBLIC_HOST unset and hostname -I unavailable)"
+  fi
+fi
+if [[ -z "${PUBLIC_HOST}" ]]; then
+  PUBLIC_HOST="localhost"
+  HOST_SOURCE="loopback fallback (PUBLIC_HOST resolved empty)"
+fi
+
+LOOPBACK_ONLY=0
+case "$(to_lower "${PUBLIC_HOST}")" in
+  localhost|127.0.0.1|::1) LOOPBACK_ONLY=1 ;;
+esac
+
+CERT_FILE="${TLS_CERT_HOST_DIR}/tls.crt"
+KEY_FILE="${TLS_CERT_HOST_DIR}/tls.key"
+
+if [[ ! -f "${CERT_FILE}" ]] || [[ ! -f "${KEY_FILE}" ]]; then
   if ! command -v openssl >/dev/null 2>&1; then
     echo "Error: TLS certificate files missing in ${TLS_CERT_HOST_DIR} and openssl is unavailable." >&2
     exit 1
   fi
   mkdir -p "${TLS_CERT_HOST_DIR}"
+  CERT_SAN="DNS:localhost,IP:127.0.0.1"
+  if [[ "${LOOPBACK_ONLY}" -eq 0 ]]; then
+    if is_ip_literal "${PUBLIC_HOST}"; then
+      CERT_SAN="${CERT_SAN},IP:${PUBLIC_HOST}"
+    else
+      CERT_SAN="${CERT_SAN},DNS:${PUBLIC_HOST}"
+    fi
+  fi
   openssl req -x509 -nodes -newkey rsa:2048 -days 365 \
-    -keyout "${TLS_CERT_HOST_DIR}/tls.key" \
-    -out "${TLS_CERT_HOST_DIR}/tls.crt" \
+    -keyout "${KEY_FILE}" \
+    -out "${CERT_FILE}" \
     -subj "/CN=smartpack.local" \
-    -addext "subjectAltName=DNS:localhost,IP:127.0.0.1" >/dev/null 2>&1
-  chmod 600 "${TLS_CERT_HOST_DIR}/tls.key"
-  chmod 644 "${TLS_CERT_HOST_DIR}/tls.crt"
-  echo "Generated self-signed TLS certificate in ${TLS_CERT_HOST_DIR} (replace with CA-signed cert for public domains)."
+    -addext "subjectAltName=${CERT_SAN}" >/dev/null 2>&1
+  chmod 600 "${KEY_FILE}"
+  chmod 644 "${CERT_FILE}"
+  echo "Generated self-signed TLS certificate in ${TLS_CERT_HOST_DIR} with SAN: ${CERT_SAN} (replace with CA-signed cert for public domains)."
 fi
+
+# Verify the certificate actually covers the access host before starting the stack.
+if ! command -v openssl >/dev/null 2>&1; then
+  echo "Error: openssl is required to verify the TLS certificate SAN for '${PUBLIC_HOST}'." >&2
+  exit 1
+fi
+
+if [[ "${LOOPBACK_ONLY}" -eq 1 ]]; then
+  echo "Warning: loopback-only acceptance mode — access host resolved to '${PUBLIC_HOST}' (${HOST_SOURCE})."
+  echo "  Remote clients will fail TLS hostname verification. Set PUBLIC_HOST=<server-ip-or-domain> in ${ENV_FILE} before exposing the service."
+fi
+
+if ! cert_covers_host "${CERT_FILE}" "${PUBLIC_HOST}"; then
+  echo "Error: ${CERT_FILE} subjectAltName does not cover the access host '${PUBLIC_HOST}' (source: ${HOST_SOURCE})." >&2
+  echo "  Current certificate SAN entries:" >&2
+  cert_san_raw "${CERT_FILE}" >&2
+  echo "  Fix options:" >&2
+  echo "    1) Install a certificate whose SAN contains '${PUBLIC_HOST}' (DNS:<name> or IP:<addr>)." >&2
+  echo "    2) Delete ${CERT_FILE} and ${KEY_FILE} to regenerate a self-signed cert that includes '${PUBLIC_HOST}'." >&2
+  echo "    3) Set PUBLIC_HOST in ${ENV_FILE} (or the environment) to a host covered by the current certificate." >&2
+  exit 1
+fi
+echo "TLS certificate SAN check passed for '${PUBLIC_HOST}' (${HOST_SOURCE})."
 
 echo "Building and starting SmartPack KD full-stack containers..."
 docker compose --env-file "${ENV_FILE}" -f "${COMPOSE_FILE}" up -d --build
 
-echo "Waiting for HTTPS web & api health checks on https://127.0.0.1:${WEB_HTTPS_PORT}..."
+# Probe over HTTPS without skipping certificate validation: trust the deployed
+# cert (self-signed) or TLS_CA_BUNDLE / system CA store, and verify hostname/IP.
+PROBE_HOST="${PUBLIC_HOST}"
+CONNECT_TO=""
+if cert_covers_host "${CERT_FILE}" "127.0.0.1"; then
+  PROBE_HOST="127.0.0.1"
+elif cert_covers_host "${CERT_FILE}" "localhost"; then
+  PROBE_HOST="localhost"
+else
+  # Certificate is only valid for PUBLIC_HOST: connect to loopback while keeping
+  # PUBLIC_HOST for Host header, SNI and certificate verification.
+  CONNECT_TO="${PUBLIC_HOST}:${WEB_HTTPS_PORT}:127.0.0.1:${WEB_HTTPS_PORT}"
+fi
+PROBE_URL="https://${PROBE_HOST}:${WEB_HTTPS_PORT}"
+
+CA_BUNDLE_PATH=""
+TLS_CA_BUNDLE_RAW="$(read_env_var TLS_CA_BUNDLE "")"
+if [[ -n "${TLS_CA_BUNDLE_RAW}" ]]; then
+  if [[ "${TLS_CA_BUNDLE_RAW}" = /* ]]; then
+    CA_BUNDLE_PATH="${TLS_CA_BUNDLE_RAW}"
+  else
+    CA_BUNDLE_PATH="${APP_DIR}/${TLS_CA_BUNDLE_RAW#./}"
+  fi
+  if [[ ! -f "${CA_BUNDLE_PATH}" ]]; then
+    echo "Error: TLS_CA_BUNDLE=${TLS_CA_BUNDLE_RAW} not found at ${CA_BUNDLE_PATH}." >&2
+    exit 1
+  fi
+elif cert_is_self_signed "${CERT_FILE}"; then
+  CA_BUNDLE_PATH="${CERT_FILE}"
+fi
+
+https_probe() {
+  if [[ -n "${CA_BUNDLE_PATH}" ]]; then
+    if [[ -n "${CONNECT_TO}" ]]; then
+      curl -fsS --cacert "${CA_BUNDLE_PATH}" --connect-to "${CONNECT_TO}" "${PROBE_URL}/api/v1/health" >/dev/null 2>&1
+    else
+      curl -fsS --cacert "${CA_BUNDLE_PATH}" "${PROBE_URL}/api/v1/health" >/dev/null 2>&1
+    fi
+  else
+    if [[ -n "${CONNECT_TO}" ]]; then
+      curl -fsS --connect-to "${CONNECT_TO}" "${PROBE_URL}/api/v1/health" >/dev/null 2>&1
+    else
+      curl -fsS "${PROBE_URL}/api/v1/health" >/dev/null 2>&1
+    fi
+  fi
+}
+
+echo "Waiting for HTTPS web & api health checks on ${PROBE_URL}..."
 READY=0
 if command -v curl >/dev/null 2>&1; then
   for _ in $(seq 1 30); do
     if curl -fsS "http://127.0.0.1:${WEB_HTTP_PORT}/healthz" >/dev/null 2>&1 &&
-       curl -kfsS "https://127.0.0.1:${WEB_HTTPS_PORT}/api/v1/health" >/dev/null 2>&1; then
+       https_probe; then
       READY=1
       break
     fi
@@ -170,18 +390,25 @@ fi
 echo ""
 docker compose --env-file "${ENV_FILE}" -f "${COMPOSE_FILE}" ps
 
-HOST_IP="$(hostname -I 2>/dev/null | awk '{print $1}' || true)"
-HOST_IP="${HOST_IP:-localhost}"
-
 echo ""
 if [[ "${READY}" -eq 1 ]]; then
-  echo "SmartPack KD is live and healthy:"
+  echo "SmartPack KD is live and healthy (TLS certificate verified without skipping validation):"
 else
   echo "SmartPack KD containers started (health check still warming up or curl unavailable):"
+  if command -v curl >/dev/null 2>&1; then
+    echo "  Health probe did not complete against ${PROBE_URL} (trust anchor: ${CA_BUNDLE_PATH:-system CA store}; certificate validation was not skipped)."
+  fi
 fi
-echo "  URL:            https://${HOST_IP}:${WEB_HTTPS_PORT}/"
-echo "  API Health:     https://${HOST_IP}:${WEB_HTTPS_PORT}/api/v1/health"
+echo "  URL:            https://${PUBLIC_HOST}:${WEB_HTTPS_PORT}/"
+echo "  API Health:     https://${PUBLIC_HOST}:${WEB_HTTPS_PORT}/api/v1/health"
 echo "  Initial Admin:  ${DEFAULT_ADMIN_USERNAME} (password stored in ${ENV_FILE}; must be changed on first login)"
+echo "  Host source:    ${HOST_SOURCE} (${PUBLIC_HOST})"
+if [[ "${LOOPBACK_ONLY}" -eq 1 ]]; then
+  echo ""
+  echo "  NOTE: Loopback-only acceptance mode — HOST_IP/PUBLIC_HOST was not set, so '${PUBLIC_HOST}' is assumed."
+  echo "        Only clients reaching this machine via loopback can validate the certificate."
+  echo "        Set PUBLIC_HOST=<server-ip-or-domain> in ${ENV_FILE} (and supply a matching certificate) for remote access."
+fi
 echo ""
 echo "Useful commands:"
 echo "  Status:         docker compose --env-file \"${ENV_FILE}\" -f \"${COMPOSE_FILE}\" ps"
