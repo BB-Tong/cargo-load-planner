@@ -1769,6 +1769,7 @@ export const zh: Record<MessageKey, string> = {
   'sp.api.err.REFRESH_MISSING': '登录会话已失效，请重新登录',
   'sp.api.err.REFRESH_INVALID': '无效的刷新令牌，请重新登录',
   'sp.api.err.REFRESH_EXPIRED': '登录会话已过期，请重新登录',
+  'sp.api.err.REFRESH_CONFLICT': '登录会话正在续期，请稍后重试',
   'sp.api.err.SESSION_IDENTITY_MISMATCH': '页面会话身份与当前登录身份不一致，请重新加载页面',
   'sp.api.err.PAGE_SESSION_REQUIRED': '页面会话标识缺失，请重新加载页面后重试',
   'sp.api.err.USER_DISABLED_OR_MISSING': '账号不存在或已被禁用',

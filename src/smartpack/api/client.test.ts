@@ -157,4 +157,112 @@ describe('API client session epoch isolation (R3-P0-1)', () => {
     expect(caught).toBeInstanceOf(ApiError);
     expect((caught as ApiError).code).toBe('STALE_SESSION');
   });
+
+  it('retries refresh after a rotation conflict and does not expire the session (R10-P1-5)', async () => {
+    const expiredHandler = vi.fn();
+    setSessionExpiredHandler(expiredHandler);
+    let refreshCalls = 0;
+    let ordersCalls = 0;
+
+    const fetchMock = vi.fn((input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes('/orders')) {
+        ordersCalls += 1;
+        if (ordersCalls === 1) {
+          return Promise.resolve(
+            jsonResponse(401, { error: { code: 'TOKEN_INVALID', message: 'expired' } }),
+          );
+        }
+        return Promise.resolve(jsonResponse(200, { orders: [], items: [], units: [] }));
+      }
+      if (url.includes('/auth/refresh')) {
+        refreshCalls += 1;
+        if (refreshCalls === 1) {
+          return Promise.resolve(
+            jsonResponse(401, {
+              error: { code: 'REFRESH_CONFLICT', message: 'rotation in progress' },
+            }),
+          );
+        }
+        return Promise.resolve(jsonResponse(200, { user: { userId: 'user-a' } }));
+      }
+      return Promise.resolve(jsonResponse(200, {}));
+    });
+    globalThis.fetch = fetchMock as unknown as typeof fetch;
+
+    const result = await ordersApi.list();
+    expect(result).toEqual({ orders: [], items: [], units: [] });
+    expect(refreshCalls).toBe(2);
+    expect(ordersCalls).toBe(2);
+    expect(expiredHandler).not.toHaveBeenCalled();
+  });
+
+  it('keeps the local session when refresh keeps reporting a rotation conflict (R10-P1-5)', async () => {
+    const expiredHandler = vi.fn();
+    setSessionExpiredHandler(expiredHandler);
+    let refreshCalls = 0;
+
+    const fetchMock = vi.fn((input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes('/orders')) {
+        return Promise.resolve(
+          jsonResponse(401, { error: { code: 'TOKEN_INVALID', message: 'expired' } }),
+        );
+      }
+      if (url.includes('/auth/refresh')) {
+        refreshCalls += 1;
+        return Promise.resolve(
+          jsonResponse(401, {
+            error: { code: 'REFRESH_CONFLICT', message: 'rotation in progress' },
+          }),
+        );
+      }
+      return Promise.resolve(jsonResponse(200, {}));
+    });
+    globalThis.fetch = fetchMock as unknown as typeof fetch;
+
+    let caught: unknown;
+    try {
+      await ordersApi.list();
+    } catch (err) {
+      caught = err;
+    }
+
+    expect(caught).toBeInstanceOf(ApiError);
+    expect((caught as ApiError).code).toBe('REFRESH_CONFLICT');
+    expect(refreshCalls).toBe(3);
+    expect(expiredHandler).not.toHaveBeenCalled();
+  });
+
+  it('still expires the session on a confirmed REFRESH_EXPIRED response (R10-P1-5)', async () => {
+    const expiredHandler = vi.fn();
+    setSessionExpiredHandler(expiredHandler);
+
+    const fetchMock = vi.fn((input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes('/orders')) {
+        return Promise.resolve(
+          jsonResponse(401, { error: { code: 'TOKEN_INVALID', message: 'expired' } }),
+        );
+      }
+      if (url.includes('/auth/refresh')) {
+        return Promise.resolve(
+          jsonResponse(401, { error: { code: 'REFRESH_EXPIRED', message: 'session expired' } }),
+        );
+      }
+      return Promise.resolve(jsonResponse(200, {}));
+    });
+    globalThis.fetch = fetchMock as unknown as typeof fetch;
+
+    let caught: unknown;
+    try {
+      await ordersApi.list();
+    } catch (err) {
+      caught = err;
+    }
+
+    expect(caught).toBeInstanceOf(ApiError);
+    expect((caught as ApiError).code).toBe('TOKEN_INVALID');
+    expect(expiredHandler).toHaveBeenCalledTimes(1);
+  });
 });

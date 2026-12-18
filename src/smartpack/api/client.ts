@@ -46,6 +46,7 @@ const API_ERROR_KEY_MAP: Partial<Record<string, MessageKey>> = {
   REFRESH_MISSING: 'sp.api.err.REFRESH_MISSING',
   REFRESH_INVALID: 'sp.api.err.REFRESH_INVALID',
   REFRESH_EXPIRED: 'sp.api.err.REFRESH_EXPIRED',
+  REFRESH_CONFLICT: 'sp.api.err.REFRESH_CONFLICT',
   SESSION_IDENTITY_MISMATCH: 'sp.api.err.SESSION_IDENTITY_MISMATCH',
   PAGE_SESSION_REQUIRED: 'sp.api.err.PAGE_SESSION_REQUIRED',
   USER_DISABLED_OR_MISSING: 'sp.api.err.USER_DISABLED_OR_MISSING',
@@ -225,7 +226,10 @@ export function translateApiError(
 }
 
 let sessionExpiredHandler: ((message: string) => void) | null = null;
-type RefreshOutcome = 'ok' | 'failed' | 'mismatch';
+type RefreshOutcome = 'ok' | 'failed' | 'mismatch' | 'conflict';
+// R10-P1-5: a concurrent rotation loser retries with the shared cookie jar so
+// the winner's freshly issued cookies can be picked up without signing out.
+const REFRESH_CONFLICT_RETRY_DELAYS_MS = [100, 200];
 let activeRefreshPromise: Promise<RefreshOutcome> | null = null;
 let activeRefreshEpoch = 0;
 let apiSessionEpoch = 0;
@@ -556,6 +560,10 @@ async function peekErrorCode(res: Response): Promise<string | null> {
   }
 }
 
+async function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
 async function tryRefreshSession(expectedEpoch: number): Promise<RefreshOutcome> {
   if (activeRefreshPromise && activeRefreshEpoch === expectedEpoch) {
     return activeRefreshPromise;
@@ -563,10 +571,31 @@ async function tryRefreshSession(expectedEpoch: number): Promise<RefreshOutcome>
   let pending!: Promise<RefreshOutcome>;
   pending = (async () => {
     try {
-      const res = await fetch('/api/v1/auth/refresh', {
-        method: 'POST',
-        credentials: 'include',
-      });
+      let res: Response;
+      try {
+        res = await fetch('/api/v1/auth/refresh', {
+          method: 'POST',
+          credentials: 'include',
+        });
+      } catch {
+        return 'failed';
+      }
+      let errorCode = res.ok ? null : await peekErrorCode(res);
+      for (const delay of REFRESH_CONFLICT_RETRY_DELAYS_MS) {
+        if (res.ok || errorCode !== 'REFRESH_CONFLICT') break;
+        await sleep(delay);
+        if (apiSessionEpoch !== expectedEpoch) return 'failed';
+        try {
+          res = await fetch('/api/v1/auth/refresh', {
+            method: 'POST',
+            credentials: 'include',
+          });
+        } catch {
+          return 'failed';
+        }
+        errorCode = res.ok ? null : await peekErrorCode(res);
+      }
+      if (res.status === 401 && errorCode === 'REFRESH_CONFLICT') return 'conflict';
       if (!res.ok) return 'failed';
       if (apiSessionEpoch !== expectedEpoch) return 'failed';
       let payload: unknown = null;
@@ -673,6 +702,11 @@ export async function requestJson<T>(
     }
     if (apiSessionEpoch !== reqSessionEpoch) {
       throw new ApiError(401, 'STALE_SESSION', translateApiError('UNAUTHORIZED', 401));
+    }
+    if (outcome === 'conflict') {
+      // Losing side of a concurrent refresh rotation: another request already
+      // rotated the shared cookies. Keep the local session binding alive.
+      throw new ApiError(401, 'REFRESH_CONFLICT', translateApiError('REFRESH_CONFLICT', 401));
     }
     if (outcome === 'ok') {
       try {

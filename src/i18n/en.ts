@@ -1767,6 +1767,7 @@ export const en = {
   'sp.api.err.REFRESH_MISSING': 'Session expired. Please sign in again',
   'sp.api.err.REFRESH_INVALID': 'Invalid refresh token. Please sign in again',
   'sp.api.err.REFRESH_EXPIRED': 'Session expired. Please sign in again',
+  'sp.api.err.REFRESH_CONFLICT': 'Session renewal is in progress. Please try again',
   'sp.api.err.SESSION_IDENTITY_MISMATCH': 'This page session no longer matches the signed-in account. Reload the page to continue',
   'sp.api.err.PAGE_SESSION_REQUIRED': 'The page session identifier is missing. Reload the page and try again',
   'sp.api.err.USER_DISABLED_OR_MISSING': 'Account not found or has been disabled',

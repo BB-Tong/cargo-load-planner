@@ -100,6 +100,16 @@ function createAuthTestPool(orgId: string, initialUsers: StoredUser[]): DbPool {
         rowCount: 1,
       };
     }
+    if (q.startsWith('SELECT EXISTS (') && q.includes('revoked_at IS NULL AND expires_at > NOW()')) {
+      const hasLive = tokens.some(
+        (t) =>
+          t.organization_id === values[0] &&
+          t.user_id === values[1] &&
+          t.revoked_at === null &&
+          new Date(t.expires_at).getTime() > Date.now(),
+      );
+      return { rows: [{ has_live: hasLive }] as unknown as T[], rowCount: 1 };
+    }
     if (q.includes('FROM auth_refresh_tokens t JOIN users u ON u.id = t.user_id')) {
       const t = tokens.find((x) => x.token_hash === values[0] && x.organization_id === values[1]);
       if (!t) return { rows: [], rowCount: 0 };
@@ -801,6 +811,153 @@ describe('auth routes & scrypt password security', () => {
       expect(meB.json().user.userId).toBe(userBId);
       expect(typeof meB.json().pageSessionToken).toBe('string');
       expect(meB.json().pageSessionToken).not.toBe(bodyA.pageSessionToken);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('does not clear shared cookies for the losing side of a concurrent refresh rotation (R10-P1-5)', async () => {
+    const orgId = '11111111-1111-4111-8111-111111111111';
+    const userId = '22222222-2222-4222-8222-222222222222';
+    const passHash = await hashPassword('RotateRace@2026');
+    const env = loadEnv({ NODE_ENV: 'test' });
+    const pool = createAuthTestPool(orgId, [
+      {
+        id: userId,
+        organization_id: orgId,
+        username: 'race_user',
+        display_name: 'Race User',
+        password_hash: passHash,
+        role_code: 'LOAD_PLANNER',
+        allowed_brands: ['GAC_AION'],
+        status: 'ACTIVE',
+        must_change_password: false,
+        last_login_at: null,
+        version: 1,
+        created_at: new Date().toISOString(),
+        updated_at: new Date().toISOString(),
+      },
+    ]);
+    const app = await buildApp({ env, pool, logger: false });
+
+    try {
+      const loginRes = await app.inject({
+        method: 'POST',
+        url: '/api/v1/auth/login',
+        payload: { username: 'race_user', password: 'RotateRace@2026' },
+      });
+      expect(loginRes.statusCode).toBe(200);
+      const initialJar = new Map<string, string>();
+      applySetCookiesToJar(initialJar, loginRes.cookies);
+      const oldRefresh = initialJar.get('sp_refresh_token')!;
+      expect(oldRefresh).toBeTruthy();
+
+      // Winner rotates the token and returns fresh shared cookies.
+      const winner = await app.inject({
+        method: 'POST',
+        url: '/api/v1/auth/refresh',
+        headers: { cookie: `sp_refresh_token=${oldRefresh}` },
+      });
+      expect(winner.statusCode).toBe(200);
+      const winnerJar = new Map<string, string>();
+      applySetCookiesToJar(winnerJar, winner.cookies);
+      const winnerRefresh = winnerJar.get('sp_refresh_token')!;
+      const winnerAccess = winnerJar.get('sp_access_token')!;
+      expect(winnerRefresh).toBeTruthy();
+      expect(winnerRefresh).not.toBe(oldRefresh);
+      expect(winnerAccess).toBeTruthy();
+
+      // Loser (same old refresh token) must fail without emitting cookie clears.
+      const loser = await app.inject({
+        method: 'POST',
+        url: '/api/v1/auth/refresh',
+        headers: { cookie: `sp_refresh_token=${oldRefresh}` },
+      });
+      expect(loser.statusCode).toBe(401);
+      expect(loser.json().error.code).toBe('REFRESH_CONFLICT');
+      expect(
+        loser.cookies.some((c) => c.name === 'sp_refresh_token' || c.name === 'sp_access_token'),
+      ).toBe(false);
+
+      // Shared jar: success response applied first, then late failure response.
+      const successFirst = new Map(initialJar);
+      applySetCookiesToJar(successFirst, winner.cookies);
+      applySetCookiesToJar(successFirst, loser.cookies);
+      expect(successFirst.get('sp_refresh_token')).toBe(winnerRefresh);
+      expect(successFirst.get('sp_access_token')).toBe(winnerAccess);
+
+      // Shared jar: failure response applied first, then success response.
+      const failureFirst = new Map(initialJar);
+      applySetCookiesToJar(failureFirst, loser.cookies);
+      applySetCookiesToJar(failureFirst, winner.cookies);
+      expect(failureFirst.get('sp_refresh_token')).toBe(winnerRefresh);
+      expect(failureFirst.get('sp_access_token')).toBe(winnerAccess);
+
+      // The winner's rotated refresh cookie still works.
+      const nextRefresh = await app.inject({
+        method: 'POST',
+        url: '/api/v1/auth/refresh',
+        headers: { cookie: `sp_refresh_token=${successFirst.get('sp_refresh_token')}` },
+      });
+      expect(nextRefresh.statusCode).toBe(200);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('still clears cookies when refresh fails due to confirmed revocation/expiry (R10-P1-5)', async () => {
+    const orgId = '11111111-1111-4111-8111-111111111111';
+    const userId = '22222222-2222-4222-8222-222222222222';
+    const passHash = await hashPassword('Revoked@2026');
+    const env = loadEnv({ NODE_ENV: 'test' });
+    const pool = createAuthTestPool(orgId, [
+      {
+        id: userId,
+        organization_id: orgId,
+        username: 'revoked_user',
+        display_name: 'Revoked User',
+        password_hash: passHash,
+        role_code: 'LOAD_PLANNER',
+        allowed_brands: ['GAC_AION'],
+        status: 'ACTIVE',
+        must_change_password: false,
+        last_login_at: null,
+        version: 1,
+        created_at: new Date().toISOString(),
+        updated_at: new Date().toISOString(),
+      },
+    ]);
+    const app = await buildApp({ env, pool, logger: false });
+
+    try {
+      const loginRes = await app.inject({
+        method: 'POST',
+        url: '/api/v1/auth/login',
+        payload: { username: 'revoked_user', password: 'Revoked@2026' },
+      });
+      expect(loginRes.statusCode).toBe(200);
+      const jar = new Map<string, string>();
+      applySetCookiesToJar(jar, loginRes.cookies);
+      const refreshToken = jar.get('sp_refresh_token')!;
+
+      // Logout revokes the only live token; no live successor remains.
+      const logoutRes = await app.inject({
+        method: 'POST',
+        url: '/api/v1/auth/logout',
+        headers: { cookie: `sp_refresh_token=${refreshToken}` },
+      });
+      expect(logoutRes.statusCode).toBe(200);
+
+      const refreshRes = await app.inject({
+        method: 'POST',
+        url: '/api/v1/auth/refresh',
+        headers: { cookie: `sp_refresh_token=${refreshToken}` },
+      });
+      expect(refreshRes.statusCode).toBe(401);
+      expect(refreshRes.json().error.code).toBe('REFRESH_EXPIRED');
+      applySetCookiesToJar(jar, refreshRes.cookies);
+      expect(jar.has('sp_refresh_token')).toBe(false);
+      expect(jar.has('sp_access_token')).toBe(false);
     } finally {
       await app.close();
     }

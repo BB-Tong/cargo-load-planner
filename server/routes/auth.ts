@@ -154,7 +154,18 @@ export function registerAuthRoutes(
 
     const tokenHash = hashToken(rawRefresh);
 
-    const rotated = await withTenantTx(pool, orgId, async (client) => {
+    // R10-P1-5: distinguish a lost rotation race from a confirmed expired /
+    // revoked session. A losing concurrent refresh can arrive after the winner
+    // already rotated the shared cookies, so its failure response must not
+    // clear them.
+    type RefreshRotationResult =
+      | { status: 'rotated'; user: AuthContext; userVersion: number; nextRefresh: string }
+      | { status: 'conflict' }
+      | { status: 'expired' }
+      | { status: 'revoked' }
+      | { status: 'invalid' };
+
+    const result = await withTenantTx(pool, orgId, async (client): Promise<RefreshRotationResult> => {
       // Locate the presented token first only to learn which user row to lock.
       // Nothing is issued or revoked until that lock is held, and the token row
       // is re-read under the lock, so a concurrent change-password / reset /
@@ -167,12 +178,12 @@ export function registerAuthRoutes(
       );
       const located = tokenRes.rows[0];
       if (!located) {
-        return null;
+        return { status: 'invalid' };
       }
 
       const user = await lockSessionUser(client, located.user_id, orgId);
       if (!user || user.status !== 'ACTIVE') {
-        return null;
+        return { status: 'revoked' };
       }
 
       const tokenRes2 = await client.query<{
@@ -186,42 +197,71 @@ export function registerAuthRoutes(
         [located.token_id, user.id],
       );
       const rec = tokenRes2.rows[0];
-      if (
-        !rec ||
-        rec.revoked_at !== null ||
-        new Date(rec.expires_at).getTime() <= Date.now()
-      ) {
-        return null;
+      if (!rec) {
+        return { status: 'invalid' };
+      }
+      if (new Date(rec.expires_at).getTime() <= Date.now()) {
+        return { status: 'expired' };
+      }
+      if (rec.revoked_at !== null) {
+        // The token was already consumed. If another live refresh token exists
+        // for this user (a concurrent rotation winner, or a newer session),
+        // this is a race/no-op rather than a confirmed session revocation.
+        const liveRes = await client.query<{ has_live: boolean }>(
+          `SELECT EXISTS (
+             SELECT 1 FROM auth_refresh_tokens
+             WHERE organization_id = $1 AND user_id = $2
+               AND revoked_at IS NULL AND expires_at > NOW()
+           ) AS has_live`,
+          [orgId, user.id],
+        );
+        return liveRes.rows[0]?.has_live ? { status: 'conflict' } : { status: 'revoked' };
       }
 
       if (!(await revokeRefreshTokenById(client, located.token_id))) {
-        return null;
+        // Defensive: revoked between the locked read and update. Never let a
+        // losing writer clear cookies issued by the winner.
+        return { status: 'conflict' };
       }
 
       const nextRefresh = await issueRefreshToken(client, orgId, user.id);
 
-      return { user: toAuthContext(user), userVersion: user.version ?? 1, nextRefresh };
+      return {
+        status: 'rotated',
+        user: toAuthContext(user),
+        userVersion: user.version ?? 1,
+        nextRefresh,
+      };
     });
 
-    if (!rotated) {
+    if (result.status === 'conflict') {
+      // No auth cookie changes on the losing side of a rotation race.
+      throw new AppHttpError(401, 'REFRESH_CONFLICT', '登录会话正在续期，请稍后重试');
+    }
+
+    if (result.status === 'expired' || result.status === 'revoked') {
       clearAuthCookies(reply, env);
       throw new AppHttpError(401, 'REFRESH_EXPIRED', '登录会话已过期，请重新登录');
     }
 
+    if (result.status !== 'rotated') {
+      throw new AppHttpError(401, 'REFRESH_INVALID', '无效的刷新令牌');
+    }
+
     const accessToken = await signAccessToken(
       {
-        sub: rotated.user.userId,
-        orgId: rotated.user.organizationId,
-        role: rotated.user.role,
-        username: rotated.user.username,
-        ver: rotated.userVersion,
+        sub: result.user.userId,
+        orgId: result.user.organizationId,
+        role: result.user.role,
+        username: result.user.username,
+        ver: result.userVersion,
       },
       env.JWT_SECRET,
     );
 
-    setAuthCookies(reply, env, accessToken, rotated.nextRefresh);
-    const pageSessionToken = await signPageSessionToken(rotated.user, env.JWT_SECRET);
-    return reply.status(200).send({ user: rotated.user, pageSessionToken });
+    setAuthCookies(reply, env, accessToken, result.nextRefresh);
+    const pageSessionToken = await signPageSessionToken(result.user, env.JWT_SECRET);
+    return reply.status(200).send({ user: result.user, pageSessionToken });
   });
 
   app.post('/api/v1/auth/logout', async (req, reply) => {

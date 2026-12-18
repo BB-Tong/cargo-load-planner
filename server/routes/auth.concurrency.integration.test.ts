@@ -15,6 +15,19 @@ function serializeCookies(cookies: Array<{ name: string; value: string }>): stri
   return cookies.map((c) => `${c.name}=${c.value}`).join('; ');
 }
 
+function applySetCookiesToJar(
+  jar: Map<string, string>,
+  cookies: Array<{ name: string; value: string; maxAge?: number }>,
+): void {
+  for (const c of cookies) {
+    if (!c.value || c.maxAge === 0) {
+      jar.delete(c.name);
+    } else {
+      jar.set(c.name, c.value);
+    }
+  }
+}
+
 describe.skipIf(!hasLivePg)(
   'Live PostgreSQL atomic refresh rotation & password-change token revocation (R2-P1-4)',
   () => {
@@ -125,6 +138,34 @@ describe.skipIf(!hasLivePg)(
         expect(okResponses).toHaveLength(1);
         expect(rejectedResponses).toHaveLength(4);
 
+        // R10-P1-5: losing concurrent rotations report a conflict without
+        // clearing the shared cookies set by the winner.
+        const winnerRefresh = okResponses[0].cookies.find((c) => c.name === 'sp_refresh_token')!;
+        const winnerAccess = okResponses[0].cookies.find((c) => c.name === 'sp_access_token')!;
+        for (const rejected of rejectedResponses) {
+          expect(rejected.json().error.code).toBe('REFRESH_CONFLICT');
+          expect(
+            rejected.cookies.some(
+              (c) => c.name === 'sp_refresh_token' || c.name === 'sp_access_token',
+            ),
+          ).toBe(false);
+        }
+        const initialJar = new Map<string, string>([
+          ['sp_refresh_token', refreshCookie!.value],
+          ['sp_access_token', accessCookieBefore!.value],
+        ]);
+        const successFirstJar = new Map(initialJar);
+        applySetCookiesToJar(successFirstJar, okResponses[0].cookies);
+        applySetCookiesToJar(successFirstJar, rejectedResponses[0].cookies);
+        expect(successFirstJar.get('sp_refresh_token')).toBe(winnerRefresh.value);
+        expect(successFirstJar.get('sp_access_token')).toBe(winnerAccess.value);
+
+        const failureFirstJar = new Map(initialJar);
+        applySetCookiesToJar(failureFirstJar, rejectedResponses[0].cookies);
+        applySetCookiesToJar(failureFirstJar, okResponses[0].cookies);
+        expect(failureFirstJar.get('sp_refresh_token')).toBe(winnerRefresh.value);
+        expect(failureFirstJar.get('sp_access_token')).toBe(winnerAccess.value);
+
         const activeCount = await withTenantTx(adminPool, orgId, async (client) => {
           const r = await client.query<{ cnt: string }>(
             'SELECT COUNT(*)::text AS cnt FROM auth_refresh_tokens WHERE user_id = $1 AND revoked_at IS NULL',
@@ -137,6 +178,7 @@ describe.skipIf(!hasLivePg)(
         // Use the surviving session's cookies for change-password, keeping an access token minted before password change
         const winnerAccessCookie = okResponses[0].cookies.find((c) => c.name === 'sp_access_token')!;
         const winnerRefreshCookie = okResponses[0].cookies.find((c) => c.name === 'sp_refresh_token')!;
+
 
         const changeRes = await app.inject({
           method: 'POST',
@@ -270,7 +312,13 @@ describe.skipIf(!hasLivePg)(
         const refreshRes = await refreshPromise;
 
         expect(refreshRes.statusCode).toBe(401);
-        expect(refreshRes.json().error.code).toBe('REFRESH_EXPIRED');
+        expect(refreshRes.json().error.code).toBe('REFRESH_CONFLICT');
+        // The losing rotation must not clear the live successor's shared cookies.
+        expect(
+          refreshRes.cookies.some(
+            (c) => c.name === 'sp_refresh_token' || c.name === 'sp_access_token',
+          ),
+        ).toBe(false);
         // The losing rotation must not leave a successor behind.
         expect(await activeRefreshCount()).toBe(1);
 
