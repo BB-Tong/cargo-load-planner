@@ -62,15 +62,17 @@ to_lower() {
 
 normalize_host() {
   local h="$1"
-  h="${h#https://}"
-  h="${h#http://}"
+  case "$(to_lower "${h}")" in
+    https://*) h="${h#*://}" ;;
+    http://*) h="${h#*://}" ;;
+  esac
   h="${h%%/*}"
-  if [[ "${h}" == \[*\] ]]; then
+  if [[ "${h}" == \[*\]* ]]; then
+    # Bracketed IPv6 literal with optional :port, e.g. [2001:db8::1]:8443
     h="${h#\[}"
-    h="${h%\]}"
-  fi
-  # Strip :port from hostnames / IPv4 literals, keep IPv6 literals intact.
-  if [[ "${h}" != *:*:* ]] && [[ "${h}" == *:* ]]; then
+    h="${h%%\]*}"
+  elif [[ "${h}" != *:*:* ]] && [[ "${h}" == *:* ]]; then
+    # Strip :port from hostnames / IPv4 literals, keep bare IPv6 literals intact.
     h="${h%:*}"
   fi
   printf '%s' "${h}"
@@ -85,6 +87,113 @@ is_ip_literal() {
     return 0
   fi
   return 1
+}
+
+# Expand an IPv6 literal into 8 zero-padded hex groups so that different
+# spellings (e.g. "::1" and the SAN form "0:0:0:0:0:0:0:1") compare equal.
+# Non-IPv6 or malformed input is returned lowercased/unchanged.
+ipv6_canonical() {
+  local ip a b c d l r g out k missing has_compress
+  local -a lg=()
+  local -a rg=()
+  ip="$(to_lower "$1")"
+  ip="${ip#\[}"
+  ip="${ip%\]}"
+  case "${ip}" in
+    *:*) ;;
+    *) printf '%s' "${ip}"; return 0 ;;
+  esac
+  if [[ "${ip}" == *[!0-9a-f:.]* ]]; then
+    printf '%s' "${ip}"
+    return 0
+  fi
+  if [[ "${ip}" == *.* ]]; then
+    IFS=. read -r a b c d <<< "${ip##*:}"
+    if [[ ! "${a}" =~ ^[0-9]{1,3}$ || ! "${b}" =~ ^[0-9]{1,3}$ || ! "${c}" =~ ^[0-9]{1,3}$ || ! "${d}" =~ ^[0-9]{1,3}$ ]]; then
+      printf '%s' "${ip}"
+      return 0
+    fi
+    a=$((10#${a})); b=$((10#${b})); c=$((10#${c})); d=$((10#${d}))
+    if [[ ${a} -gt 255 || ${b} -gt 255 || ${c} -gt 255 || ${d} -gt 255 ]]; then
+      printf '%s' "${ip}"
+      return 0
+    fi
+    ip="${ip%:*}:$(printf '%x:%x' "$((a * 256 + b))" "$((c * 256 + d))")"
+  fi
+  has_compress=0
+  l=""
+  r=""
+  if [[ "${ip}" == *::* ]]; then
+    has_compress=1
+    l="${ip%%::*}"
+    r="${ip#*::}"
+    if [[ "${l}" == *::* || "${r}" == *::* ]]; then
+      printf '%s' "${ip}"
+      return 0
+    fi
+  else
+    l="${ip}"
+  fi
+  if [[ -n "${l}" ]]; then
+    IFS=: read -r -a lg <<< "${l}"
+  fi
+  if [[ -n "${r}" ]]; then
+    IFS=: read -r -a rg <<< "${r}"
+  fi
+  local n=$(( ${#lg[@]} + ${#rg[@]} ))
+  if [[ ${has_compress} -eq 0 && ${n} -ne 8 ]]; then
+    printf '%s' "${ip}"
+    return 0
+  fi
+  if [[ ${has_compress} -eq 1 && ${n} -gt 7 ]]; then
+    printf '%s' "${ip}"
+    return 0
+  fi
+  missing=$(( 8 - n ))
+  out=""
+  for ((k = 0; k < ${#lg[@]}; k++)); do
+    g="${lg[$k]}"
+    if [[ ! "${g}" =~ ^[0-9a-f]{1,4}$ ]]; then
+      printf '%s' "${ip}"
+      return 0
+    fi
+    g="$(printf '%04x' "$((16#${g}))")"
+    out="${out}${out:+:}${g}"
+  done
+  if [[ ${has_compress} -eq 1 ]]; then
+    for ((k = 0; k < missing; k++)); do
+      out="${out}${out:+:}0000"
+    done
+  fi
+  for ((k = 0; k < ${#rg[@]}; k++)); do
+    g="${rg[$k]}"
+    if [[ ! "${g}" =~ ^[0-9a-f]{1,4}$ ]]; then
+      printf '%s' "${ip}"
+      return 0
+    fi
+    g="$(printf '%04x' "$((16#${g}))")"
+    out="${out}${out:+:}${g}"
+  done
+  printf '%s' "${out}"
+}
+
+canonical_ip() {
+  local ip
+  ip="$(to_lower "$1")"
+  if [[ "${ip}" == *:* ]]; then
+    ipv6_canonical "${ip}"
+  else
+    printf '%s' "${ip}"
+  fi
+}
+
+host_for_url() {
+  local h="$1"
+  if [[ "${h}" == *:* && "${h}" != \[*\] ]]; then
+    printf '[%s]' "${h}"
+  else
+    printf '%s' "${h}"
+  fi
 }
 
 cert_san_raw() {
@@ -135,10 +244,12 @@ cert_covers_host() {
   local cert="$1"
   local host="$2"
   local entry
+  local host_cmp
   if is_ip_literal "${host}"; then
+    host_cmp="$(canonical_ip "${host}")"
     while IFS= read -r entry; do
       [[ -z "${entry}" ]] && continue
-      if [[ "$(to_lower "${entry}")" == "$(to_lower "${host}")" ]]; then
+      if [[ "$(canonical_ip "${entry}")" == "${host_cmp}" ]]; then
         return 0
       fi
     done < <(list_cert_ip_addrs "${cert}")
@@ -284,7 +395,9 @@ if [[ ! -f "${CERT_FILE}" ]] || [[ ! -f "${KEY_FILE}" ]]; then
   fi
   mkdir -p "${TLS_CERT_HOST_DIR}"
   CERT_SAN="DNS:localhost,IP:127.0.0.1"
-  if [[ "${LOOPBACK_ONLY}" -eq 0 ]]; then
+  # Loopback hosts localhost / 127.0.0.1 are already in the default SAN; add
+  # IPv6 loopback ::1 (or any non-loopback PUBLIC_HOST) so the SAN matches.
+  if [[ "${LOOPBACK_ONLY}" -eq 0 ]] || [[ "${PUBLIC_HOST}" == "::1" ]]; then
     if is_ip_literal "${PUBLIC_HOST}"; then
       CERT_SAN="${CERT_SAN},IP:${PUBLIC_HOST}"
     else
@@ -338,12 +451,17 @@ elif cert_covers_host "${CERT_FILE}" "localhost"; then
 else
   # Certificate is only valid for PUBLIC_HOST: connect to loopback while keeping
   # PUBLIC_HOST for Host header, SNI and certificate verification.
-  CONNECT_TO="${PUBLIC_HOST}:${WEB_HTTPS_PORT}:127.0.0.1:${WEB_HTTPS_PORT}"
+  CONNECT_TO="$(host_for_url "${PUBLIC_HOST}"):${WEB_HTTPS_PORT}:127.0.0.1:${WEB_HTTPS_PORT}"
 fi
-PROBE_URL="https://${PROBE_HOST}:${WEB_HTTPS_PORT}"
+PROBE_URL="https://$(host_for_url "${PROBE_HOST}"):${WEB_HTTPS_PORT}"
 
 CA_BUNDLE_PATH=""
 TLS_CA_BUNDLE_RAW="$(read_env_var TLS_CA_BUNDLE "")"
+if [[ -z "${TLS_CA_BUNDLE_RAW}" ]]; then
+  # Keep deploy/.env as the preferred source; fall back to a shell-exported
+  # TLS_CA_BUNDLE when the config file does not set it.
+  TLS_CA_BUNDLE_RAW="${TLS_CA_BUNDLE:-}"
+fi
 if [[ -n "${TLS_CA_BUNDLE_RAW}" ]]; then
   if [[ "${TLS_CA_BUNDLE_RAW}" = /* ]]; then
     CA_BUNDLE_PATH="${TLS_CA_BUNDLE_RAW}"
@@ -399,8 +517,8 @@ else
     echo "  Health probe did not complete against ${PROBE_URL} (trust anchor: ${CA_BUNDLE_PATH:-system CA store}; certificate validation was not skipped)."
   fi
 fi
-echo "  URL:            https://${PUBLIC_HOST}:${WEB_HTTPS_PORT}/"
-echo "  API Health:     https://${PUBLIC_HOST}:${WEB_HTTPS_PORT}/api/v1/health"
+echo "  URL:            https://$(host_for_url "${PUBLIC_HOST}"):${WEB_HTTPS_PORT}/"
+echo "  API Health:     https://$(host_for_url "${PUBLIC_HOST}"):${WEB_HTTPS_PORT}/api/v1/health"
 echo "  Initial Admin:  ${DEFAULT_ADMIN_USERNAME} (password stored in ${ENV_FILE}; must be changed on first login)"
 echo "  Host source:    ${HOST_SOURCE} (${PUBLIC_HOST})"
 if [[ "${LOOPBACK_ONLY}" -eq 1 ]]; then
