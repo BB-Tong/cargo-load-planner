@@ -19,7 +19,7 @@
 - [x] **R8-P0-3 · 历史 PostgreSQL 候选恢复或强制重算参与范围禁止漏托选定与出单**。范围为 `server/routes/plans.ts`、`server/services/packingWorker.ts` 及实库对照测试。缺少 `participationScope` 时从可验证的历史算柜记录恢复参与范围，无法确定范围的候选要求重新算柜后再选定及正式出单；补旧全量与旧显式选托的实库对照。 [复审 P0 #3](review-08.md#L17)
 - [x] **R8-P0-4 · 已选定与部分作废快照保留冻结规格布局并用当前算法重核柜级硬约束**。范围为 `server/routes/plans.ts`、`server/services/packingWorker.ts`、`src/smartpack/engine.ts` 及对应导出拒绝测试。保留冻结的规格、规则和布局，使用当前地板传载等算法重新核算柜级硬约束或对旧算法版本强制复验；补已选定及部分作废旧算法超载快照导出拒绝测试。 [复审 P0 #4](review-08.md#L21)
 - [x] **R8-P0-5 · 单托与跨托承托统一校验重心投影落入有效接触支撑凸包**。范围为 `src/smartpack/engine.ts`、`server/services/packingWorker.ts`、`server/routes/masterData.ts` 及物理边界测试。对单托及双托/多托跨托承托统一校验上托重心投影是否落在有效接触区域的支撑凸包内；补 `50%` 支承阈值下接触边界两侧的手算断言（如 `49.6%` 接触边界 `3,496 mm` 与重心 `3,500 mm`）。 [复审 P0 #5](review-08.md#L25)
-- [ ] **R8-P0-6 · 候选新鲜度核对明确比较存储朝向 `rotated90` 与当前 `allowYaw90`**。范围为 `server/routes/plans.ts`、`server/services/packingWorker.ts`、`src/smartpack/engine.ts` 及对应输出测试。明确比较存储朝向与当前允许朝向，方形托盘取消旋转权限后拒绝候选继续导出 `Yaw 90 deg` 正式指令；补方形与非方形托盘的对照测试。 [复审 P0 #6](review-08.md#L29)
+- [x] **R8-P0-6 · 候选新鲜度核对明确比较存储朝向 `rotated90` 与当前 `allowYaw90`**。范围为 `server/routes/plans.ts`、`server/services/packingWorker.ts`、`src/smartpack/engine.ts` 及对应输出测试。明确比较存储朝向与当前允许朝向，方形托盘取消旋转权限后拒绝候选继续导出 `Yaw 90 deg` 正式指令；补方形与非方形托盘的对照测试。 [复审 P0 #6](review-08.md#L29)
 
 ## 第 7 轮复审修复任务
 

@@ -144,6 +144,46 @@ export const HARD_CONTAINER_CHECK_CODES = new Set([
 /** Synthetic blocker code for candidates whose stored snapshot no longer matches current inputs. */
 export const STALE_PLAN_INPUTS_CODE = 'STALE_PLAN_INPUTS';
 
+export interface DisallowedOrientationPlacement {
+  containerId: string;
+  containerSeq: number;
+  unitId: string;
+  unitCode: string;
+}
+
+/**
+ * R8-P0-6: explicitly compare each effective placement's stored `rotated90` orientation
+ * against the current pallet row's `allowYaw90`. Deriving dimensions with the current
+ * yaw flag alone misses square pallets (lengthMm === widthMm), which would otherwise keep
+ * exporting "Yaw 90 deg" formal instructions after yaw rotation is revoked.
+ */
+export function findDisallowedOrientationPlacements(
+  containers: Array<
+    Pick<SolvedContainer, 'id' | 'containerSeq' | 'status'> & {
+      placements: Array<Pick<Placement3D, 'unitId' | 'unitCode' | 'rotated90'>>;
+    }
+  >,
+  units: Array<Pick<LoadingUnit, 'id' | 'unitCode' | 'allowYaw90'>>,
+): DisallowedOrientationPlacement[] {
+  const unitById = new Map(units.map((unit) => [unit.id, unit]));
+  const mismatches: DisallowedOrientationPlacement[] = [];
+  for (const container of getEffectiveOperationalContainers(containers)) {
+    for (const placement of container.placements) {
+      if (!placement.rotated90) continue;
+      const unit = unitById.get(placement.unitId);
+      if (unit && !unit.allowYaw90) {
+        mismatches.push({
+          containerId: container.id,
+          containerSeq: container.containerSeq,
+          unitId: unit.id,
+          unitCode: unit.unitCode,
+        });
+      }
+    }
+  }
+  return mismatches;
+}
+
 /**
  * Context used to re-evaluate a plan container against the current master data
  * (R6-P0-1). Shared by the browser print / local step-card qualification and the

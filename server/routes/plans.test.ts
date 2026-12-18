@@ -4286,6 +4286,161 @@ describe('plans solver worker, 3D revalidation, versioning, rollback & RBAC', ()
     }
   }, 20_000);
 
+  it('blocks candidate output when yaw permission is revoked while layouts stay rotated, for square and non-square pallets (R8-P0-6)', async () => {
+    const env = loadEnv({ NODE_ENV: 'test' });
+    const {
+      pool,
+      plans,
+      units,
+      orders: orderRows,
+      containerSpecs,
+      loadingRule,
+      oceanRules,
+      readyOrder,
+    } = createPlansTestPool(users);
+    const app = await buildApp({
+      env,
+      pool,
+      logger: false,
+      packingRunner: createWorkerPackingRunner(),
+    });
+    try {
+      const plannerToken = await signAccessToken(
+        { sub: plannerId, orgId, role: 'LOAD_PLANNER', username: 'planner_aion' },
+        env.JWT_SECRET,
+      );
+      const headers = { authorization: `Bearer ${plannerToken}` };
+      const solveRes = await app.inject({
+        method: 'POST',
+        url: '/api/v1/plans/solve',
+        headers,
+        payload: { orderIds: [readyOrder.id], strategy: DEFAULT_STRATEGY },
+      });
+      expect(solveRes.statusCode).toBe(201);
+      const solvedPlans = solveRes.json().plans as LoadingPlanCandidate[];
+      const candidate =
+        solvedPlans.find((p) => p.containers[0]?.placements.length && p.unplacedCount === 0) ??
+        solvedPlans.find((p) => p.containers[0]?.placements.length)!;
+      expect(candidate).toBeDefined();
+      const storedPlan = plans.find((p) => p.id === candidate.id)!;
+      const ctn = (storedPlan.containers_json as SolvedContainer[])[0];
+      const firstPlacement = ctn.placements[0];
+      const unitRow = units.find((u) => u.id === firstPlacement.unitId)!;
+      expect(unitRow).toBeDefined();
+      const spec = containerSpecs.find((s) => s.code === ctn.containerCode)!;
+      expect(spec).toBeDefined();
+      const version = Number(candidate.version ?? 1);
+      const stepsUrl = `/api/v1/plans/${candidate.id}/containers/${encodeURIComponent(ctn.id)}/steps.csv?lang=en`;
+      const qualUrl = `/api/v1/plans/${candidate.id}/containers/${encodeURIComponent(
+        ctn.id,
+      )}/job-output-qualification?version=${version}`;
+
+      const configureScenario = (params: {
+        lengthMm: number;
+        widthMm: number;
+        rotated90: boolean;
+        allowYaw90: boolean;
+      }) => {
+        unitRow.length_mm = params.lengthMm;
+        unitRow.width_mm = params.widthMm;
+        unitRow.height_mm = firstPlacement.sizeZMm;
+        unitRow.gross_weight_kg = 300;
+        unitRow.allow_yaw_90 = params.allowYaw90;
+        unitRow.max_load_on_top_kg = firstPlacement.maxLoadOnTopKg ?? null;
+        unitRow.is_hazmat = false;
+        unitRow.hazmat_class = null;
+        const sizeXMm = params.rotated90 ? params.widthMm : params.lengthMm;
+        const sizeYMm = params.rotated90 ? params.lengthMm : params.widthMm;
+        const synthetic = {
+          ...firstPlacement,
+          posXMm: Math.max(0, Math.round((spec.innerLengthMm - sizeXMm) / 2)),
+          posYMm: Math.max(0, Math.round((spec.innerWidthMm - sizeYMm) / 2)),
+          posZMm: 0,
+          sizeXMm,
+          sizeYMm,
+          sizeZMm: unitRow.height_mm,
+          rotated90: params.rotated90,
+          layerNo: 1,
+          grossWeightKg: unitRow.gross_weight_kg,
+          isHazmat: false,
+          hazmatClass: undefined,
+        };
+        ctn.placements = [synthetic];
+        ctn.unitCount = 1;
+        // Keep the stored container snapshot consistent with the synthetic layout so the
+        // rejection is solely caused by the orientation permission change.
+        const evalRes = evaluateContainer(
+          ctn.placements,
+          spec,
+          loadingRule,
+          SEED_REPACK_CONFIG,
+          resolveOceanDestRuleForContainer({
+            containerCode: ctn.containerCode,
+            destRules: oceanRules,
+            orders: orderRows.map((o) => ({
+              id: o.id,
+              destCountry: o.dest_country,
+              shippingLine: o.shipping_line,
+            })),
+            placements: ctn.placements,
+            fallbackOrderId: ctn.orderId,
+            fallbackDestCountry: String(storedPlan.dest_country),
+          }),
+          Number(storedPlan.weighted_load_pct),
+          storedPlan.strategy_snapshot_json as Parameters<typeof evaluateContainer>[6],
+        );
+        ctn.cargoWeightKg = evalRes.cargoWeightKg;
+        ctn.usedVolumeM3 = evalRes.usedVolumeM3;
+        ctn.volumeLoadPct = evalRes.volumeLoadPct;
+        ctn.hasHazmat = evalRes.hasHazmat;
+        ctn.checks = evalRes.checks;
+      };
+
+      // Square pallet: rotated dimensions equal the default orientation, so dimension-only
+      // freshness checks used to pass after yaw permission was revoked.
+      configureScenario({ lengthMm: 1000, widthMm: 1000, rotated90: true, allowYaw90: true });
+      const squareAllowed = await app.inject({ method: 'GET', url: stepsUrl, headers });
+      expect(squareAllowed.statusCode).toBe(200);
+      expect(squareAllowed.payload).toContain('Yaw 90 deg');
+
+      unitRow.allow_yaw_90 = false;
+      const squareBlocked = await app.inject({ method: 'GET', url: stepsUrl, headers });
+      expect(squareBlocked.statusCode).toBe(409);
+      expect(squareBlocked.json().error.code).toBe('STALE_PLAN_INPUTS');
+      expect(squareBlocked.json().error.message).toContain('不允许水平旋转 90°');
+      const squareVerdict = (
+        await app.inject({ method: 'GET', url: qualUrl, headers })
+      ).json();
+      expect(squareVerdict.eligibility.eligible).toBe(false);
+      expect(squareVerdict.eligibility.blockers[0].code).toBe('STALE_PLAN_INPUTS');
+      expect(squareVerdict.printData).toBeNull();
+
+      // Unrotated control with yaw already revoked still exports normally.
+      configureScenario({ lengthMm: 1000, widthMm: 1000, rotated90: false, allowYaw90: false });
+      const squareUnrotated = await app.inject({ method: 'GET', url: stepsUrl, headers });
+      expect(squareUnrotated.statusCode).toBe(200);
+      expect(squareUnrotated.payload).not.toContain('Yaw 90 deg');
+
+      // Non-square pallet contrast: revoking yaw must block the rotated layout as well.
+      configureScenario({ lengthMm: 1200, widthMm: 1000, rotated90: true, allowYaw90: true });
+      const rectAllowed = await app.inject({ method: 'GET', url: stepsUrl, headers });
+      expect(rectAllowed.statusCode).toBe(200);
+      expect(rectAllowed.payload).toContain('Yaw 90 deg');
+
+      unitRow.allow_yaw_90 = false;
+      const rectBlocked = await app.inject({ method: 'GET', url: stepsUrl, headers });
+      expect(rectBlocked.statusCode).toBe(409);
+      expect(rectBlocked.json().error.code).toBe('STALE_PLAN_INPUTS');
+      const rectVerdict = (
+        await app.inject({ method: 'GET', url: qualUrl, headers })
+      ).json();
+      expect(rectVerdict.eligibility.eligible).toBe(false);
+      expect(rectVerdict.eligibility.blockers[0].code).toBe('STALE_PLAN_INPUTS');
+    } finally {
+      await app.close();
+    }
+  }, 20_000);
+
   it('rejects selecting or exporting a full-batch candidate after a pallet is added post-solve (R7-P0-2)', async () => {
     const env = loadEnv({ NODE_ENV: 'test' });
     const { pool, plans, orders, units, readyOrder } = createPlansTestPool(users);

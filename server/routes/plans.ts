@@ -3,6 +3,7 @@ import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
 import {
   buildContainerStepsCsv,
+  findDisallowedOrientationPlacements,
   getHardConstraintFailures,
   qualifyPlanInputsAgainstCurrentMaster,
   resolveOceanDestRuleForContainer,
@@ -748,6 +749,31 @@ function assertCandidateInputsFresh(params: {
   const unitById = new Map(params.units.map((unit) => [unit.id, unit]));
   const effectiveContainers = params.plan.containers_json.filter((c) => c.status !== 'VOIDED');
 
+  // R8-P0-6: never infer orientation permission from derived dimensions alone. A stored
+  // rotated90 placement whose pallet row has since revoked allowYaw90 (square pallets keep
+  // identical dimensions) must block formal output instead of emitting "Yaw 90 deg".
+  const disallowedOrientations = findDisallowedOrientationPlacements(
+    effectiveContainers,
+    params.units,
+  );
+  if (disallowedOrientations.length > 0) {
+    const primary = disallowedOrientations[0];
+    throw new AppHttpError(
+      409,
+      'STALE_PLAN_INPUTS',
+      `方案输入已过期：托盘 ${primary.unitCode} 当前不允许水平旋转 90°，但候选布局仍为旋转朝向，请重新算柜后再导出作业步骤表`,
+      {
+        containerId: primary.containerId,
+        containerSeq: primary.containerSeq,
+        unitId: primary.unitId,
+        unitCode: primary.unitCode,
+        rotated90: true,
+        allowYaw90: false,
+        mismatches: disallowedOrientations,
+      },
+    );
+  }
+
   for (const ctn of effectiveContainers) {
     const spec = params.master.containerSpecs.find((s) => s.code === ctn.containerCode);
     if (!spec) {
@@ -769,7 +795,7 @@ function assertCandidateInputsFresh(params: {
           { containerId: ctn.id, unitId: placement.unitId },
         );
       }
-      const rotated = Boolean(placement.rotated90) && unit.allowYaw90;
+      const rotated = Boolean(placement.rotated90);
       const currentSnapshot = {
         unitCode: unit.unitCode,
         orderId: unit.orderId,

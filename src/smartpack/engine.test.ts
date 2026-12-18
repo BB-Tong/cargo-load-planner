@@ -5,6 +5,7 @@ import {
   computeVolumeWeightedLoadPct,
   escapeCsvCell,
   evaluateContainer,
+  findDisallowedOrientationPlacements,
   getHardConstraintFailures,
   packUnitsIntoSingleContainer,
   qualifyFrozenContainerHardConstraints,
@@ -1825,5 +1826,95 @@ describe('draft-preview CSV labelling (R6-P0-1)', () => {
     const formal = buildContainerStepsCsv(container, ['ORD-DRAFT'], 'zh');
     expect(formal.filename).not.toContain('草稿预览');
     expect(formal.content).not.toContain('草稿预览');
+  });
+});
+
+describe('stored orientation freshness (R8-P0-6)', () => {
+  it('flags rotated90 placements once allowYaw90 is revoked for square and non-square pallets', () => {
+    const makeContainer = (id: string, unitId: string, rotated90: boolean, status: 'WAIT_OP' | 'VOIDED' = 'WAIT_OP') => ({
+      id,
+      containerSeq: 1,
+      status,
+      placements: [{ unitId, unitCode: `PLT-${unitId}`, rotated90 }],
+    });
+    const squareUnit = { id: 'u-square', unitCode: 'PLT-SQ', allowYaw90: false };
+    const rectUnit = { id: 'u-rect', unitCode: 'PLT-RECT', allowYaw90: false };
+
+    // Both square (lengthMm === widthMm) and non-square pallets are caught explicitly
+    // from stored rotated90 even though square dimensions are identical either way.
+    expect(
+      findDisallowedOrientationPlacements(
+        [makeContainer('ctn-sq', 'u-square', true), makeContainer('ctn-rect', 'u-rect', true)],
+        [squareUnit, rectUnit],
+      ),
+    ).toEqual([
+      { containerId: 'ctn-sq', containerSeq: 1, unitId: 'u-square', unitCode: 'PLT-SQ' },
+      { containerId: 'ctn-rect', containerSeq: 1, unitId: 'u-rect', unitCode: 'PLT-RECT' },
+    ]);
+
+    // Allowed yaw, unrotated layout and voided containers stay clean.
+    expect(
+      findDisallowedOrientationPlacements(
+        [makeContainer('ctn-sq', 'u-square', true), makeContainer('ctn-rect', 'u-rect', true)],
+        [
+          { ...squareUnit, allowYaw90: true },
+          { ...rectUnit, allowYaw90: true },
+        ],
+      ),
+    ).toEqual([]);
+    expect(
+      findDisallowedOrientationPlacements([makeContainer('ctn-sq', 'u-square', false)], [squareUnit]),
+    ).toEqual([]);
+    expect(
+      findDisallowedOrientationPlacements(
+        [makeContainer('ctn-sq-void', 'u-square', true, 'VOIDED')],
+        [squareUnit],
+      ),
+    ).toEqual([]);
+  });
+
+  it('emits Yaw 90 deg only from stored rotated90 placements in the CSV builder', () => {
+    const c20 = SEED_CONTAINERS.find((c) => c.code === '20GP')!;
+    const makePlacement = (rotated90: boolean): Placement3D => ({
+      unitId: 'u-orient',
+      unitCode: 'PLT-ORIENT',
+      unitName: 'Orientation Pallet',
+      partSummary: 'Part',
+      orderId: 'ord-orient',
+      orderNo: 'ORD-ORIENT',
+      loadStepNo: 1,
+      posXMm: 100,
+      posYMm: 0,
+      posZMm: 0,
+      sizeXMm: rotated90 ? 1000 : 1200,
+      sizeYMm: rotated90 ? 1200 : 1000,
+      sizeZMm: 900,
+      rotated90,
+      layerNo: 1,
+      grossWeightKg: 300,
+      bearingLevel: 'A',
+      isHazmat: false,
+    });
+    const build = (rotated90: boolean) => {
+      const placements = [makePlacement(rotated90)];
+      const evalRes = evaluateContainer(placements, c20, SEED_LOADING_RULE, SEED_REPACK_CONFIG);
+      const container: SolvedContainer = {
+        id: 'ctn-orient',
+        planId: 'plan-orient',
+        orderId: 'ord-orient',
+        orderNo: 'ORD-ORIENT',
+        virtualCtnNo: null,
+        containerSeq: 1,
+        containerCode: '20GP',
+        status: 'WAIT_OP',
+        unitCount: 1,
+        placements,
+        ...evalRes,
+      };
+      return buildContainerStepsCsv(container, ['ORD-ORIENT'], 'en');
+    };
+    expect(build(true).content).toContain('Upright + Yaw 90 deg');
+    expect(build(false).content).not.toContain('Yaw 90 deg');
+    expect(build(false).content).toContain('Upright Default');
   });
 });

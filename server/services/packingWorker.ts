@@ -4,6 +4,7 @@ import { Worker } from 'node:worker_threads';
 import {
   computeVolumeWeightedLoadPct,
   evaluateContainer,
+  findDisallowedOrientationPlacements,
   getHardConstraintFailures,
   qualifyFrozenContainerHardConstraints,
   resolveOceanDestRuleForContainer,
@@ -253,6 +254,31 @@ export function qualifyContainerJobOutput(params: {
     ),
   );
 
+  // R8-P0-6: explicitly reject stored rotated90 placements once the pallet row revokes
+  // allowYaw90. Comparing yaw-derived dimensions misses square pallets and previously let
+  // a stale candidate keep exporting "Yaw 90 deg" formal instructions.
+  const disallowedOrientations = findDisallowedOrientationPlacements(
+    params.containers,
+    params.units,
+  );
+  if (disallowedOrientations.length > 0) {
+    const primary = disallowedOrientations[0];
+    throw new AppHttpError(
+      409,
+      'STALE_PLAN_INPUTS',
+      `方案输入已过期：托盘 ${primary.unitCode} 当前不允许水平旋转 90°，但方案布局仍为旋转朝向，请重新算柜或修正摆放后再输出正式施工指令`,
+      {
+        containerId: primary.containerId,
+        containerSeq: primary.containerSeq,
+        unitId: primary.unitId,
+        unitCode: primary.unitCode,
+        rotated90: true,
+        allowYaw90: false,
+        mismatches: disallowedOrientations,
+      },
+    );
+  }
+
   // Per-pallet physical validation over effective containers only, using the same
   // validateUnitMove verdict as revalidateDraftContainers. Voided containers are skipped;
   // stored checks gate candidates separately, and selected / partially-voided operational
@@ -278,7 +304,8 @@ export function qualifyContainerJobOutput(params: {
         throw new AppHttpError(422, 'DUPLICATE_UNIT', `托盘 ${authUnit.unitCode} 在多个柜中重复出现`);
       }
       seenUnitIds.add(p.unitId);
-      const rotated = Boolean(p.rotated90) && authUnit.allowYaw90;
+      // R8-P0-6: disallowed yaw was rejected above; keep the stored orientation explicit.
+      const rotated = Boolean(p.rotated90);
       return {
         unitId: authUnit.id,
         unitCode: authUnit.unitCode,
