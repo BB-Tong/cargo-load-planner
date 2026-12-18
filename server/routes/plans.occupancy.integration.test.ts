@@ -12,12 +12,22 @@ import { buildApp } from '../app';
 import { signAccessToken } from '../auth/jwt';
 import { loadEnv } from '../config/env';
 import { runMigrations } from '../db/migrate';
-import { createPool, withTenantTx, withTx } from '../db/pool';
+import { createPool, withTenantTx, withTx, type DbClient, type DbPool } from '../db/pool';
 import { createWorkerPackingRunner } from '../services/packingWorker';
 
 const hasLivePg = Boolean(
   process.env.TEST_DATABASE_ADMIN_URL && process.env.TEST_DATABASE_URL,
 );
+
+function createDeferred<T = void>() {
+  let resolve!: (value: T) => void;
+  let reject!: (err: unknown) => void;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
 
 describe.skipIf(!hasLivePg)(
   'Live PostgreSQL order/plan/unit occupancy after select and void (R2-P0-7)',
@@ -708,5 +718,155 @@ describe.skipIf(!hasLivePg)(
         await app.close();
       }
     }, 90_000);
+
+    it('rolls back and retries void-plans with the full ordered order lock set when concurrent solve/select expands the affected order set (R10-P1-3)', async () => {
+      const sortedOrderKeys = [
+        `${orgId}:order:${order1Id}`,
+        `${orgId}:order:${order2Id}`,
+      ].sort();
+
+      const runScenario = async (interleave: 'solve' | 'solve-select') => {
+        await resetState();
+        let pausePreLockRead = false;
+        let recordEvents = false;
+        const events: string[] = [];
+        const preLockReadDone = createDeferred();
+        const allowVoidContinue = createDeferred();
+
+        const basePool = appPool as unknown as DbPool;
+        const instrumentedPool: DbPool = {
+          query: <T = Record<string, unknown>>(text: string, values?: unknown[]) =>
+            basePool.query<T>(text, values),
+          async connect(): Promise<DbClient> {
+            const client = await basePool.connect();
+            return {
+              async query<T = Record<string, unknown>>(text: string, values?: unknown[]) {
+                const normalized = text.replace(/\s+/g, ' ').trim();
+                if (recordEvents) {
+                  if (normalized.startsWith('SELECT pg_advisory_xact_lock')) {
+                    events.push(`lock:${String(values?.[0])}`);
+                  } else if (normalized === 'ROLLBACK') {
+                    events.push('rollback');
+                  }
+                }
+                const res = await client.query<T>(text, values);
+                if (
+                  pausePreLockRead &&
+                  normalized.startsWith('SELECT id, order_ids FROM loading_plans')
+                ) {
+                  pausePreLockRead = false;
+                  preLockReadDone.resolve();
+                  await allowVoidContinue.promise;
+                }
+                return res;
+              },
+              release() {
+                client.release();
+              },
+            };
+          },
+          end: () => basePool.end?.() ?? Promise.resolve(),
+        };
+
+        const app = await buildApp({
+          env,
+          pool: instrumentedPool,
+          logger: false,
+          packingRunner: createWorkerPackingRunner(),
+        });
+        const headers = { authorization: `Bearer ${plannerToken}` };
+        const countOutbound = async (bizType: string) =>
+          withTenantTx(adminPool, orgId, async (client) => {
+            const res = await client.query<{ cnt: string }>(
+              `SELECT COUNT(*)::text AS cnt FROM esb_outbound_logs
+               WHERE organization_id = $1 AND biz_type = $2`,
+              [orgId, bizType],
+            );
+            return Number(res.rows[0]?.cnt ?? 0);
+          });
+        try {
+          pausePreLockRead = true;
+          const voidPromise = app.inject({
+            method: 'POST',
+            url: `/api/v1/orders/${encodeURIComponent(order1Id)}/void-plans`,
+            headers,
+          });
+          await preLockReadDone.promise;
+
+          // While void-plans is paused after its pre-lock snapshot (which saw only
+          // order1), a concurrent solve — optionally followed by select — commits
+          // a plan spanning order1 and order2, expanding the affected order set.
+          const solveRes = await app.inject({
+            method: 'POST',
+            url: '/api/v1/plans/solve',
+            headers,
+            payload: { orderIds: [order1Id, order2Id], strategy: DEFAULT_STRATEGY },
+          });
+          expect(solveRes.statusCode).toBe(201);
+          const solvedPlans = solveRes.json().plans as LoadingPlanCandidate[];
+          expect(solvedPlans.length).toBeGreaterThan(0);
+
+          if (interleave === 'solve-select') {
+            const selectable =
+              solvedPlans.find((p) => p.containers.length === 2 && p.unplacedCount === 0) ??
+              solvedPlans.find((p) => p.containers.length >= 2) ??
+              solvedPlans[0];
+            const selectRes = await app.inject({
+              method: 'POST',
+              url: `/api/v1/plans/${encodeURIComponent(selectable.id)}/select`,
+              headers,
+              payload: { expectedVersion: selectable.version },
+            });
+            expect(selectRes.statusCode).toBe(200);
+            const selectedStates = await fetchOrderStates();
+            expect(selectedStates.orders.every((o) => o.plan_status === 'SELECTED')).toBe(true);
+          }
+
+          const outboundBeforeVoid = await countOutbound('PLAN_VOIDED');
+          events.length = 0;
+          recordEvents = true;
+          allowVoidContinue.resolve();
+          const voidRes = await voidPromise;
+          expect(voidRes.statusCode).toBe(200);
+
+          // First attempt locked only order1 from the pre-lock snapshot; after seeing
+          // the expanded plan it must roll back and re-acquire both orders in order.
+          expect(events).toEqual([
+            `lock:${sortedOrderKeys[0]}`,
+            'rollback',
+            `lock:${sortedOrderKeys[0]}`,
+            `lock:${sortedOrderKeys[1]}`,
+          ]);
+
+          const states = await fetchOrderStates();
+          expect(states.orders.every((o) => o.plan_status === 'VOIDED')).toBe(true);
+          expect(
+            states.units.every(
+              (u) =>
+                u.plan_status === 'UNPLANNED' &&
+                u.current_plan_id === null &&
+                u.current_container_id === null,
+            ),
+          ).toBe(true);
+
+          const db = await withTenantTx(adminPool, orgId, async (client) => {
+            const planRows = await client.query<{ id: string; plan_status: string }>(
+              'SELECT id, plan_status FROM loading_plans WHERE organization_id = $1 ORDER BY id',
+              [orgId],
+            );
+            return planRows.rows;
+          });
+          expect(db.map((p) => p.id).sort()).toEqual(solvedPlans.map((p) => p.id).sort());
+          expect(db.every((p) => p.plan_status === 'VOIDED')).toBe(true);
+          expect(await countOutbound('PLAN_VOIDED')).toBe(outboundBeforeVoid + 1);
+        } finally {
+          allowVoidContinue.resolve();
+          await app.close();
+        }
+      };
+
+      await runScenario('solve');
+      await runScenario('solve-select');
+    }, 120_000);
   },
 );

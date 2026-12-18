@@ -1432,6 +1432,18 @@ const PLAN_SELECT_COLS = `
   strategy_snapshot_json, current_version_no, version, created_at
 `;
 
+const VOID_PLANS_MAX_LOCK_ATTEMPTS = 5;
+
+class VoidPlansOrderSetExpandedError extends Error {
+  readonly orderIds: string[];
+
+  constructor(orderIds: string[]) {
+    super('void-plans affected order set expanded after locking');
+    this.name = 'VoidPlansOrderSetExpandedError';
+    this.orderIds = orderIds;
+  }
+}
+
 export function registerPlanRoutes(
   app: FastifyInstance,
   deps: { env: AppEnv; pool: DbPool; guards: AuthGuards; packingRunner: PackingRunner },
@@ -3111,129 +3123,163 @@ export function registerPlanRoutes(
     },
   );
 
+  /**
+   * R10-P1-3: voiding an order's plans reconciles every order referenced by the
+   * affected plans. If the affected order set grows between the pre-lock read and
+   * the lock acquisition (e.g. a concurrent solve/select commits a plan spanning
+   * another order), roll back and retry locking the complete ordered set before
+   * mutating any state.
+   */
   app.post<{ Params: { id: string } }>(
     '/api/v1/orders/:id/void-plans',
     { preHandler: planWriteGuard },
     async (req, reply) => {
       const auth = req.auth!;
-      await withTenantTx(pool, auth.organizationId, async (client) => {
-        const oRes = await client.query<{ id: string; order_no: string; brand_code: ConcreteBrandCode }>(
-          'SELECT id, order_no, brand_code FROM kd_orders WHERE id = $1 AND organization_id = $2',
-          [req.params.id, auth.organizationId],
-        );
-        const order = oRes.rows[0];
-        if (!order) throw new AppHttpError(404, 'ORDER_NOT_FOUND', '未找到目标 KD 订单');
-        assertBrandAllowed(auth, order.brand_code);
+      let retryOrderIds: string[] | null = null;
 
-        const prePlanRes = await client.query<{ id: string; order_ids: string[] }>(
-          `SELECT id, order_ids FROM loading_plans
-           WHERE organization_id = $1 AND $2 = ANY(order_ids) AND plan_status <> 'VOIDED'`,
-          [auth.organizationId, order.id],
-        );
-        const initialOrderIds = Array.from(
-          new Set([order.id, ...prePlanRes.rows.flatMap((r) => r.order_ids)]),
-        ).sort();
-        await acquireOrderedOrderLocks(client, auth.organizationId, initialOrderIds);
+      for (let attempt = 0; attempt < VOID_PLANS_MAX_LOCK_ATTEMPTS; attempt += 1) {
+        try {
+          await withTenantTx(pool, auth.organizationId, async (client) => {
+            const oRes = await client.query<{ id: string; order_no: string; brand_code: ConcreteBrandCode }>(
+              'SELECT id, order_no, brand_code FROM kd_orders WHERE id = $1 AND organization_id = $2',
+              [req.params.id, auth.organizationId],
+            );
+            const order = oRes.rows[0];
+            if (!order) throw new AppHttpError(404, 'ORDER_NOT_FOUND', '未找到目标 KD 订单');
+            assertBrandAllowed(auth, order.brand_code);
 
-        const plansRes = await client.query<PlanRow>(
-          `SELECT ${PLAN_SELECT_COLS} FROM loading_plans
-           WHERE organization_id = $1 AND $2 = ANY(order_ids) AND plan_status <> 'VOIDED'
-           ORDER BY id`,
-          [auth.organizationId, order.id],
-        );
-        const plansToVoid = plansRes.rows;
-        const allAffectedOrderIds = Array.from(
-          new Set([...initialOrderIds, ...plansToVoid.flatMap((p) => p.order_ids)]),
-        ).sort();
+            let lockOrderIds: string[];
+            if (retryOrderIds) {
+              lockOrderIds = Array.from(new Set([order.id, ...retryOrderIds])).sort();
+            } else {
+              const prePlanRes = await client.query<{ id: string; order_ids: string[] }>(
+                `SELECT id, order_ids FROM loading_plans
+                 WHERE organization_id = $1 AND $2 = ANY(order_ids) AND plan_status <> 'VOIDED'`,
+                [auth.organizationId, order.id],
+              );
+              lockOrderIds = Array.from(
+                new Set([order.id, ...prePlanRes.rows.flatMap((r) => r.order_ids)]),
+              ).sort();
+            }
+            await acquireOrderedOrderLocks(client, auth.organizationId, lockOrderIds);
 
-        if (plansToVoid.length > 0) {
-          const master = await loadMasterContext(client, auth.organizationId);
-          for (const plan of plansToVoid) {
-            const voidedContainers = plan.containers_json.map((c) => ({
-              ...c,
-              status: 'VOIDED' as const,
-            }));
-            const metrics = computePlanMetrics(voidedContainers, master.containerSpecs, []);
-            const nextVersionNo = plan.current_version_no + 1;
+            const plansRes = await client.query<PlanRow>(
+              `SELECT ${PLAN_SELECT_COLS} FROM loading_plans
+               WHERE organization_id = $1 AND $2 = ANY(order_ids) AND plan_status <> 'VOIDED'
+               ORDER BY id`,
+              [auth.organizationId, order.id],
+            );
+            const plansToVoid = plansRes.rows;
+            const lockedOrderIdSet = new Set(lockOrderIds);
+            const allAffectedOrderIds = Array.from(
+              new Set([...lockOrderIds, ...plansToVoid.flatMap((p) => p.order_ids)]),
+            ).sort();
+            if (allAffectedOrderIds.some((id) => !lockedOrderIdSet.has(id))) {
+              throw new VoidPlansOrderSetExpandedError(allAffectedOrderIds);
+            }
 
-            await client.query<PlanRow>(
-              `UPDATE loading_plans
-               SET plan_status = $1, containers_json = $2::jsonb,
-                   total_containers = $3, total_teu = $4, weighted_load_pct = $5,
-                   min_ctn_load_pct = $6, total_cargo_kg = $7, unplaced_count = $8,
-                   unplaced_unit_ids = $9::text[], current_version_no = $10,
-                   version = version + 1, updated_by = $11, updated_at = NOW()
-               WHERE id = $12 AND organization_id = $13 AND version = $14
-               RETURNING ${PLAN_SELECT_COLS}`,
+            if (plansToVoid.length > 0) {
+              const master = await loadMasterContext(client, auth.organizationId);
+              for (const plan of plansToVoid) {
+                const voidedContainers = plan.containers_json.map((c) => ({
+                  ...c,
+                  status: 'VOIDED' as const,
+                }));
+                const metrics = computePlanMetrics(voidedContainers, master.containerSpecs, []);
+                const nextVersionNo = plan.current_version_no + 1;
+
+                await client.query<PlanRow>(
+                  `UPDATE loading_plans
+                   SET plan_status = $1, containers_json = $2::jsonb,
+                       total_containers = $3, total_teu = $4, weighted_load_pct = $5,
+                       min_ctn_load_pct = $6, total_cargo_kg = $7, unplaced_count = $8,
+                       unplaced_unit_ids = $9::text[], current_version_no = $10,
+                       version = version + 1, updated_by = $11, updated_at = NOW()
+                   WHERE id = $12 AND organization_id = $13 AND version = $14
+                   RETURNING ${PLAN_SELECT_COLS}`,
+                  [
+                    'VOIDED',
+                    JSON.stringify(voidedContainers),
+                    metrics.totalContainers,
+                    metrics.totalTeu,
+                    metrics.weightedLoadPct,
+                    metrics.minCtnLoadPct,
+                    metrics.totalCargoKg,
+                    metrics.unplacedCount,
+                    metrics.unplacedUnitIds,
+                    nextVersionNo,
+                    auth.userId,
+                    plan.id,
+                    auth.organizationId,
+                    plan.version,
+                  ],
+                );
+
+                await appendPlanVersionAndTrim(client, {
+                  auth,
+                  plan,
+                  nextVersionNo,
+                  changeType: 'VOID',
+                  changeSummary: `整单作废订单 ${order.order_no} 关联装柜方案`,
+                  containers: voidedContainers,
+                  metrics,
+                  maxVersions: master.thresholds.max_plan_versions,
+                });
+              }
+
+              const voidedPlanIds = plansToVoid.map((p) => p.id);
+              await client.query(
+                `UPDATE loading_units
+                 SET plan_status = 'UNPLANNED', current_plan_id = NULL, current_container_id = NULL,
+                     version = version + 1, updated_by = $1, updated_at = NOW()
+                 WHERE organization_id = $2
+                   AND (current_plan_id = ANY($3::text[]) OR (order_id = $4 AND current_plan_id IS NULL AND plan_status = 'PLANNED'))`,
+                [auth.userId, auth.organizationId, voidedPlanIds, order.id],
+              );
+            }
+
+            await reconcileOrdersStatus(client, auth.organizationId, allAffectedOrderIds, auth.userId);
+
+            await client.query(
+              `INSERT INTO esb_outbound_logs (
+                 id, organization_id, brand_code, trace_id, biz_type, biz_ref_no, send_status, summary
+               ) VALUES ($1,$2,$3,$4,'PLAN_VOIDED',$5,'SUCCESS',$6)`,
               [
-                'VOIDED',
-                JSON.stringify(voidedContainers),
-                metrics.totalContainers,
-                metrics.totalTeu,
-                metrics.weightedLoadPct,
-                metrics.minCtnLoadPct,
-                metrics.totalCargoKg,
-                metrics.unplacedCount,
-                metrics.unplacedUnitIds,
-                nextVersionNo,
-                auth.userId,
-                plan.id,
+                `${auth.organizationId}:out-${crypto.randomUUID().slice(0, 8)}`,
                 auth.organizationId,
-                plan.version,
+                order.brand_code,
+                `ESB-VOID-${Date.now().toString().slice(-6)}`,
+                order.order_no,
+                `订单 ${order.order_no} 关联装柜方案已整单作废`,
               ],
             );
 
-            await appendPlanVersionAndTrim(client, {
-              auth,
-              plan,
-              nextVersionNo,
-              changeType: 'VOID',
-              changeSummary: `整单作废订单 ${order.order_no} 关联装柜方案`,
-              containers: voidedContainers,
-              metrics,
-              maxVersions: master.thresholds.max_plan_versions,
+            await recordAuditLog(client, {
+              organizationId: auth.organizationId,
+              actorUserId: auth.userId,
+              actorUsername: auth.username,
+              action: 'VOID_ORDER_PLANS',
+              resourceType: 'KD_ORDER',
+              resourceId: order.id,
+              summary: `整单作废订单 ${order.order_no} 的装柜方案`,
             });
+          });
+
+          return reply.status(200).send({ ok: true });
+        } catch (err) {
+          if (err instanceof VoidPlansOrderSetExpandedError) {
+            retryOrderIds = err.orderIds;
+            continue;
           }
-
-          const voidedPlanIds = plansToVoid.map((p) => p.id);
-          await client.query(
-            `UPDATE loading_units
-             SET plan_status = 'UNPLANNED', current_plan_id = NULL, current_container_id = NULL,
-                 version = version + 1, updated_by = $1, updated_at = NOW()
-             WHERE organization_id = $2
-               AND (current_plan_id = ANY($3::text[]) OR (order_id = $4 AND current_plan_id IS NULL AND plan_status = 'PLANNED'))`,
-            [auth.userId, auth.organizationId, voidedPlanIds, order.id],
-          );
+          throw err;
         }
+      }
 
-        await reconcileOrdersStatus(client, auth.organizationId, allAffectedOrderIds, auth.userId);
-
-        await client.query(
-          `INSERT INTO esb_outbound_logs (
-             id, organization_id, brand_code, trace_id, biz_type, biz_ref_no, send_status, summary
-           ) VALUES ($1,$2,$3,$4,'PLAN_VOIDED',$5,'SUCCESS',$6)`,
-          [
-            `${auth.organizationId}:out-${crypto.randomUUID().slice(0, 8)}`,
-            auth.organizationId,
-            order.brand_code,
-            `ESB-VOID-${Date.now().toString().slice(-6)}`,
-            order.order_no,
-            `订单 ${order.order_no} 关联装柜方案已整单作废`,
-          ],
-        );
-
-        await recordAuditLog(client, {
-          organizationId: auth.organizationId,
-          actorUserId: auth.userId,
-          actorUsername: auth.username,
-          action: 'VOID_ORDER_PLANS',
-          resourceType: 'KD_ORDER',
-          resourceId: order.id,
-          summary: `整单作废订单 ${order.order_no} 的装柜方案`,
-        });
-      });
-
-      return reply.status(200).send({ ok: true });
+      throw new AppHttpError(
+        409,
+        'OPTIMISTIC_LOCK_CONFLICT',
+        '关联订单方案在加锁期间持续变化，请刷新后重试',
+      );
     },
   );
 
