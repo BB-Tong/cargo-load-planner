@@ -1,6 +1,6 @@
 import { useFrame, useThree } from '@react-three/fiber';
-import { useEffect, useMemo, useRef, useState } from 'react';
-import { Raycaster, Vector2, Vector3 } from 'three';
+import { useCallback, useEffect, useMemo, useRef, useSyncExternalStore } from 'react';
+import { Raycaster, Vector2, Vector3, type Group, type Mesh } from 'three';
 import { templateById } from '../data/templates';
 import { withMaterialVolume } from '../domain/materials';
 import { allowedOrientations, expandUnits, isBulk, orientedSize, placementBox, type Box } from '../domain/geometry';
@@ -11,10 +11,9 @@ import { useStore } from '../state/store';
 import { CARGO_TEMPLATE_MIME, CARGO_UNIT_MIME, isCargoDrag, type TemplateDragData } from '../ui/common/dragTypes';
 import { addCargoToVehicle } from '../ui/data/placement';
 import { boxToThree, toThree } from './coords';
-import { ghostMaterials, pointerToCargoPlane } from './DragController';
+import { DynamicSceneLabel, ghostMaterials, pointerToCargoPlane } from './DragController';
 import { dragCandidate, dragContext } from './dragMath';
 import { markNextPlacement } from './dropIn';
-import { SceneLabel } from './labels';
 import { UNIT_BOX } from './materials';
 import { compartmentAtX } from './tankMath';
 import { UnitMesh } from './UnitMesh';
@@ -126,17 +125,92 @@ export interface DropPreview {
   reason: string;
 }
 
+export interface DropPreviewController {
+  readonly current: DropPreview | null;
+  subscribeFrame(listener: (preview: DropPreview | null) => void): () => void;
+  subscribeDiscrete(listener: () => void): () => void;
+  getDiscrete(): DropPreview | null;
+  publish(preview: DropPreview | null): void;
+}
+
+/**
+ * R11-P1-1: discrete drop-preview fields rendered by React (`spec`, `ok`, rejection reason and
+ * target compartment / orientation). The pointer-following box position stays transient.
+ */
+export function sameDiscreteDropPreview(prev: DropPreview | null, next: DropPreview | null): boolean {
+  if (prev === next) return true;
+  if (!prev || !next) return false;
+  return (
+    prev.spec === next.spec &&
+    prev.ok === next.ok &&
+    prev.reason === next.reason &&
+    prev.candidate.unitId === next.candidate.unitId &&
+    prev.candidate.vehicleId === next.candidate.vehicleId &&
+    prev.candidate.orient === next.candidate.orient &&
+    prev.candidate.compartmentId === next.candidate.compartmentId
+  );
+}
+
+function sameDropPreviewFrame(a: DropPreview, b: DropPreview): boolean {
+  return (
+    sameDiscreteDropPreview(a, b) &&
+    a.candidate.pos.x === b.candidate.pos.x &&
+    a.candidate.pos.y === b.candidate.pos.y &&
+    a.candidate.pos.z === b.candidate.pos.z
+  );
+}
+
+/**
+ * Transient preview channel: every frame reaches imperative Three.js subscribers, while React
+ * structure subscribers only hear about discrete changes (never per pointer frame).
+ */
+export function createDropPreviewController(): DropPreviewController {
+  let current: DropPreview | null = null;
+  let discrete: DropPreview | null = null;
+  const frameListeners = new Set<(preview: DropPreview | null) => void>();
+  const discreteListeners = new Set<() => void>();
+  return {
+    get current() {
+      return current;
+    },
+    subscribeFrame(listener) {
+      frameListeners.add(listener);
+      return () => {
+        frameListeners.delete(listener);
+      };
+    },
+    subscribeDiscrete(listener) {
+      discreteListeners.add(listener);
+      return () => {
+        discreteListeners.delete(listener);
+      };
+    },
+    getDiscrete: () => discrete,
+    publish(next) {
+      if (current === next) return;
+      current = next;
+      for (const listener of frameListeners) listener(next);
+      if (sameDiscreteDropPreview(discrete, next)) return;
+      discrete = next;
+      for (const listener of discreteListeners) listener();
+    },
+  };
+}
+
 /**
  * HTML5 drops onto the viewport: unplaced units from the item table and templates from the cargo
- * palette. While dragging, returns the candidate ghost (snapped, stacked, validated); on drop places
- * the unit, or adds the template's line via addCargoToVehicle with the dropped spot for unit #0.
+ * palette. While dragging, publishes the candidate ghost (snapped, stacked, validated) into the
+ * transient preview channel; on drop places the unit, or adds the template's line via
+ * addCargoToVehicle with the dropped spot for unit #0.
  */
-export function useCargoDrops(vehicle: Vehicle, enabled: boolean): DropPreview | null {
+export function useCargoDrops(vehicle: Vehicle, enabled: boolean): DropPreviewController {
   const get = useThree((s) => s.get);
   const gl = useThree((s) => s.gl);
   const connected = useThree((s) => s.events.connected) as HTMLElement | undefined;
   const raycaster = useMemo(() => new Raycaster(), []);
-  const [preview, setPreview] = useState<DropPreview | null>(null);
+  const controllerRef = useRef<DropPreviewController | null>(null);
+  if (!controllerRef.current) controllerRef.current = createDropPreviewController();
+  const controller = controllerRef.current;
   const pending = useRef<{ ndc: Vector2; dirty: boolean }>({ ndc: new Vector2(), dirty: false });
   const subjectCache = useRef<{ payload: DragPayload; plan: Plan; subject: DropSubject | null } | null>(null);
   const vehicleRef = useRef(vehicle);
@@ -164,19 +238,17 @@ export function useCargoDrops(vehicle: Vehicle, enabled: boolean): DropPreview |
     const payload = activePayload;
     const subject = payload && enabledRef.current ? subjectFor(payload) : null;
     if (!subject) {
-      setPreview(null);
+      if (controller.current) controller.publish(null);
       return;
     }
     const c = candidateAt(subject, vehicleRef.current, pointAt(p.ndc, isBulk(subject.spec)));
     if ('error' in c) {
-      setPreview(null);
+      if (controller.current) controller.publish(null);
       return;
     }
-    setPreview((prev) =>
-      prev && prev.spec === subject.spec && prev.ok === c.ok && prev.candidate.compartmentId === c.candidate.compartmentId && prev.candidate.pos.x === c.candidate.pos.x && prev.candidate.pos.y === c.candidate.pos.y && prev.candidate.pos.z === c.candidate.pos.z
-        ? prev
-        : { spec: subject.spec, candidate: c.candidate, box: c.box, ok: c.ok, reason: c.reason },
-    );
+    const next: DropPreview = { spec: subject.spec, candidate: c.candidate, box: c.box, ok: c.ok, reason: c.reason };
+    if (controller.current && sameDropPreviewFrame(controller.current, next)) return;
+    controller.publish(next);
   });
 
   useEffect(() => {
@@ -195,13 +267,13 @@ export function useCargoDrops(vehicle: Vehicle, enabled: boolean): DropPreview |
     const onDragLeave = (ev: DragEvent) => {
       if (ev.relatedTarget instanceof Node && target.contains(ev.relatedTarget)) return;
       pending.current.dirty = false;
-      setPreview(null);
+      if (controller.current) controller.publish(null);
     };
     const onDrop = (ev: DragEvent) => {
       if (!accepts(ev) || !ev.dataTransfer) return;
       ev.preventDefault();
       pending.current.dirty = false;
-      setPreview(null);
+      if (controller.current) controller.publish(null);
       const store = useStore.getState();
       const payload = readPayload(ev.dataTransfer) ?? activePayload;
       if (!payload) return;
@@ -264,33 +336,73 @@ export function useCargoDrops(vehicle: Vehicle, enabled: boolean): DropPreview |
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [connected, gl]);
 
-  return preview;
+  return controller;
 }
 
 const hullCentre = new Vector3();
 const hullSize = new Vector3();
 
 /** Green / red ghost of a dragged unit or bulk fill, with the rejection reason. */
-export function DropGhostView({ preview, color }: { preview: DropPreview | null; color: string }) {
-  if (!preview) return null;
-  const { box, spec, candidate, ok, reason } = preview;
-  boxToThree(box, hullCentre, hullSize);
+export function DropGhostView({ preview: controller, color }: { preview: DropPreviewController; color: string }) {
+  const active = useSyncExternalStore(controller.subscribeDiscrete, controller.getDiscrete);
+  const bodyRef = useRef<Group>(null);
+  const hullRef = useRef<Mesh>(null);
+
+  const applyFrame = useCallback((frame: DropPreview | null) => {
+    const body = bodyRef.current;
+    const hull = hullRef.current;
+    if (!hull) return;
+    if (!frame) {
+      hull.visible = false;
+      if (body) body.visible = false;
+      return;
+    }
+    boxToThree(frame.box, hullCentre, hullSize);
+    hull.visible = true;
+    hull.position.copy(hullCentre);
+    hull.scale.set(hullSize.x + 0.06, hullSize.y + 0.06, hullSize.z + 0.06);
+    if (body) {
+      const bx = (frame.box.min.x + frame.box.max.x) / 2;
+      const by = (frame.box.min.y + frame.box.max.y) / 2;
+      body.visible = true;
+      body.position.set(bx, frame.box.min.z, -by);
+    }
+  }, []);
+
+  // R11-P1-1: position-only frames update Three.js objects directly; React re-renders on discrete changes.
+  useEffect(() => {
+    applyFrame(controller.current);
+    return controller.subscribeFrame(applyFrame);
+  }, [controller, applyFrame, active]);
+
+  const labelPositionOf = useCallback((): [number, number, number] => {
+    const frame = controller.current;
+    if (!frame) return [0, 0, 0];
+    const bx = (frame.box.min.x + frame.box.max.x) / 2;
+    const by = (frame.box.min.y + frame.box.max.y) / 2;
+    return [bx, frame.box.max.z + 0.15, -by];
+  }, [controller]);
+
+  if (!active) return null;
+  const { box, spec, candidate, ok, reason } = active;
   const bulk = candidate.compartmentId !== undefined;
   const cx = (box.min.x + box.max.x) / 2;
   const cy = (box.min.y + box.max.y) / 2;
   const s = orientedSize(spec.dims, candidate.orient);
+  const hullPosition: [number, number, number] = [cx, (box.min.z + box.max.z) / 2, -cy];
+  const hullScaleValue: [number, number, number] = [box.max.x - box.min.x + 0.06, box.max.z - box.min.z + 0.06, box.max.y - box.min.y + 0.06];
   return (
     <group>
       {!bulk && (
-        <group position={toThree(cx, cy, box.min.z)}>
+        <group ref={bodyRef} position={toThree(cx, cy, box.min.z)}>
           <UnitMesh spec={spec} orient={candidate.orient} box={{ min: { x: -s.x / 2, y: -s.y / 2, z: 0 }, max: { x: s.x / 2, y: s.y / 2, z: s.z } }} color={color} />
         </group>
       )}
-      <mesh geometry={UNIT_BOX} material={ok ? ghostMaterials.valid : ghostMaterials.invalid} position={[hullCentre.x, hullCentre.y, hullCentre.z]} scale={[hullSize.x + 0.06, hullSize.y + 0.06, hullSize.z + 0.06]} />
+      <mesh ref={hullRef} geometry={UNIT_BOX} material={ok ? ghostMaterials.valid : ghostMaterials.invalid} position={hullPosition} scale={hullScaleValue} />
       {!ok && reason && (
-        <SceneLabel position={toThree(cx, cy, box.max.z + 0.15)} zIndex={45}>
+        <DynamicSceneLabel positionOf={labelPositionOf} zIndex={45}>
           <div className="w-max max-w-72 -translate-x-1/2 -translate-y-full rounded-md bg-bad px-2 py-1 text-xs font-medium text-white shadow-card">{reason}</div>
-        </SceneLabel>
+        </DynamicSceneLabel>
       )}
     </group>
   );

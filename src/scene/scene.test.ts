@@ -1,11 +1,21 @@
 import { Box3, Matrix4, Vector3 } from 'three';
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it } from 'vitest';
 import { createSeedPlan, makeSpec } from '../data/seed';
 import { BUILT_IN_TEMPLATES } from '../data/templates';
 import { allowedOrientations, boxesOverlap, ORIENTATION_AXES, orientedSize, placementBox } from '../domain/geometry';
 import { createVehicle } from '../domain/presets';
 import type { ItemSpec, Orientation, Plan } from '../domain/types';
 import { threeToCargo, toThree, vecToThree } from './coords';
+import {
+  currentDragFrame,
+  dragStoreCommit,
+  publishDragFrame,
+  publishDragPreview,
+  sameDiscreteDrag,
+  subscribeDragFrame,
+  type DragPreviewFrame,
+} from './DragController';
+import { createDropPreviewController, sameDiscreteDropPreview, type DropPreview } from './DropController';
 import { dragCandidate, dragContext } from './dragMath';
 import { goodsArchetype } from './goods/archetype';
 import { MAX_PARTS } from './goods/builder';
@@ -13,6 +23,7 @@ import { buildGoodsModel, disposeGoodsModel, liquidFraction } from './goods/mode
 import { goodsInstanceMatrix, orientationRotation } from './goods/orientation';
 import { axleLoadText } from './sceneFormat';
 import type { StoreState } from '../state/store';
+import { useStore, type DragState } from '../state/store';
 import { dropInProgress, dropInsActive, DROP_MS, markNextPlacement, trackDropIns } from './dropIn';
 import { useSceneUi } from './sceneUi';
 import { forkliftRoute, returnRoute } from './Simulation';
@@ -392,5 +403,130 @@ describe('warehouse staging and forklift', () => {
     expect(back[1]).toEqual({ x: dock.wallX + 1.3, y: 1.2 });
     expect(back[back.length - 1]).toEqual(dock.home);
     expect(returnRoute(dock.home, dock.home, dock.wallX)).toHaveLength(2);
+  });
+});
+
+describe('transient drag and drop previews stay out of Zustand (R11-P1-1)', () => {
+  const spec = makeSpec({ name: 'Crate', dims: { l: 1.2, w: 0.8, h: 1 }, weightKg: 100 });
+  const unitId = 'L#0';
+  const basePlacement = { unitId, vehicleId: 'veh-1', pos: { x: 0, y: 0, z: 0 }, orient: 0 as Orientation };
+  const dragFrame = (x: number, extra: Partial<DragPreviewFrame> = {}): DragPreviewFrame => ({
+    unitId,
+    ghost: { ...basePlacement, pos: { x, y: 0, z: 0 } },
+    valid: true,
+    reasons: [],
+    origin: { ...basePlacement },
+    ...extra,
+  });
+
+  afterEach(() => {
+    publishDragFrame(null);
+    useStore.getState().setDrag(null);
+  });
+
+  it('commits only discrete drag state (start, orientation, validity) and skips position-only frames', () => {
+    useStore.getState().setDrag(null);
+    let notifications = 0;
+    const unsubscribe = useStore.subscribe((state, prev) => {
+      if (state.ui.drag !== prev.ui.drag) notifications++;
+    });
+    try {
+      let committed: DragState | null = null;
+      // 180 pointer frames moving the ghost 1 cm per frame: the transient position never reaches Zustand.
+      for (let i = 0; i < 180; i++) {
+        const commit = publishDragPreview(dragFrame(i * 0.01), committed);
+        if (commit) {
+          committed = commit;
+          useStore.getState().setDrag(commit);
+        }
+      }
+      expect(committed).not.toBeNull();
+      expect(notifications).toBe(1);
+
+      // Rotation is discrete: one more commit with the new orientation.
+      const rotated = dragFrame(1.8, { ghost: { ...basePlacement, pos: { x: 1.8, y: 0, z: 0 }, orient: 1 } });
+      const rotatedCommit = publishDragPreview(rotated, committed);
+      expect(rotatedCommit?.ghost.orient).toBe(1);
+      if (rotatedCommit) {
+        committed = rotatedCommit;
+        useStore.getState().setDrag(rotatedCommit);
+      }
+      expect(notifications).toBe(2);
+
+      // A validity / reason flip is discrete; subsequent movement in the same state stays transient.
+      const blocked = dragFrame(2.1, { valid: false, reasons: ['Area occupied'] });
+      const blockedCommit = publishDragPreview(blocked, committed);
+      expect(blockedCommit).toMatchObject({ valid: false, reasons: ['Area occupied'] });
+      if (blockedCommit) {
+        committed = blockedCommit;
+        useStore.getState().setDrag(blockedCommit);
+      }
+      expect(notifications).toBe(3);
+      for (let i = 0; i < 60; i++) {
+        const commit = publishDragPreview(dragFrame(2.1 + i * 0.01, { valid: false, reasons: ['Area occupied'] }), committed);
+        expect(commit).toBeNull();
+      }
+      expect(notifications).toBe(3);
+    } finally {
+      unsubscribe();
+    }
+  });
+
+  it('delivers transient frames to render subscribers without writing the store', () => {
+    useStore.getState().setDrag(null);
+    const before = useStore.getState().ui.drag;
+    const frames: Array<DragPreviewFrame | null> = [];
+    const unsubscribe = subscribeDragFrame((frame) => frames.push(frame));
+    try {
+      for (let i = 0; i < 60; i++) publishDragFrame(dragFrame(i * 0.02));
+      expect(frames).toHaveLength(60);
+      expect(currentDragFrame()?.ghost.pos.x).toBeCloseTo(1.18, 6);
+      expect(useStore.getState().ui.drag).toBe(before);
+    } finally {
+      unsubscribe();
+      publishDragFrame(null);
+    }
+  });
+
+  it('treats ghost position as transient when comparing drag snapshots', () => {
+    const base: DragState = { unitId, ghost: basePlacement, valid: true, reasons: [], origin: basePlacement };
+    const moved: DragState = { ...base, ghost: { ...basePlacement, pos: { x: 3, y: 1, z: 0 } } };
+    expect(sameDiscreteDrag(base, moved)).toBe(true);
+    expect(dragStoreCommit(base, moved)).toBeNull();
+    expect(sameDiscreteDrag(base, { ...base, ghost: { ...basePlacement, orient: 1 } })).toBe(false);
+    expect(sameDiscreteDrag(base, { ...base, valid: false, reasons: ['Blocked'] })).toBe(false);
+    expect(sameDiscreteDrag(base, { ...base, origin: null })).toBe(false);
+  });
+
+  it('keeps drop-preview positions in render frames and notifies React only on discrete changes', () => {
+    const controller = createDropPreviewController();
+    const preview = (x: number, extra: Partial<DropPreview> = {}): DropPreview => ({
+      spec,
+      candidate: { unitId: 'L#1', vehicleId: 'veh-1', pos: { x, y: 0, z: 0 }, orient: 0 },
+      box: { min: { x, y: 0, z: 0 }, max: { x: x + 1.2, y: 0.8, z: 1 } },
+      ok: true,
+      reason: '',
+      ...extra,
+    });
+    let frameEvents = 0;
+    let discreteEvents = 0;
+    controller.subscribeFrame(() => frameEvents++);
+    controller.subscribeDiscrete(() => discreteEvents++);
+
+    for (let i = 0; i < 100; i++) controller.publish(preview(i * 0.02));
+    expect(frameEvents).toBe(100);
+    expect(discreteEvents).toBe(1);
+    expect(controller.current?.candidate.pos.x).toBeCloseTo(1.98, 6);
+
+    controller.publish(preview(2, { ok: false, reason: 'Blocked' }));
+    expect(discreteEvents).toBe(2);
+    controller.publish(preview(2.5, { ok: false, reason: 'Blocked' }));
+    expect(frameEvents).toBe(102);
+    expect(discreteEvents).toBe(2);
+    controller.publish(null);
+    expect(discreteEvents).toBe(3);
+    // Position-only previews are equal for React's structural snapshot.
+    expect(sameDiscreteDropPreview(preview(1), preview(1.4))).toBe(true);
+    expect(sameDiscreteDropPreview(preview(1), preview(1, { ok: false, reason: 'Blocked' }))).toBe(false);
   });
 });
