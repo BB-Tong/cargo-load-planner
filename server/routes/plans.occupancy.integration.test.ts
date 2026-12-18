@@ -127,7 +127,7 @@ describe.skipIf(!hasLivePg)(
                  id, organization_id, order_id, order_no, brand_code, unit_code, unit_name,
                  part_summary, length_mm, width_mm, height_mm, gross_weight_kg,
                  bearing_level, bearing_source, allow_yaw_90, allow_side_lying, load_priority, is_hazmat
-               ) VALUES ($1,$2,$3,$4,'GAC_AION',$5,'大型托盘','部件',3100,1800,1500,4000,'A','MANUAL',FALSE,FALSE,$6,FALSE)`,
+               ) VALUES ($1,$2,$3,$4,'GAC_AION',$5,'大型托盘','部件',3100,1800,1500,2500,'A','MANUAL',FALSE,FALSE,$6,FALSE)`,
               [uid, orgId, oid, oNo, code, priority],
             );
             await client.query(

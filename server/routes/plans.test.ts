@@ -130,7 +130,11 @@ function createPlansTestPool(users: MockUser[]) {
     length_mm: u.lengthMm,
     width_mm: u.widthMm,
     height_mm: u.heightMm,
-    gross_weight_kg: u.grossWeightKg,
+    // Conservative floor-load sliding-window bounds (R10-P0-1) treat dense 1.4–1.6 m
+    // seed pallets at their original weights as uncertifiable. Scale test-pool weights so
+    // route-behaviour scenarios have a clean recommended baseline; floor-limit tests
+    // override specific unit weights and container limits explicitly.
+    gross_weight_kg: Math.round(u.grossWeightKg * 0.5),
     bearing_level: u.bearingLevel,
     bearing_source: u.bearingSource,
     max_load_on_top_kg: u.maxLoadOnTopKg ?? null,
@@ -1228,7 +1232,8 @@ describe('plans solver worker, 3D revalidation, versioning, rollback & RBAC', ()
 
   it('resolves per-container ocean rules and blocks hard constraint failures on draft save and select (P0 #4)', async () => {
     const env = loadEnv({ NODE_ENV: 'test' });
-    const { pool, oceanRules, loadingRule, units, readyOrder, aionItOrder } = createPlansTestPool(users);
+    const { pool, oceanRules, loadingRule, units, readyOrder, aionItOrder, containerSpecs } =
+      createPlansTestPool(users);
     const runner: PackingRunner = createWorkerPackingRunner();
     const app = await buildApp({ env, pool, logger: false, packingRunner: runner });
 
@@ -1365,7 +1370,11 @@ describe('plans solver worker, 3D revalidation, versioning, rollback & RBAC', ()
       ).toContain('FLOOR_LOAD');
 
       thUnit.gross_weight_kg = origThWeight;
-      // Trigger AXLE failure only when highwayAxleMode is HARD (keeping VGM <= 29500 and FLOOR_LOAD <= 4500)
+      // Trigger AXLE failure only when highwayAxleMode is HARD (keeping VGM <= 29500 and FLOOR_LOAD <= 4500).
+      // The 2 m × 4,275 kg axle fixture is intentionally isolated from the conservative floor-load
+      // bound (each pallet's full weight can be concentrated inside a 1 m window).
+      const originalFloorLimits = containerSpecs.map((spec) => spec.unitLengthLoadKgPerM);
+      for (const spec of containerSpecs) spec.unitLengthLoadKgPerM = 1_000_000;
       loadingRule.highwayAxleMode = 'HARD';
       const thUnitsForAxle = units.filter((u) => u.order_id === readyOrder.id).slice(0, 6);
       const savedOriginals = thUnitsForAxle.map((u) => ({
@@ -1427,6 +1436,9 @@ describe('plans solver worker, 3D revalidation, versioning, rollback & RBAC', ()
         s.u.gross_weight_kg = s.gross_weight_kg;
         s.u.allow_yaw_90 = s.allow_yaw_90;
       }
+      containerSpecs.forEach((spec, idx) => {
+        spec.unitLengthLoadKgPerM = originalFloorLimits[idx];
+      });
     } finally {
       await app.close();
     }
@@ -1434,7 +1446,9 @@ describe('plans solver worker, 3D revalidation, versioning, rollback & RBAC', ()
 
   it('enforces raw highway axle threshold on draft save and select with HARD/WARN modes (R3-P0-4)', async () => {
     const env = loadEnv({ NODE_ENV: 'test' });
-    const { pool, loadingRule, units, plans, readyOrder } = createPlansTestPool(users);
+    const { pool, loadingRule, units, plans, readyOrder, containerSpecs } = createPlansTestPool(users);
+    // Isolate the 2 m × 4,266–4,267 kg axle fixture from the conservative floor-load bound.
+    for (const spec of containerSpecs) spec.unitLengthLoadKgPerM = 1_000_000;
     const runner: PackingRunner = createWorkerPackingRunner();
     const app = await buildApp({ env, pool, logger: false, packingRunner: runner });
 
@@ -1876,6 +1890,229 @@ describe('plans solver worker, 3D revalidation, versioning, rollback & RBAC', ()
       frozenRight.maxLoadOnTopKg = 500;
       const restoredCsvRes = await app.inject({ method: 'GET', url: stepsUrl, headers });
       expect(restoredCsvRes.statusCode).toBe(200);
+    } finally {
+      await app.close();
+    }
+  }, 20_000);
+
+  it('enforces the conservative sliding-window floor bound for long pallets with eccentric upper load across save, select and formal output (R10-P0-1)', async () => {
+    const env = loadEnv({ NODE_ENV: 'test' });
+    const { pool, units, plans, readyOrder, containerSpecs } = createPlansTestPool(users);
+    const runner = createWorkerPackingRunner();
+    const app = await buildApp({ env, pool, logger: false, packingRunner: runner });
+
+    try {
+      const plannerToken = await signAccessToken(
+        { sub: plannerId, orgId, role: 'LOAD_PLANNER', username: 'planner_aion' },
+        env.JWT_SECRET,
+      );
+      const headers = { authorization: `Bearer ${plannerToken}` };
+
+      const solveRes = await app.inject({
+        method: 'POST',
+        url: '/api/v1/plans/solve',
+        headers,
+        payload: { orderIds: [readyOrder.id], strategy: DEFAULT_STRATEGY },
+      });
+      expect(solveRes.statusCode).toBe(201);
+      const plan = (solveRes.json().plans as LoadingPlanCandidate[])[0];
+      const storedPlan = plans.find((p) => p.id === plan.id)!;
+
+      const scenarioUnits = units.filter((u) => u.order_id === readyOrder.id).slice(0, 2);
+      expect(scenarioUnits).toHaveLength(2);
+      const [bottomUnit, topUnit] = scenarioUnits;
+      Object.assign(bottomUnit, {
+        length_mm: 4000,
+        width_mm: 1000,
+        height_mm: 900,
+        gross_weight_kg: 4000,
+        bearing_level: 'A',
+        max_load_on_top_kg: 5000,
+        allow_yaw_90: false,
+        is_hazmat: false,
+        hazmat_class: null,
+      });
+      Object.assign(topUnit, {
+        length_mm: 1000,
+        width_mm: 1000,
+        height_mm: 900,
+        gross_weight_kg: 1000,
+        bearing_level: 'B',
+        max_load_on_top_kg: 0,
+        allow_yaw_90: false,
+        is_hazmat: false,
+        hazmat_class: null,
+      });
+
+      // Bottom 4,000 mm / 4,000 kg centred at x = 949 + 2,000 = 2,949 mm.
+      // Upper 1,000 mm / 1,000 kg on the right end at [2,649, 3,649] (CoG 3,149; 200 mm
+      // eccentricity = 20% of the bottom's 1,000 mm short side, passing the default 20% limit
+      // with the +1 pp tolerance).
+      // Combined load = 5,000 kg; conservative resultant bounds:
+      //   min = (4,000 × 2,949 + 1,000 × 2,649) / 5,000 = 2,889 mm
+      //   max = (4,000 × 2,949 + 1,000 × 3,649) / 5,000 = 3,089 mm
+      // A 1 m window can cover [2,889, 3,089], so the conservative peak is the full
+      // 5,000 kg/m (the old full-length uniform spread gave 5,000 / 4 m = 1,250 kg/m).
+      const buildContainer = (): SolvedContainer => {
+        const placements = [
+          {
+            unitId: bottomUnit.id,
+            unitCode: bottomUnit.unit_code,
+            unitName: bottomUnit.unit_name,
+            partSummary: bottomUnit.part_summary,
+            orderId: bottomUnit.order_id,
+            orderNo: bottomUnit.order_no,
+            loadStepNo: 1,
+            posXMm: 949,
+            posYMm: 676,
+            posZMm: 0,
+            sizeXMm: bottomUnit.length_mm,
+            sizeYMm: bottomUnit.width_mm,
+            sizeZMm: bottomUnit.height_mm,
+            rotated90: false,
+            layerNo: 1,
+            grossWeightKg: bottomUnit.gross_weight_kg,
+            bearingLevel: bottomUnit.bearing_level as 'A',
+            maxLoadOnTopKg: bottomUnit.max_load_on_top_kg ?? 0,
+            isHazmat: false,
+          },
+          {
+            unitId: topUnit.id,
+            unitCode: topUnit.unit_code,
+            unitName: topUnit.unit_name,
+            partSummary: topUnit.part_summary,
+            orderId: topUnit.order_id,
+            orderNo: topUnit.order_no,
+            loadStepNo: 2,
+            posXMm: 2649,
+            posYMm: 676,
+            posZMm: 900,
+            sizeXMm: topUnit.length_mm,
+            sizeYMm: topUnit.width_mm,
+            sizeZMm: topUnit.height_mm,
+            rotated90: false,
+            layerNo: 2,
+            grossWeightKg: topUnit.gross_weight_kg,
+            bearingLevel: topUnit.bearing_level as 'B',
+            maxLoadOnTopKg: topUnit.max_load_on_top_kg ?? 0,
+            isHazmat: false,
+          },
+        ];
+        return {
+          ...plan.containers[0],
+          containerSeq: 1,
+          containerCode: '20GP',
+          orderId: readyOrder.id,
+          orderNo: readyOrder.orderNo,
+          status: 'WAIT_OP',
+          placements,
+          unitCount: placements.length,
+        };
+      };
+      const stepsUrl = `/api/v1/plans/${plan.id}/containers/${encodeURIComponent(
+        buildContainer().id,
+      )}/steps.csv`;
+      const spec20 = containerSpecs.find((s) => s.code === '20GP')!;
+      const originalLimit = spec20.unitLengthLoadKgPerM;
+      storedPlan.containers_json = [buildContainer()];
+      storedPlan.unplaced_count = 0;
+      storedPlan.unplaced_unit_ids = [];
+      const beforeReject = {
+        version: storedPlan.version,
+        currentVersionNo: storedPlan.current_version_no,
+        containers: JSON.stringify(storedPlan.containers_json),
+      };
+
+      // 1) One cent below the conservative 5,000 kg/m bound: draft save, select and formal
+      // candidate CSV all reject the long-pallet eccentric layout.
+      spec20.unitLengthLoadKgPerM = 4999.99;
+      const rejectSaveRes = await app.inject({
+        method: 'PUT',
+        url: `/api/v1/plans/${plan.id}/draft`,
+        headers,
+        payload: { containers: [buildContainer()], expectedVersion: plan.version! },
+      });
+      expect(rejectSaveRes.statusCode).toBe(422);
+      expect(rejectSaveRes.json().error.code).toBe('HARD_CONSTRAINT_FAILED');
+      expect(
+        (rejectSaveRes.json().error.details.failures as Array<{ code: string; actualText: string }>).some(
+          (f) => f.code === 'FLOOR_LOAD' && f.actualText.includes('5,000 kg/m'),
+        ),
+      ).toBe(true);
+      expect(storedPlan.version).toBe(beforeReject.version);
+      expect(storedPlan.current_version_no).toBe(beforeReject.currentVersionNo);
+      expect(JSON.stringify(storedPlan.containers_json)).toBe(beforeReject.containers);
+
+      const rejectSelectRes = await app.inject({
+        method: 'POST',
+        url: `/api/v1/plans/${plan.id}/select`,
+        headers,
+        payload: { expectedVersion: plan.version! },
+      });
+      expect(rejectSelectRes.statusCode).toBe(422);
+      expect(rejectSelectRes.json().error.code).toBe('HARD_CONSTRAINT_FAILED');
+      expect(JSON.stringify(rejectSelectRes.json().error.details)).toContain('FLOOR_LOAD');
+      expect(storedPlan.plan_status).toBe('CANDIDATE');
+      expect(storedPlan.version).toBe(beforeReject.version);
+
+      const rejectCsvRes = await app.inject({ method: 'GET', url: stepsUrl, headers });
+      expect(rejectCsvRes.statusCode).toBe(409);
+      expect(rejectCsvRes.json().error.code).toBe('STALE_PLAN_INPUTS');
+      expect(JSON.stringify(rejectCsvRes.json().error.details.currentHardFailures)).toContain(
+        'FLOOR_LOAD',
+      );
+      expect(JSON.stringify(rejectCsvRes.json().error.details.currentHardFailures)).toContain(
+        '5,000 kg/m',
+      );
+
+      // 2) Exact 5,000 kg/m critical bound passes draft save, candidate CSV and select.
+      spec20.unitLengthLoadKgPerM = 5000;
+      const saveRes = await app.inject({
+        method: 'PUT',
+        url: `/api/v1/plans/${plan.id}/draft`,
+        headers,
+        payload: { containers: [buildContainer()], expectedVersion: plan.version! },
+      });
+      expect(saveRes.statusCode).toBe(200);
+      const savedPlan = saveRes.json().plan as LoadingPlanCandidate;
+      expect(savedPlan.containers[0].checks.floorPeakKgPerM).toBe(5000);
+      expect(
+        savedPlan.containers[0].checks.items.find((i) => i.code === 'FLOOR_LOAD')?.status,
+      ).toBe('PASS');
+
+      const candidateCsvRes = await app.inject({ method: 'GET', url: stepsUrl, headers });
+      expect(candidateCsvRes.statusCode).toBe(200);
+
+      const selectRes = await app.inject({
+        method: 'POST',
+        url: `/api/v1/plans/${plan.id}/select`,
+        headers,
+        payload: { expectedVersion: savedPlan.version! },
+      });
+      expect(selectRes.statusCode).toBe(200);
+      const selectedCsvRes = await app.inject({ method: 'GET', url: stepsUrl, headers });
+      expect(selectedCsvRes.statusCode).toBe(200);
+
+      // 3) Selected formal output re-runs the current floor algorithm against the frozen
+      // snapshot: lowering only its floor limit below 5,000 kg/m blocks export; restoring passes.
+      const frozenSnapshot = (storedPlan.strategy_snapshot_json as Record<string, unknown>)
+        .operationalSnapshot as { containerSpecs: ContainerTypeSpec[] } | undefined;
+      expect(frozenSnapshot).toBeDefined();
+      const frozen20 = frozenSnapshot!.containerSpecs.find((s) => s.code === '20GP')!;
+      frozen20.unitLengthLoadKgPerM = 4999.99;
+      const frozenRejectRes = await app.inject({ method: 'GET', url: stepsUrl, headers });
+      expect(frozenRejectRes.statusCode).toBe(422);
+      expect(frozenRejectRes.json().error.code).toBe('HARD_CONSTRAINT_FAILED');
+      expect(frozenRejectRes.json().error.details.currentAlgorithmRecheck).toBe(true);
+      expect(
+        (frozenRejectRes.json().error.details.failures as Array<{ code: string }>).some(
+          (f) => f.code === 'FLOOR_LOAD',
+        ),
+      ).toBe(true);
+      frozen20.unitLengthLoadKgPerM = 5000;
+      const restoredCsvRes = await app.inject({ method: 'GET', url: stepsUrl, headers });
+      expect(restoredCsvRes.statusCode).toBe(200);
+      spec20.unitLengthLoadKgPerM = originalLimit;
     } finally {
       await app.close();
     }
@@ -4182,12 +4419,15 @@ describe('plans solver worker, 3D revalidation, versioning, rollback & RBAC', ()
       );
       // Mirror the review scenario: 1,000 kg/m floor limit with a 300 kg pallet recorded in
       // the candidate snapshot, then the pallet row is raised to 1,200 kg (1,200 kg/m).
+      // Conservative floor-load sliding windows keep the seed-like dense layout under 1,000 kg/m
+      // only at low pallet weights; the qualification scenario uses integers to exercise both
+      // input freshness and the floor failure after the weight increase.
       for (const spec of containerSpecs) spec.unitLengthLoadKgPerM = 1000;
       // Other route tests may have tightened shared seed rules; keep a COG limit that lets
       // the solver produce a clean candidate for this qualification scenario.
       for (const rule of oceanRules) rule.maxCogEccentricMm = 600;
       for (const unit of units.filter((u) => u.order_id === readyOrder.id)) {
-        unit.gross_weight_kg = 300;
+        unit.gross_weight_kg = 80;
       }
       const solveRes = await app.inject({
         method: 'POST',
@@ -4235,7 +4475,7 @@ describe('plans solver worker, 3D revalidation, versioning, rollback & RBAC', ()
       });
       expect(badVersion.statusCode).toBe(400);
 
-      // 1) Pallet weight changed 300 kg -> 1,200 kg (over the 1,000 kg/m floor limit).
+      // 1) Pallet weight changed 80 kg -> 1,200 kg (over the 1,000 kg/m floor limit).
       const placedUnit = units.find((u) => u.id === placement.unitId)!;
       placedUnit.gross_weight_kg = 1200;
       const weightCsv = await app.inject({ method: 'GET', url: stepsUrl, headers });
@@ -4248,7 +4488,7 @@ describe('plans solver worker, 3D revalidation, versioning, rollback & RBAC', ()
       expect(weightEligibility.blockers[0].code).toBe(weightCsv.json().error.code);
       expect(weightEligibility.blockers[0].message).toBe(weightCsv.json().error.message);
       expect(weightEligibility.blockers[0].details.unitId).toBe(placedUnit.id);
-      placedUnit.gross_weight_kg = 300;
+      placedUnit.gross_weight_kg = 80;
 
       // 2) Rule input change (route wood-packaging notices) blocks both outputs with the same verdict.
       const originalNotices = oceanRules.map((rule) => rule.ippcWoodNotice);

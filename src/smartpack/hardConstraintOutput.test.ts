@@ -366,6 +366,78 @@ describe('candidate input freshness and current hard constraints (R6-P0-1)', () 
     ).toBe(false);
   });
 
+  it('blocks legacy uniform-spread floor snapshots for long pallets under the conservative sliding-window bound (R10-P0-1)', () => {
+    // 2,000 mm pallet / 2,000 kg centred at x = 1949 + 1000 = 2,949 mm. The old full-length
+    // averaging recorded 2,000 × 1,000 / 2,000 = 1,000 kg/m; the conservative equilibrium
+    // bound lets a statically balanced bottom-contact distribution place the full 2,000 kg
+    // inside a 1 m window that covers the resultant → 2,000 kg/m.
+    const longPallet = makePlacement('u-long-floor', 2000, {
+      unitCode: 'PLT-LONG',
+      posXMm: 1949,
+      posYMm: 676,
+      posZMm: 0,
+      sizeXMm: 2000,
+      sizeYMm: 1000,
+      sizeZMm: 900,
+    });
+    const spec2000 = { ...c20, unitLengthLoadKgPerM: 2000 };
+    const currentChecks = evaluateContainer(
+      [longPallet],
+      spec2000,
+      SEED_LOADING_RULE,
+      SEED_REPACK_CONFIG,
+      undefined,
+      undefined,
+      DEFAULT_STRATEGY,
+    ).checks;
+    expect(currentChecks.floorPeakKgPerM).toBe(2000);
+    expect(currentChecks.items.find((item) => item.code === 'FLOOR_LOAD')?.status).toBe('PASS');
+
+    const exactContainer = makeContainerWithPlacements('ctn-long-floor', [longPallet]);
+    exactContainer.checks = currentChecks;
+    const exactContext = {
+      ...baseContext,
+      containerSpecs: SEED_CONTAINERS.map((spec) => (spec.code === c20.code ? spec2000 : spec)),
+    };
+    expect(
+      getPlanJobOutputQualification({
+        plan: candidatePlan([exactContainer]),
+        containers: [exactContainer],
+        context: exactContext,
+      }).blocked,
+    ).toBe(false);
+
+    // Legacy snapshot that stored the optimistic 1,000 kg/m PASS must still be rejected:
+    // once the current limit drops below the conservative 2,000 kg/m bound, the shared
+    // output qualification re-evaluates and blocks CSV/print eligibility.
+    const legacyChecks: ContainerCheckReport = {
+      ...currentChecks,
+      floorPeakKgPerM: 1000,
+      items: currentChecks.items.map((item) =>
+        item.code === 'FLOOR_LOAD'
+          ? { ...item, actualText: '1,000 kg/m', status: 'PASS' as const }
+          : item,
+      ),
+    };
+    const legacyContainer = { ...exactContainer, checks: legacyChecks };
+    const spec1500 = { ...c20, unitLengthLoadKgPerM: 1500 };
+    const loweredContext = {
+      ...baseContext,
+      containerSpecs: SEED_CONTAINERS.map((spec) => (spec.code === c20.code ? spec1500 : spec)),
+    };
+    const blocked = getPlanJobOutputQualification({
+      plan: candidatePlan([legacyContainer]),
+      containers: [legacyContainer],
+      context: loweredContext,
+    });
+    expect(blocked.blocked).toBe(true);
+    const failures = blocked.blockers[0].failures;
+    expect(
+      failures.some((f) => f.code === 'FLOOR_LOAD' && f.status === 'FAIL' && f.actualText === '2,000 kg/m'),
+    ).toBe(true);
+    expect(failures.some((f) => f.code === 'STALE_PLAN_INPUTS')).toBe(true);
+  });
+
   it('blocks a candidate when voidBraceWarnMm or route wood-notice rule hints change', () => {
     const placement = makePlacement('u-brace', 100, {
       unitCode: 'PLT-BRACE',

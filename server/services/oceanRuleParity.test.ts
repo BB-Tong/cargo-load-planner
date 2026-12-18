@@ -93,6 +93,12 @@ describe('end-to-end browser vs server ocean rule parity (R2-P1-3)', () => {
   ];
 
   it('matches server revalidateDraftContainers VGM limits and triState across multi-country, multi-carrier and container-type changes', () => {
+    // These single 5 m pallets carry 12–18 t for VGM/triState parity; isolate that scenario
+    // from the conservative 1 m floor-load window bound (R10-P0-1).
+    const parityContainerSpecs = SEED_CONTAINERS.map((spec) => ({
+      ...spec,
+      unitLengthLoadKgPerM: 1_000_000,
+    }));
     const saOrder = makeOrder('ord-sa', 'ORD-SA', 'SA', '*');
     const itCoscoOrder = makeOrder('ord-it-c', 'ORD-IT-C', 'IT', 'COSCO');
     const itMskOrder = makeOrder('ord-it-m', 'ORD-IT-M', 'IT', 'MSK');
@@ -168,7 +174,7 @@ describe('end-to-end browser vs server ocean rule parity (R2-P1-3)', () => {
 
     const browserEval = reevaluateContainersWithOceanRules({
       containers: editedContainers,
-      containerSpecs: SEED_CONTAINERS,
+      containerSpecs: parityContainerSpecs,
       orders,
       oceanRules,
       loadingRule: SEED_LOADING_RULE,
@@ -197,7 +203,7 @@ describe('end-to-end browser vs server ocean rule parity (R2-P1-3)', () => {
       planId: 'plan-srv-parity',
       planUnitIds: allUnits.map((u) => u.id),
       units: allUnits,
-      containerSpecs: SEED_CONTAINERS,
+      containerSpecs: parityContainerSpecs,
       rule: SEED_LOADING_RULE,
       repack: SEED_REPACK_CONFIG,
       strategySnapshot: DEFAULT_STRATEGY,

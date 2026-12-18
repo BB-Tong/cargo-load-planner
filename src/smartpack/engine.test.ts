@@ -3,6 +3,7 @@ import { describe, expect, it } from 'vitest';
 import {
   buildContainerStepsCsv,
   computeFloorLoadPlacements,
+  computePeakRunningFloorLoadKgPerM,
   computeVolumeWeightedLoadPct,
   escapeCsvCell,
   evaluateContainer,
@@ -511,6 +512,9 @@ describe('smartpack pure engine (Node environment)', () => {
 
   it('compares highway axle ratio at raw precision and keeps display rounding separate (R3-P0-4)', () => {
     const c40 = SEED_CONTAINERS.find((c) => c.code === '40GP')!;
+    // Isolate the 2 m × ~4,266 kg axle fixture from the conservative floor-load bound
+    // (each pallet's full weight can be concentrated inside a 1 m window).
+    const c40FloorRelaxed = { ...c40, unitLengthLoadKgPerM: 1_000_000 };
     const rowXs = [3416, 5516, 7616];
     const makeAxleLayout = (weightKg: number): Placement3D[] => {
       const placements: Placement3D[] = [];
@@ -547,7 +551,7 @@ describe('smartpack pure engine (Node environment)', () => {
     // Exact raw 100% boundary: tolerated (not a hard failure) under HARD while display rounds to 100%
     const boundary100 = evaluateContainer(
       makeAxleLayout(4266.035246093702),
-      c40,
+      c40FloorRelaxed,
       { ...SEED_LOADING_RULE, highwayAxleMode: 'HARD' },
       SEED_REPACK_CONFIG,
     );
@@ -559,7 +563,7 @@ describe('smartpack pure engine (Node environment)', () => {
     // Raw 100.02% still displays as rounded 100% but must fail HARD before display rounding
     const overHard = evaluateContainer(
       makeAxleLayout(4267.148124853552),
-      c40,
+      c40FloorRelaxed,
       { ...SEED_LOADING_RULE, highwayAxleMode: 'HARD' },
       SEED_REPACK_CONFIG,
     );
@@ -571,7 +575,7 @@ describe('smartpack pure engine (Node environment)', () => {
     // WARN control: the same raw 100.02% layout stays TOLERATE and is not a hard failure
     const overWarn = evaluateContainer(
       makeAxleLayout(4267.148124853552),
-      c40,
+      c40FloorRelaxed,
       SEED_LOADING_RULE,
       SEED_REPACK_CONFIG,
     );
@@ -1169,6 +1173,139 @@ describe('pallet load-on-top support validation (R3-P0-5a)', () => {
     const floorProfile = computeFloorLoadPlacements(passing);
     expect(floorProfile.find((p) => p.posXMm === 0)?.grossWeightKg).toBeCloseTo(1000, 6);
     expect(floorProfile.find((p) => p.posXMm === 1800)?.grossWeightKg).toBeCloseTo(600, 6);
+  });
+
+  it('uses the conservative equilibrium sliding-window floor bound for long pallets and eccentric upper loads (R10-P0-1)', () => {
+    // 20GP inner length 5,898 mm / inner width 2,352 mm → a centered footprint is x = posX + L/2 = 2,949.
+    const makeFloorPallet = (
+      unitId: string,
+      posXMm: number,
+      sizeXMm: number,
+      grossWeightKg: number,
+      extra: Partial<Placement3D> = {},
+    ): Placement3D =>
+      placement({
+        unitId,
+        posXMm,
+        posYMm: 676,
+        posZMm: 0,
+        sizeXMm,
+        sizeYMm: 1000,
+        sizeZMm: 900,
+        grossWeightKg,
+        bearingLevel: 'A',
+        maxLoadOnTopKg: 5000,
+        ...extra,
+      });
+
+    // 1) Concentrated bottom support: a 2,000 mm / 2,000 kg floor pallet has its combined
+    // resultant at x = 2,949. A 1 m window can cover that point, so any statically balanced
+    // bottom contact distribution may concentrate all 2,000 kg in that window. The old
+    // full-length averaging gave 2,000 × 1,000 / 2,000 = 1,000 kg/m (PASS); the conservative
+    // bound is 2,000 kg/m.
+    const longPallet = makeFloorPallet('long-floor', 1949, 2000, 2000);
+    const longProfile = computeFloorLoadPlacements([longPallet]);
+    expect(longProfile).toHaveLength(1);
+    expect(longProfile[0].grossWeightKg).toBe(2000);
+    expect(longProfile[0].resultantMinXMm).toBeCloseTo(2949, 6);
+    expect(longProfile[0].resultantMaxXMm).toBeCloseTo(2949, 6);
+    expect(longProfile[0].unverified).toBe(false);
+    expect(computePeakRunningFloorLoadKgPerM(longProfile, c20.innerLengthMm)).toBeCloseTo(2000, 6);
+
+    // Critical threshold: exact 2,000 kg/m passes; any lower limit fails on the raw value.
+    const spec2000 = { ...c20, unitLengthLoadKgPerM: 2000 };
+    const longPass = evaluateContainer([longPallet], spec2000, SEED_LOADING_RULE, SEED_REPACK_CONFIG);
+    expect(longPass.checks.floorPeakKgPerM).toBe(2000);
+    expect(longPass.checks.items.find((i) => i.code === 'FLOOR_LOAD')?.status).toBe('PASS');
+    expect(getHardConstraintFailures(longPass.checks)).toHaveLength(0);
+
+    const specUnder = { ...c20, unitLengthLoadKgPerM: 1999.99 };
+    const longFail = evaluateContainer([longPallet], specUnder, SEED_LOADING_RULE, SEED_REPACK_CONFIG);
+    expect(longFail.checks.floorPeakKgPerM).toBe(2000);
+    expect(longFail.checks.items.find((i) => i.code === 'FLOOR_LOAD')?.status).toBe('FAIL');
+    expect(getHardConstraintFailures(longFail.checks).map((i) => i.code)).toContain('FLOOR_LOAD');
+
+    // 2) Long pallet with eccentric upper load: bottom 4,000 mm / 4,000 kg centred at
+    // x = 2,949, upper 1,000 mm / 1,000 kg resting on the right end [3,949, 4,949].
+    // Combined load = 5,000 kg; resultant bounds:
+    //   min = (4,000 × 2,949 + 1,000 × 3,949) / 5,000 = 3,149 mm
+    //   max = (4,000 × 2,949 + 1,000 × 4,949) / 5,000 = 3,349 mm
+    // A 1 m window intersects [3,149, 3,349], so the conservative peak is the full 5,000 kg
+    // (the old full-length averaging would dilute it to 5,000 / 4 m ≈ 1,250 kg/m).
+    const longBottom = makeFloorPallet('ecc-bottom', 949, 4000, 4000);
+    const upperAtEnd = placement({
+      unitId: 'ecc-upper',
+      unitCode: 'ECC-UPPER',
+      posXMm: 3949,
+      posYMm: 676,
+      posZMm: 900,
+      sizeXMm: 1000,
+      sizeYMm: 1000,
+      sizeZMm: 900,
+      grossWeightKg: 1000,
+      bearingLevel: 'B',
+    });
+    const eccentricProfile = computeFloorLoadPlacements([longBottom, upperAtEnd]);
+    expect(eccentricProfile).toHaveLength(1);
+    expect(eccentricProfile[0].grossWeightKg).toBeCloseTo(5000, 6);
+    expect(eccentricProfile[0].resultantMinXMm).toBeCloseTo(3149, 6);
+    expect(eccentricProfile[0].resultantMaxXMm).toBeCloseTo(3349, 6);
+    expect(computePeakRunningFloorLoadKgPerM(eccentricProfile, c20.innerLengthMm)).toBeCloseTo(5000, 6);
+
+    const eccExact = evaluateContainer(
+      [longBottom, upperAtEnd],
+      { ...c20, unitLengthLoadKgPerM: 5000 },
+      SEED_LOADING_RULE,
+      SEED_REPACK_CONFIG,
+    );
+    expect(eccExact.checks.floorPeakKgPerM).toBe(5000);
+    expect(eccExact.checks.items.find((i) => i.code === 'FLOOR_LOAD')?.status).toBe('PASS');
+    expect(eccExact.checks.items.find((i) => i.code === 'COG_X')?.status).toBe('TOLERATE');
+
+    const eccOver = evaluateContainer(
+      [longBottom, upperAtEnd],
+      { ...c20, unitLengthLoadKgPerM: 4999.99 },
+      SEED_LOADING_RULE,
+      SEED_REPACK_CONFIG,
+    );
+    expect(eccOver.checks.items.find((i) => i.code === 'FLOOR_LOAD')?.status).toBe('FAIL');
+    expect(getHardConstraintFailures(eccOver.checks).map((i) => i.code)).toContain('FLOOR_LOAD');
+
+    // 3) Lever balance between adjacent long pallets (hand calculation):
+    // A: [1,000, 3,000] / 1,000 kg (resultant 2,000)
+    // B: [3,020, 5,020] / 1,000 kg (resultant 4,020)
+    // Window [2,020, 3,020] (start = B.x0 − 1,000):
+    //   A resultant (2,000) is left of u = 2,020; in-window share maxes at the window's left
+    //     edge against the leftmost support x0 = 1,000 → f = (2,000 − 1,000) / (2,020 − 1,000)
+    //     = 1,000 / 1,020 ≈ 0.980392 → 980.39 kg;
+    //   B overlaps the window only at its left boundary 3,020 with resultant 4,020 right of
+    //     v = 3,020; share balances against the rightmost support x1 = 5,020 →
+    //     f = (5,020 − 4,020) / (5,020 − 3,020) = 1,000 / 2,000 = 0.5 → 500 kg.
+    // Total peak = 980.392… + 500 = 1,480.392… kg/m (old full-length averaging gave 500 kg/m).
+    const leverA = makeFloorPallet('lever-a', 1000, 2000, 1000);
+    const leverB = makeFloorPallet('lever-b', 3020, 2000, 1000);
+    const leverPeak = computePeakRunningFloorLoadKgPerM(
+      computeFloorLoadPlacements([leverA, leverB]),
+      c20.innerLengthMm,
+    );
+    const leverExactLimit = (1000 * 1000) / 1020 + 500;
+    expect(leverPeak).toBeCloseTo(leverExactLimit, 6);
+    expect(leverPeak).toBeGreaterThan(1000);
+
+    const leverPass = evaluateContainer(
+      [leverA, leverB],
+      { ...c20, unitLengthLoadKgPerM: leverExactLimit },
+      SEED_LOADING_RULE,
+      SEED_REPACK_CONFIG,
+    );
+    expect(leverPass.checks.items.find((i) => i.code === 'FLOOR_LOAD')?.status).toBe('PASS');
+    const leverFail = evaluateContainer(
+      [leverA, leverB],
+      { ...c20, unitLengthLoadKgPerM: leverExactLimit - 0.01 },
+      SEED_LOADING_RULE,
+      SEED_REPACK_CONFIG,
+    );
+    expect(leverFail.checks.items.find((i) => i.code === 'FLOOR_LOAD')?.status).toBe('FAIL');
   });
 
   it('rejects upper pallet CoG projection outside the effective contact convex hull on both sides of the 50% boundary', () => {

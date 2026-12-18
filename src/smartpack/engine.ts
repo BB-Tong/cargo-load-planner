@@ -429,12 +429,80 @@ export function qualifyFrozenContainerHardConstraints(params: {
 }
 
 /**
- * Compute exact peak running floor load (kg/m) over any continuous 1m window along container X.
- * Because the load profile is piecewise-linear in window start x, the maximum must occur at 0,
- * maxStart, or at a placement endpoint `start` / `end` / `start - windowMm` / `end - windowMm`.
+ * Floor-contact load profile entry for one floor pallet.
+ *
+ * `grossWeightKg` is the conservative upper bound of the pallet's own weight plus
+ * all upper-layer load transferred through the support graph. `resultantMinXMm` /
+ * `resultantMaxXMm` bound where that combined load's resultant can act along X.
+ * The pallet's bottom contact distribution with the container floor is unknown, so
+ * the sliding-window check must consider any statically balanced distribution over
+ * the pallet footprint rather than spreading the load uniformly over its length.
+ */
+export interface FloorLoadPlacement {
+  unitId: string;
+  posXMm: number;
+  sizeXMm: number;
+  grossWeightKg: number;
+  resultantMinXMm: number;
+  resultantMaxXMm: number;
+  /** Static equilibrium on the floor contact (resultant inside footprint) cannot be certified. */
+  unverified: boolean;
+}
+
+/**
+ * Maximum conservative share of a floor pallet's combined load that can fall inside
+ * the 1 m sliding window `[winStart, winStart + windowMm]` under any statically
+ * balanced bottom contact distribution over the pallet footprint.
+ *
+ * For a non-negative floor reaction distribution over `[x0, x1]` whose resultant
+ * balances the load resultant at some point `c` in `[bMin, bMax]`:
+ *   - if the window intersects `[bMin, bMax]`, all load may act at that point → full weight;
+ *   - if the resultant interval lies left of the window, the maximum in-window share is
+ *     obtained by placing that share at the window's left edge `u` and the remainder at
+ *     the leftmost footprint support `x0`: `(bMax - x0) / (u - x0)`;
+ *   - if the resultant interval lies right of the window, the symmetric lever balance
+ *     against the rightmost support `x1` gives `(x1 - bMin) / (x1 - v)`.
+ * No part of the pallet is diluted merely because the pallet is longer than the window.
+ */
+function conservativeWindowFloorShare(
+  p: FloorLoadPlacement,
+  winStart: number,
+  winEnd: number,
+): number {
+  const x0 = p.posXMm;
+  const x1 = p.posXMm + p.sizeXMm;
+  const u = Math.max(winStart, x0);
+  const v = Math.min(winEnd, x1);
+  if (v < u - SUPPORT_EQ_EPS) return 0;
+  if (p.unverified) return 1;
+  const bMin = p.resultantMinXMm;
+  const bMax = p.resultantMaxXMm;
+  if (bMin <= v + SUPPORT_EQ_EPS && bMax >= u - SUPPORT_EQ_EPS) return 1;
+  if (bMax < u) {
+    const denom = u - x0;
+    if (denom <= SUPPORT_EQ_EPS) return 1;
+    return Math.max(0, Math.min(1, (bMax - x0) / denom));
+  }
+  const denom = x1 - v;
+  if (denom <= SUPPORT_EQ_EPS) return 1;
+  return Math.max(0, Math.min(1, (x1 - bMin) / denom));
+}
+
+/**
+ * Compute conservative peak running floor load (kg/m) over any continuous 1 m window
+ * along container X.
+ *
+ * Each floor pallet's contribution is the maximum load share any statically balanced
+ * bottom contact distribution can place inside the window (see
+ * `conservativeWindowFloorShare`). Between the breakpoints listed below each pallet's
+ * share is constant, zero, or a monotone convex lever-balance function of the window
+ * start (decreasing for a resultant left of the window, increasing for one on the
+ * right); the summed profile is therefore convex on every interval, so its exact
+ * maximum occurs at container bounds, pallet endpoints, resultant interval bounds, or
+ * those points shifted by one window length.
  */
 export function computePeakRunningFloorLoadKgPerM(
-  placements: Array<Pick<Placement3D, 'posXMm' | 'sizeXMm' | 'grossWeightKg'>>,
+  placements: FloorLoadPlacement[],
   containerInnerLengthMm: number,
   windowMm = 1000,
 ): number {
@@ -446,10 +514,20 @@ export function computePeakRunningFloorLoadKgPerM(
   for (const p of placements) {
     const start = p.posXMm;
     const end = p.posXMm + p.sizeXMm;
-    candidateStarts.add(clampStart(start));
-    candidateStarts.add(clampStart(end));
-    candidateStarts.add(clampStart(start - windowMm));
-    candidateStarts.add(clampStart(end - windowMm));
+    const bMin = p.resultantMinXMm;
+    const bMax = p.resultantMaxXMm;
+    for (const candidate of [
+      start,
+      end,
+      start - windowMm,
+      end - windowMm,
+      bMin,
+      bMax,
+      bMin - windowMm,
+      bMax - windowMm,
+    ]) {
+      candidateStarts.add(clampStart(candidate));
+    }
   }
 
   let peak = 0;
@@ -457,10 +535,8 @@ export function computePeakRunningFloorLoadKgPerM(
     let w = 0;
     const winEnd = x + windowMm;
     for (const p of placements) {
-      const ov = Math.max(0, Math.min(p.posXMm + p.sizeXMm, winEnd) - Math.max(p.posXMm, x));
-      if (ov > 0) {
-        w += p.grossWeightKg * (ov / Math.max(1, p.sizeXMm));
-      }
+      if (p.grossWeightKg <= 0) continue;
+      w += p.grossWeightKg * conservativeWindowFloorShare(p, x, winEnd);
     }
     if (w > peak) peak = w;
   }
@@ -472,22 +548,40 @@ export function computePeakRunningFloorLoadKgPerM(
  * Upper (and overhanging) placements transfer their weight through the shared
  * support graph onto the floor pallets that actually carry them using the same
  * conservative force/moment-equilibrium reaction bounds as the load-on-top check
- * (`computePlacementSupportLoads`); the floor pallet then spreads that combined
- * weight over its own span.
+ * (`computePlacementSupportLoads`). The combined load's resultant interval is kept
+ * with the floor pallet so the sliding-window check can bound any statically
+ * balanced bottom contact distribution (no unsupported uniform-spreading assumption).
  */
 export function computeFloorLoadPlacements(
   placements: Placement3D[],
-): Array<Pick<Placement3D, 'posXMm' | 'sizeXMm' | 'grossWeightKg'>> {
+): FloorLoadPlacement[] {
   if (placements.length === 0) return [];
   const unique = Array.from(new Map(placements.map((p) => [p.unitId, p])).values());
   const supportLoads = computePlacementSupportLoads(unique);
   return unique
     .filter((p) => p.posZMm <= SUPPORT_FLOOR_TOL_MM)
-    .map((p) => ({
-      posXMm: p.posXMm,
-      sizeXMm: p.sizeXMm,
-      grossWeightKg: p.grossWeightKg + (supportLoads.loadOnTopKg.get(p.unitId) ?? 0),
-    }));
+    .map((p) => {
+      const totalWeightKg = p.grossWeightKg + (supportLoads.loadOnTopKg.get(p.unitId) ?? 0);
+      const bounds = supportLoads.resultantBoundsMm.get(p.unitId);
+      const center = p.posXMm + p.sizeXMm / 2;
+      const resultantMinXMm = bounds ? bounds.minX : center;
+      const resultantMaxXMm = bounds ? bounds.maxX : center;
+      const x0 = p.posXMm;
+      const x1 = p.posXMm + p.sizeXMm;
+      const unverified =
+        supportLoads.infeasible.has(p.unitId) ||
+        resultantMinXMm < x0 - SUPPORT_EQ_EPS ||
+        resultantMaxXMm > x1 + SUPPORT_EQ_EPS;
+      return {
+        unitId: p.unitId,
+        posXMm: p.posXMm,
+        sizeXMm: p.sizeXMm,
+        grossWeightKg: totalWeightKg,
+        resultantMinXMm,
+        resultantMaxXMm,
+        unverified,
+      };
+    });
 }
 
 /** Extract container-level hard constraint failures that must block persistence/selection. */
@@ -952,6 +1046,12 @@ interface SupportLoadAnalysis {
    * placements above it through the shared support graph.
    */
   loadOnTopKg: Map<string, number>;
+  /**
+   * Conservative X application interval (mm) of each placement's combined load
+   * (own weight at its footprint centre plus upper contact-rectangle bounds).
+   * Used as the unknown floor-contact distribution's resultant bounds.
+   */
+  resultantBoundsMm: Map<string, SupportContactRect>;
   /** Placements whose static support reaction cannot be certified (force/moment). */
   infeasible: Map<string, string>;
 }
@@ -1126,6 +1226,7 @@ function computePlacementSupportLoads(placements: Placement3D[]): SupportLoadAna
     () => [],
   );
   const loadOnTopKg = new Map<string, number>();
+  const resultantBoundsMm = new Map<string, SupportContactRect>();
   const infeasible = new Map<string, string>();
 
   const queue: number[] = [];
@@ -1142,31 +1243,37 @@ function computePlacementSupportLoads(placements: Placement3D[]): SupportLoadAna
     const totalLoadKg = ownWeight + incomingTotal;
     const outs = outEdges[idx];
 
+    const cogX = p.posXMm + p.sizeXMm / 2;
+    const cogY = p.posYMm + p.sizeYMm / 2;
+    let bounds: SupportContactRect;
+    if (totalLoadKg > 0) {
+      let minXSum = ownWeight * cogX;
+      let maxXSum = ownWeight * cogX;
+      let minYSum = ownWeight * cogY;
+      let maxYSum = ownWeight * cogY;
+      for (const entry of incoming[idx]) {
+        minXSum += entry.loadKg * entry.contact.minX;
+        maxXSum += entry.loadKg * entry.contact.maxX;
+        minYSum += entry.loadKg * entry.contact.minY;
+        maxYSum += entry.loadKg * entry.contact.maxY;
+      }
+      bounds = {
+        minX: minXSum / totalLoadKg,
+        maxX: maxXSum / totalLoadKg,
+        minY: minYSum / totalLoadKg,
+        maxY: maxYSum / totalLoadKg,
+      };
+    } else {
+      bounds = { minX: cogX, maxX: cogX, minY: cogY, maxY: cogY };
+    }
+    resultantBoundsMm.set(p.unitId, bounds);
+
     if (p.posZMm > SUPPORT_FLOOR_TOL_MM) {
       if (outs.length === 0) {
         if (totalLoadKg > 0) {
           infeasible.set(p.unitId, `托盘 ${p.unitCode} 无有效下层支撑，无法确定支撑反力`);
         }
       } else if (totalLoadKg > 0) {
-        const cogX = p.posXMm + p.sizeXMm / 2;
-        const cogY = p.posYMm + p.sizeYMm / 2;
-        let minXSum = ownWeight * cogX;
-        let maxXSum = ownWeight * cogX;
-        let minYSum = ownWeight * cogY;
-        let maxYSum = ownWeight * cogY;
-        for (const entry of incoming[idx]) {
-          minXSum += entry.loadKg * entry.contact.minX;
-          maxXSum += entry.loadKg * entry.contact.maxX;
-          minYSum += entry.loadKg * entry.contact.minY;
-          maxYSum += entry.loadKg * entry.contact.maxY;
-        }
-        const bounds: SupportContactRect = {
-          minX: minXSum / totalLoadKg,
-          maxX: maxXSum / totalLoadKg,
-          minY: minYSum / totalLoadKg,
-          maxY: maxYSum / totalLoadKg,
-        };
-
         const contactCorners: SupportPoint[] = [];
         for (const edge of outs) {
           const r = edge.contact;
@@ -1210,7 +1317,7 @@ function computePlacementSupportLoads(placements: Placement3D[]): SupportLoadAna
     }
   }
 
-  return { loadOnTopKg, infeasible };
+  return { loadOnTopKg, resultantBoundsMm, infeasible };
 }
 
 function placementSupportNodes(placements: Placement3D[]): SupportOrderNode[] {
