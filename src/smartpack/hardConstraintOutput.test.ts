@@ -14,6 +14,8 @@ import {
   getPlanHardConstraintBlockers,
   getPlanJobOutputQualification,
   isOperationalSelectedPlan,
+  isPlanCurrentlyEligible,
+  resolveWorkbenchRecommendedSelection,
   reconcilePrintResponseForCurrentView,
   sequencedContainerPlacements,
   type CurrentPrintViewSnapshot,
@@ -1384,5 +1386,70 @@ describe('legacy selected snapshots and frozen viewport/replay inputs (R7-P0-3)'
       repackConfig: SEED_REPACK_CONFIG,
     });
     expect(candidatePlanner.lines.find((l) => l.id === 'u-base')!.spec.dims.h).toBeCloseTo(0.7, 3);
+  });
+});
+
+describe('workbench current-qualification recommendation selection (R11-P1-5)', () => {
+  const placement = makePlacement('u-current-ok', 200);
+  const context = {
+    containerSpecs: SEED_CONTAINERS,
+    loadingRule: SEED_LOADING_RULE,
+    repackConfig: SEED_REPACK_CONFIG,
+    strategySnapshot: DEFAULT_STRATEGY,
+  };
+
+  it('switches the batch default and recommendation badge together when the persisted recommended plan is ineligible', () => {
+    const staleRecommended = makeFullPlan(
+      makeContainerWithPlacements('ctn-r11-stale', [placement]),
+      {
+        id: 'plan-r11-stale-rec',
+        isRecommended: true,
+        unplacedCount: 1,
+        unplacedUnitIds: ['u-r11-unplaced'],
+      },
+    );
+    const eligibleFallback = makeFullPlan(
+      makeContainerWithPlacements('ctn-r11-fallback', [placement]),
+      { id: 'plan-r11-fallback', isRecommended: false },
+    );
+    const plans = [staleRecommended, eligibleFallback];
+    const isEligible = (plan: LoadingPlanCandidate) =>
+      isPlanCurrentlyEligible({
+        plan,
+        currentPlan: staleRecommended,
+        currentContainers: staleRecommended.containers,
+        context,
+        units: makeUnitsFromPlacements([placement]),
+      });
+
+    expect(isEligible(staleRecommended)).toBe(false);
+    expect(isEligible(eligibleFallback)).toBe(true);
+
+    const selection = resolveWorkbenchRecommendedSelection(plans, isEligible);
+    expect(selection.recommendedPlan?.id).toBe('plan-r11-fallback');
+    expect(selection.defaultPlan?.id).toBe(selection.recommendedPlan?.id);
+    // The stale persisted flag on the blocked plan no longer drives the badge.
+    expect(plans.filter((p) => p.id === selection.recommendedPlan?.id)).toHaveLength(1);
+    expect(selection.recommendedPlan?.isRecommended).toBe(false);
+  });
+
+  it('reports no recommended plan and keeps the structural fallback when every plan is ineligible', () => {
+    const first = makeFullPlan(makeContainerWithPlacements('ctn-r11-a', [placement]), {
+      id: 'plan-r11-a',
+      isRecommended: true,
+      unplacedCount: 1,
+      unplacedUnitIds: ['u-r11-missing-a'],
+    });
+    const second = makeFullPlan(makeContainerWithPlacements('ctn-r11-b', [placement]), {
+      id: 'plan-r11-b',
+      isRecommended: false,
+      unplacedCount: 1,
+      unplacedUnitIds: ['u-r11-missing-b'],
+    });
+    const plans = [first, second];
+    const selection = resolveWorkbenchRecommendedSelection(plans, () => false);
+
+    expect(selection.recommendedPlan).toBeUndefined();
+    expect(selection.defaultPlan?.id).toBe('plan-r11-a');
   });
 });

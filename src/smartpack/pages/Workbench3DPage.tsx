@@ -538,6 +538,59 @@ export function getPlanJobOutputQualification(params: {
   };
 }
 
+/**
+ * R11-P1-5: current eligibility of a candidate plan, shared by the no-feasible banner,
+ * batch default selection and recommendation badge. Persisted `isRecommended` is only a
+ * tie-breaker among plans that still pass current qualification; stale flags never win.
+ */
+export function isPlanCurrentlyEligible(params: {
+  plan: LoadingPlanCandidate;
+  currentPlan: LoadingPlanCandidate;
+  currentContainers: SolvedContainer[];
+  currentRemovedUnits?: Array<Pick<LoadingUnit, 'id'>>;
+  context: PlanContainerValidationContext;
+  units?: Array<Pick<LoadingUnit, 'currentPlanId'>>;
+  locale?: Locale;
+}): boolean {
+  const { plan, currentPlan, context } = params;
+  const isCurrent = plan.id === currentPlan.id;
+  return !getPlanJobOutputQualification({
+    plan,
+    containers: isCurrent ? params.currentContainers : plan.containers,
+    removedUnits: isCurrent ? params.currentRemovedUnits ?? [] : [],
+    context: {
+      containerSpecs: context.containerSpecs,
+      loadingRule: context.loadingRule,
+      repackConfig: context.repackConfig,
+      strategySnapshot: plan.strategySnapshot ?? currentPlan.strategySnapshot,
+      oceanRules: context.oceanRules,
+      orders: context.orders,
+      fallbackDestCountry: plan.destCountry,
+      weightedLoadPct: plan.weightedLoadPct,
+    },
+    operationalSelected: isOperationalSelectedPlan(plan, params.units),
+    locale: params.locale,
+  }).blocked;
+}
+
+/**
+ * R11-P1-5: resolve the batch default plan and recommendation badge target from current
+ * qualification. When the persisted recommended plan is no longer eligible the effective
+ * recommendation (and therefore the default selection and badge) moves to the first
+ * currently eligible plan; when none is eligible, only the structural fallback remains
+ * and no plan is marked recommended.
+ */
+export function resolveWorkbenchRecommendedSelection<
+  T extends Pick<LoadingPlanCandidate, 'id' | 'isRecommended'>,
+>(
+  plans: T[],
+  isEligible: (plan: T) => boolean,
+): { recommendedPlan: T | undefined; defaultPlan: T | undefined } {
+  const eligible = plans.filter(isEligible);
+  const recommendedPlan = eligible.find((plan) => plan.isRecommended) ?? eligible[0];
+  return { recommendedPlan, defaultPlan: recommendedPlan ?? plans[0] };
+}
+
 export interface PlanOutputServerBlocker {
   statusCode?: number;
   code: string;
@@ -957,13 +1010,6 @@ export function Workbench3DPage() {
 
   const canWriteRole = activeRole === 'BIZ_ADMIN' || activeRole === 'LOAD_PLANNER';
 
-  // Group plans by task batches for quick order/batch switching
-  const taskGroups = Array.from(new Set(plans.map((p) => p.taskNo))).map((tNo) => {
-    const groupPlans = plans.filter((p) => p.taskNo === tNo);
-    const rep = groupPlans.find((p) => p.isRecommended) ?? groupPlans[0];
-    return { taskNo: tNo, label: `${rep.orderNos.join('+')} (${rep.planStatus})`, plans: groupPlans };
-  });
-
   const taskPlans = plans.filter((p) => p.taskNo === activeTaskNo);
   const displayPlans = taskPlans.length > 0 ? taskPlans : plans.slice(0, 3);
   const currentPlan = displayPlans.find((p) => p.id === activePlanId) ?? displayPlans[0];
@@ -1075,6 +1121,38 @@ export function Workbench3DPage() {
     fallbackDestCountry: currentPlan.destCountry,
     weightedLoadPct: currentPlan.weightedLoadPct,
   };
+  // R11-P1-5: shared current-eligibility check for default selection, badges and the
+  // no-feasible-plan banner; cached per plan id for this render.
+  const planEligibilityCache = new Map<string, boolean>();
+  const isPlanEligible = (p: LoadingPlanCandidate): boolean => {
+    const cached = planEligibilityCache.get(p.id);
+    if (cached !== undefined) return cached;
+    const eligible = isPlanCurrentlyEligible({
+      plan: p,
+      currentPlan,
+      currentContainers: matchedDraft.containers,
+      currentRemovedUnits: matchedDraft.removedUnits,
+      context: currentValidationContext,
+      units,
+      locale,
+    });
+    planEligibilityCache.set(p.id, eligible);
+    return eligible;
+  };
+  // Group plans by task batches for quick order/batch switching
+  const taskGroups = Array.from(new Set(plans.map((p) => p.taskNo))).map((tNo) => {
+    const groupPlans = plans.filter((p) => p.taskNo === tNo);
+    const selection = resolveWorkbenchRecommendedSelection(groupPlans, isPlanEligible);
+    const rep = selection.defaultPlan ?? groupPlans[0];
+    return {
+      taskNo: tNo,
+      label: `${rep.orderNos.join('+')} (${rep.planStatus})`,
+      plans: groupPlans,
+      defaultPlan: selection.defaultPlan ?? groupPlans[0],
+    };
+  });
+  const displaySelection = resolveWorkbenchRecommendedSelection(displayPlans, isPlanEligible);
+  const effectiveRecommendedPlan = displaySelection.recommendedPlan;
   const operationalSelected = isOperationalSelectedPlan(currentPlan, units);
   // R7-P0-3: legacy selected records without a frozen snapshot require explicit revalidation.
   const operationalSnapshotMissing =
@@ -1105,27 +1183,7 @@ export function Workbench3DPage() {
       ? [t('sp.workbench.unplacedBlockers', { count: planQualification.unplacedCount })]
       : []),
   ].join('；');
-  const hasRecommendedCandidate = displayPlans.some((p) => {
-    if (!p.isRecommended) return false;
-    const isCurrent = p.id === currentPlan.id;
-    return !getPlanJobOutputQualification({
-      plan: p,
-      containers: isCurrent ? matchedDraft.containers : p.containers,
-      removedUnits: isCurrent ? matchedDraft.removedUnits : [],
-      context: {
-        containerSpecs: containers,
-        loadingRule,
-        repackConfig,
-        strategySnapshot: p.strategySnapshot ?? currentPlan.strategySnapshot,
-        oceanRules,
-        orders,
-        fallbackDestCountry: p.destCountry,
-        weightedLoadPct: p.weightedLoadPct,
-      },
-      operationalSelected: isOperationalSelectedPlan(p, units),
-      locale,
-    }).blocked;
-  });
+  const hasRecommendedCandidate = Boolean(effectiveRecommendedPlan);
   const noFeasibleDiagnostics = currentPlan.ruleHits
     .filter((h) => h.stepNo === 10 && h.action.startsWith('无可行方案：'))
     .map((h) => h.action);
@@ -1407,8 +1465,7 @@ export function Workbench3DPage() {
             value={currentPlan.taskNo}
             onChange={(e) => {
               const grp = taskGroups.find((g) => g.taskNo === e.target.value);
-              const first = grp?.plans.find((p) => p.isRecommended) ?? grp?.plans[0];
-              if (first) setActivePlan(first.id);
+              if (grp?.defaultPlan) setActivePlan(grp.defaultPlan.id);
             }}
             className="h-8 rounded-lg border border-line bg-canvas px-2.5 font-mono text-xs font-semibold text-ink"
           >
@@ -1434,7 +1491,7 @@ export function Workbench3DPage() {
                     active ? 'bg-card text-ink shadow-xs ring-1 ring-accent/50' : 'text-ink-soft hover:bg-black/5'
                   }`}
                 >
-                  {p.isRecommended && <Award className="h-3.5 w-3.5 text-accent-strong" />}
+                  {effectiveRecommendedPlan?.id === p.id && <Award className="h-3.5 w-3.5 text-accent-strong" />}
                   <span>{shortTitle}</span>
                   <span className="num font-mono font-semibold text-ok">{p.weightedLoadPct}%</span>
                   <span className="num text-[10px] text-muted">({p.totalTeu}T)</span>
@@ -2047,7 +2104,7 @@ export function Workbench3DPage() {
                 <Card key={p.id} className={`p-4 text-xs ${p.id === currentPlan.id ? '!border-accent ring-2 ring-accent/25' : ''}`}>
                   <div className="flex items-center justify-between">
                     <span className="font-mono font-semibold text-ink">{p.planNo}</span>
-                    {p.isRecommended && <span className="rounded bg-ok-soft px-2 py-0.5 text-[10px] font-semibold text-ok">系统推荐</span>}
+                    {effectiveRecommendedPlan?.id === p.id && <span className="rounded bg-ok-soft px-2 py-0.5 text-[10px] font-semibold text-ok">系统推荐</span>}
                     {p.vetoFlag && <span className="rounded bg-bad-soft px-2 py-0.5 text-[10px] font-semibold text-bad">触发否决</span>}
                   </div>
                   <div className="mt-1 font-medium text-ink-soft">{p.strategyLabel}</div>
