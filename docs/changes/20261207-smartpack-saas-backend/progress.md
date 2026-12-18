@@ -671,3 +671,10 @@
 - **真实门禁验证**：`npm run typecheck`（退出码 0）&& `npm test`（退出码 0，48 passed / 6 skipped，555 passed / 39 skipped）&& `npm run build`（退出码 0）&& `npm run build:server`（退出码 0）通过 · Commit：`pending-commit`
 - **踩坑 / 新约束**：本机无 PostgreSQL/Docker 且未设置 `TEST_DATABASE_ADMIN_URL` / `TEST_DATABASE_URL`（`which psql pg_ctl initdb postgres docker` 无输出），`plans.occupancy.integration.test.ts` 实库套件本次未运行、未扩展；按任务 fallback 先写 `plans.test.ts` 路由层用例，低保留上限的 SELECT 保护由 Mock 按 SQL 语义模拟验证，实库仍未覆盖。
 - **下一棒入口**：`P1-3`；实库/容器门禁待有 PG 环境补跑，并可为 `plans.occupancy.integration.test.ts` 补同四场景实库断言。
+
+### [2026-12-18 23:38] 棒次 #94｜阶段：fix｜切片：P1-3
+- **结果**：`completed`
+- **本棒完成与改动文件**：`server/routes/plans.ts` 新增 `PlanVersionSummaryRow`（`Omit<PlanVersionRow, 'containers_json' | 'unplaced_unit_ids'>`），`GET /api/v1/plans/:id/versions` 摘要列表 SELECT 收窄为 `id, plan_id, version_no, change_type, change_summary, metrics_json, created_by_name, created_at`（不再读取 `containers_json` 与 `unplaced_unit_ids`）；回滚接口 `POST /api/v1/plans/:id/versions/:versionNo/rollback` 的 SELECT 保持读取完整快照 `containers_json, unplaced_unit_ids` 不变。`server/routes/plans.test.ts` Mock DB 增加已执行 SQL 记录 `executedQueries`，并新增 P1-3 路由层用例：断言摘要列表 SQL 不含 `containers_json`/`unplaced_unit_ids` 且包含所需八个字段、摘要响应项键集合仅含元数据字段（无布局字段）、回滚 SQL 仍含 `containers_json`/`unplaced_unit_ids` 且回滚响应 `plan.containers` 的柜数与托盘数完整。
+- **真实门禁验证**：`npm run typecheck`（退出码 0）&& `npm test`（退出码 0，48 passed / 6 skipped，556 passed / 39 skipped）&& `npm run build`（退出码 0）&& `npm run build:server`（退出码 0）通过 · Commit：`pending-commit`
+- **踩坑 / 新约束**：无
+- **下一棒入口**：`P1-4`；实库/容器门禁待有 PG 环境补跑。

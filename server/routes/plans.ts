@@ -143,6 +143,10 @@ interface PlanRow {
   created_at: string;
 }
 
+// P1-3: version list summaries only need metadata/metrics; the heavy layout snapshot
+// columns (containers_json, unplaced_unit_ids) are read exclusively by rollback.
+type PlanVersionSummaryRow = Omit<PlanVersionRow, 'containers_json' | 'unplaced_unit_ids'>;
+
 interface PlanVersionRow {
   id: string;
   plan_id: string;
@@ -2521,9 +2525,9 @@ export function registerPlanRoutes(
           throw new AppHttpError(403, 'FORBIDDEN', '现场作业仅可查看已选定方案的历史版本');
         }
 
-        const vRes = await client.query<PlanVersionRow>(
+        const vRes = await client.query<PlanVersionSummaryRow>(
           `SELECT id, plan_id, version_no, change_type, change_summary, metrics_json,
-                  containers_json, unplaced_unit_ids, created_by_name, created_at
+                  created_by_name, created_at
            FROM loading_plan_versions
            WHERE plan_id = $1 AND organization_id = $2
            ORDER BY version_no DESC`,

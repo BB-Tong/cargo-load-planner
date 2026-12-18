@@ -165,6 +165,7 @@ function createPlansTestPool(users: MockUser[]) {
   const plans: Array<Record<string, unknown>> = [];
   const versions: Array<Record<string, unknown>> = [];
   const acquiredLocks: string[] = [];
+  const executedQueries: string[] = [];
   const activeLocks = new Map<string, { holder: symbol; waiters: Array<() => void> }>();
   let failNextPlanInsert = false;
 
@@ -204,6 +205,7 @@ function createPlansTestPool(users: MockUser[]) {
     rollbackStack: Array<() => void> = [],
   ): Promise<QueryResultLike<T>> => {
     const q = sql.replace(/\s+/g, ' ').trim();
+    executedQueries.push(q);
     if (q === 'COMMIT') {
       rollbackStack.length = 0;
       releaseHeldLocks(holder, held);
@@ -720,6 +722,7 @@ function createPlansTestPool(users: MockUser[]) {
     loadingRule,
     containerSpecs,
     acquiredLocks,
+    executedQueries,
     setFailNextPlanInsert: (v: boolean) => {
       failNextPlanInsert = v;
     },
@@ -3599,6 +3602,120 @@ describe('plans solver worker, 3D revalidation, versioning, rollback & RBAC', ()
       await app.close();
     }
   }, 60_000);
+
+  it('omits full layout columns from version summary list while rollback still reads the full snapshot (P1-3)', async () => {
+    const env = loadEnv({ NODE_ENV: 'test' });
+    const { pool, executedQueries, readyOrder } = createPlansTestPool(users);
+    const runner: PackingRunner = createWorkerPackingRunner();
+    const app = await buildApp({ env, pool, logger: false, packingRunner: runner });
+
+    try {
+      const plannerToken = await signAccessToken(
+        { sub: plannerId, orgId, role: 'LOAD_PLANNER', username: 'planner_aion' },
+        env.JWT_SECRET,
+      );
+      const headers = { authorization: `Bearer ${plannerToken}` };
+
+      const solveRes = await app.inject({
+        method: 'POST',
+        url: '/api/v1/plans/solve',
+        headers,
+        payload: { orderIds: [readyOrder.id], strategy: DEFAULT_STRATEGY },
+      });
+      expect(solveRes.statusCode).toBe(201);
+      const candidate = (solveRes.json().plans as LoadingPlanCandidate[]).find(
+        (p) => p.containers.length > 0 && p.unplacedCount === 0,
+      ) ?? (solveRes.json().plans as LoadingPlanCandidate[])[0];
+      expect(candidate).toBeDefined();
+
+      // Save a draft to create v2 so the version list has both v1 and v2 snapshots.
+      const saveDraftRes = await app.inject({
+        method: 'PUT',
+        url: `/api/v1/plans/${candidate.id}/draft`,
+        headers,
+        payload: {
+          containers: JSON.parse(JSON.stringify(candidate.containers)),
+          changeSummary: 'P1-3 摘要查询回归',
+          expectedVersion: candidate.version,
+        },
+      });
+      expect(saveDraftRes.statusCode).toBe(200);
+
+      executedQueries.length = 0;
+      const versRes = await app.inject({
+        method: 'GET',
+        url: `/api/v1/plans/${candidate.id}/versions`,
+        headers,
+      });
+      expect(versRes.statusCode).toBe(200);
+      const versions = versRes.json().versions as Array<Record<string, unknown>>;
+      expect(versions.length).toBeGreaterThanOrEqual(2);
+
+      const summaryQuery = executedQueries.find((q) =>
+        q.includes('FROM loading_plan_versions') && q.includes('ORDER BY version_no DESC'),
+      );
+      expect(summaryQuery).toBeDefined();
+      expect(summaryQuery).not.toContain('containers_json');
+      expect(summaryQuery).not.toContain('unplaced_unit_ids');
+      for (const column of [
+        'id',
+        'plan_id',
+        'version_no',
+        'change_type',
+        'change_summary',
+        'metrics_json',
+        'created_by_name',
+        'created_at',
+      ]) {
+        expect(summaryQuery).toContain(column);
+      }
+
+      // Summary response carries metadata only; no full-layout fields leak into the API shape.
+      for (const v of versions) {
+        expect(Object.keys(v).sort()).toEqual(
+          [
+            'changeSummary',
+            'changeType',
+            'createdAt',
+            'createdByName',
+            'id',
+            'metrics',
+            'planId',
+            'versionNo',
+          ].sort(),
+        );
+        expect(v).not.toHaveProperty('containers');
+        expect(v).not.toHaveProperty('containersJson');
+        expect(v).not.toHaveProperty('unplacedUnitIds');
+      }
+
+      executedQueries.length = 0;
+      const rollbackRes = await app.inject({
+        method: 'POST',
+        url: `/api/v1/plans/${candidate.id}/versions/1/rollback`,
+        headers,
+        payload: { expectedVersion: candidate.version! + 1 },
+      });
+      expect(rollbackRes.statusCode).toBe(200);
+
+      // Rollback still fetches the full layout snapshot (containers_json + unplaced_unit_ids).
+      const rollbackQuery = executedQueries.find(
+        (q) => q.includes('FROM loading_plan_versions') && q.includes('version_no = $3'),
+      );
+      expect(rollbackQuery).toBeDefined();
+      expect(rollbackQuery).toContain('containers_json');
+      expect(rollbackQuery).toContain('unplaced_unit_ids');
+
+      const restoredPlan = rollbackRes.json().plan as LoadingPlanCandidate;
+      expect(restoredPlan.currentVersionNo).toBe(candidate.version! + 2);
+      expect(Array.isArray(restoredPlan.containers)).toBe(true);
+      expect(restoredPlan.containers.length).toBe(candidate.containers.length);
+      expect(restoredPlan.containers[0].placements.length).toBeGreaterThan(0);
+      expect(Array.isArray(restoredPlan.unplacedUnitIds)).toBe(true);
+    } finally {
+      await app.close();
+    }
+  }, 30_000);
 
   it('keeps remaining effective containers operable after partial void and blocks voided or candidate-partial access (R3-P0-7)', async () => {
     const env = loadEnv({ NODE_ENV: 'test' });
