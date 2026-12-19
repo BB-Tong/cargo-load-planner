@@ -437,8 +437,108 @@ if ! cert_covers_host "${CERT_FILE}" "${PUBLIC_HOST}"; then
 fi
 echo "TLS certificate SAN check passed for '${PUBLIC_HOST}' (${HOST_SOURCE})."
 
+# Startup and health-verification knobs. The DEPLOY_* overrides exist so tests
+# (stub-driven) and operators can tune timeouts without editing the script.
+DEPLOY_WAIT_TIMEOUT="${DEPLOY_WAIT_TIMEOUT:-300}"
+DEPLOY_HEALTH_POLL_INTERVAL="${DEPLOY_HEALTH_POLL_INTERVAL:-2}"
+DEPLOY_PROBE_ATTEMPTS="${DEPLOY_PROBE_ATTEMPTS:-30}"
+DEPLOY_PROBE_INTERVAL="${DEPLOY_PROBE_INTERVAL:-2}"
+COMPOSE_SERVICES=(postgres api web)
+
+compose_service_container_id() {
+  docker compose --env-file "${ENV_FILE}" -f "${COMPOSE_FILE}" ps -q "$1" 2>/dev/null | head -n 1 || true
+}
+
+container_health_status() {
+  docker inspect --format '{{if .State.Health}}{{.State.Health.Status}}{{else}}{{.State.Status}}{{end}}' "$1" 2>/dev/null || true
+}
+
+# Prints a "service=status" list when any Compose service is not healthy, or
+# nothing when postgres, api and web are all healthy.
+unhealthy_services() {
+  local svc cid status pending=""
+  for svc in "${COMPOSE_SERVICES[@]}"; do
+    cid="$(compose_service_container_id "${svc}")"
+    if [[ -z "${cid}" ]]; then
+      pending="${pending} ${svc}=no-container"
+      continue
+    fi
+    status="$(container_health_status "${cid}")"
+    if [[ "${status}" != "healthy" ]]; then
+      pending="${pending} ${svc}=${status:-unknown}"
+    fi
+  done
+  printf '%s' "${pending# }"
+}
+
+print_failure_diagnostics() {
+  echo "" >&2
+  echo "Containers were left in place for investigation (no 'docker compose down' was run)." >&2
+  echo "  Inspect: docker compose --env-file \"${ENV_FILE}\" -f \"${COMPOSE_FILE}\" ps -a" >&2
+  echo "  Logs:    docker compose --env-file \"${ENV_FILE}\" -f \"${COMPOSE_FILE}\" logs --no-color --tail=50 web api postgres" >&2
+  echo "" >&2
+  echo "--- docker compose ps -a ---" >&2
+  docker compose --env-file "${ENV_FILE}" -f "${COMPOSE_FILE}" ps -a >&2 || true
+  echo "" >&2
+  echo "--- recent container logs (web, api, postgres; tail 50) ---" >&2
+  docker compose --env-file "${ENV_FILE}" -f "${COMPOSE_FILE}" logs --no-color --tail=50 web api postgres >&2 || true
+  echo "" >&2
+}
+
+wait_for_services_healthy() {
+  local deadline=$(( $(date +%s) + DEPLOY_WAIT_TIMEOUT ))
+  local pending
+  while :; do
+    pending="$(unhealthy_services)"
+    if [[ -z "${pending}" ]]; then
+      return 0
+    fi
+    if [[ "$(date +%s)" -ge "${deadline}" ]]; then
+      echo "Error: containers did not become healthy within ${DEPLOY_WAIT_TIMEOUT}s: ${pending}." >&2
+      return 1
+    fi
+    sleep "${DEPLOY_HEALTH_POLL_INTERVAL}"
+  done
+}
+
 echo "Building and starting SmartPack KD full-stack containers..."
-docker compose --env-file "${ENV_FILE}" -f "${COMPOSE_FILE}" up -d --build
+COMPOSE_UP_HELP="$(docker compose up --help 2>/dev/null || true)"
+COMPOSE_SUPPORTS_WAIT=0
+if printf '%s\n' "${COMPOSE_UP_HELP}" | grep -q -- '--wait'; then
+  COMPOSE_SUPPORTS_WAIT=1
+fi
+
+UP_EXIT=0
+if [[ "${COMPOSE_SUPPORTS_WAIT}" -eq 1 ]]; then
+  echo "Waiting up to ${DEPLOY_WAIT_TIMEOUT}s for postgres, api and web to become healthy (docker compose up --wait)..."
+  docker compose --env-file "${ENV_FILE}" -f "${COMPOSE_FILE}" up -d --build --wait --wait-timeout "${DEPLOY_WAIT_TIMEOUT}" || UP_EXIT=$?
+else
+  echo "Warning: docker compose does not support 'up --wait'; falling back to polling container health." >&2
+  docker compose --env-file "${ENV_FILE}" -f "${COMPOSE_FILE}" up -d --build || UP_EXIT=$?
+  if [[ "${UP_EXIT}" -eq 0 ]] && ! wait_for_services_healthy; then
+    UP_EXIT=1
+  fi
+fi
+
+# Double-check container health explicitly: compose --wait exit 0 must really
+# mean postgres, api and web are healthy, never just "started".
+if [[ "${UP_EXIT}" -eq 0 && "${COMPOSE_SUPPORTS_WAIT}" -eq 1 ]]; then
+  UNHEALTHY_LIST="$(unhealthy_services)"
+  if [[ -n "${UNHEALTHY_LIST}" ]]; then
+    echo "Error: 'docker compose up --wait' returned success but containers are not healthy: ${UNHEALTHY_LIST}." >&2
+    UP_EXIT=1
+  fi
+fi
+
+if [[ "${UP_EXIT}" -ne 0 ]]; then
+  if [[ "${COMPOSE_SUPPORTS_WAIT}" -eq 1 ]]; then
+    echo "Error: deployment failed while starting containers (exit code ${UP_EXIT}, wait timeout ${DEPLOY_WAIT_TIMEOUT}s); at least one of postgres, api or web did not become healthy." >&2
+  else
+    echo "Error: deployment failed while starting containers (exit code ${UP_EXIT})." >&2
+  fi
+  print_failure_diagnostics
+  exit 1
+fi
 
 # Probe over HTTPS without skipping certificate validation: trust the deployed
 # cert (self-signed) or TLS_CA_BUNDLE / system CA store, and verify hostname/IP.
@@ -476,46 +576,74 @@ elif cert_is_self_signed "${CERT_FILE}"; then
   CA_BUNDLE_PATH="${CERT_FILE}"
 fi
 
+HTTPS_PROBE_ERROR=""
 https_probe() {
+  local rc=0
+  local err=""
+  HTTPS_PROBE_ERROR=""
   if [[ -n "${CA_BUNDLE_PATH}" ]]; then
     if [[ -n "${CONNECT_TO}" ]]; then
-      curl -fsS --cacert "${CA_BUNDLE_PATH}" --connect-to "${CONNECT_TO}" "${PROBE_URL}/api/v1/health" >/dev/null 2>&1
+      err="$(curl -fsS --cacert "${CA_BUNDLE_PATH}" --connect-to "${CONNECT_TO}" "${PROBE_URL}/api/v1/health" 2>&1 >/dev/null)" || rc=$?
     else
-      curl -fsS --cacert "${CA_BUNDLE_PATH}" "${PROBE_URL}/api/v1/health" >/dev/null 2>&1
+      err="$(curl -fsS --cacert "${CA_BUNDLE_PATH}" "${PROBE_URL}/api/v1/health" 2>&1 >/dev/null)" || rc=$?
     fi
   else
     if [[ -n "${CONNECT_TO}" ]]; then
-      curl -fsS --connect-to "${CONNECT_TO}" "${PROBE_URL}/api/v1/health" >/dev/null 2>&1
+      err="$(curl -fsS --connect-to "${CONNECT_TO}" "${PROBE_URL}/api/v1/health" 2>&1 >/dev/null)" || rc=$?
     else
-      curl -fsS "${PROBE_URL}/api/v1/health" >/dev/null 2>&1
+      err="$(curl -fsS "${PROBE_URL}/api/v1/health" 2>&1 >/dev/null)" || rc=$?
     fi
   fi
+  if [[ "${rc}" -ne 0 ]]; then
+    HTTPS_PROBE_ERROR="${err:-curl exited with status ${rc}}"
+    return "${rc}"
+  fi
+  return 0
 }
 
 echo "Waiting for HTTPS web & api health checks on ${PROBE_URL}..."
 READY=0
+LAST_HTTP_RC=0
+LAST_HTTP_ERROR=""
+LAST_HTTPS_RC=0
+LAST_HTTPS_ERROR=""
 if command -v curl >/dev/null 2>&1; then
-  for _ in $(seq 1 30); do
-    if curl -fsS "http://127.0.0.1:${WEB_HTTP_PORT}/healthz" >/dev/null 2>&1 &&
-       https_probe; then
-      READY=1
-      break
+  for _ in $(seq 1 "${DEPLOY_PROBE_ATTEMPTS}"); do
+    LAST_HTTP_RC=0
+    LAST_HTTP_ERROR="$(curl -fsS "http://127.0.0.1:${WEB_HTTP_PORT}/healthz" 2>&1 >/dev/null)" || LAST_HTTP_RC=$?
+    if [[ "${LAST_HTTP_RC}" -eq 0 ]]; then
+      LAST_HTTPS_RC=0
+      https_probe || LAST_HTTPS_RC=$?
+      if [[ "${LAST_HTTPS_RC}" -eq 0 ]]; then
+        READY=1
+        break
+      fi
+      LAST_HTTPS_ERROR="${HTTPS_PROBE_ERROR}"
+    else
+      LAST_HTTPS_RC="skipped"
+      LAST_HTTPS_ERROR=""
     fi
-    sleep 2
+    sleep "${DEPLOY_PROBE_INTERVAL}"
   done
 fi
 
 echo ""
-docker compose --env-file "${ENV_FILE}" -f "${COMPOSE_FILE}" ps
-
-echo ""
 if [[ "${READY}" -eq 1 ]]; then
+  docker compose --env-file "${ENV_FILE}" -f "${COMPOSE_FILE}" ps
+  echo ""
   echo "SmartPack KD is live and healthy (TLS certificate verified without skipping validation):"
 else
-  echo "SmartPack KD containers started (health check still warming up or curl unavailable):"
-  if command -v curl >/dev/null 2>&1; then
-    echo "  Health probe did not complete against ${PROBE_URL} (trust anchor: ${CA_BUNDLE_PATH:-system CA store}; certificate validation was not skipped)."
+  echo "Error: SmartPack KD failed HTTPS health verification against ${PROBE_URL}." >&2
+  if ! command -v curl >/dev/null 2>&1; then
+    echo "  Reason: curl is not installed, so the HTTPS health endpoint could not be verified (certificate validation is never skipped)." >&2
+  else
+    echo "  Reason: probes did not pass after ${DEPLOY_PROBE_ATTEMPTS} attempt(s) at ${DEPLOY_PROBE_INTERVAL}s intervals." >&2
+    echo "  HTTP probe  http://127.0.0.1:${WEB_HTTP_PORT}/healthz -> exit=${LAST_HTTP_RC}${LAST_HTTP_ERROR:+ (${LAST_HTTP_ERROR})}" >&2
+    echo "  HTTPS probe ${PROBE_URL}/api/v1/health -> exit=${LAST_HTTPS_RC}${LAST_HTTPS_ERROR:+ (${LAST_HTTPS_ERROR})}" >&2
+    echo "  Trust anchor: ${CA_BUNDLE_PATH:-system CA store}; certificate validation was not skipped." >&2
   fi
+  print_failure_diagnostics
+  exit 1
 fi
 echo "  URL:            https://$(host_for_url "${PUBLIC_HOST}"):${WEB_HTTPS_PORT}/"
 echo "  API Health:     https://$(host_for_url "${PUBLIC_HOST}"):${WEB_HTTPS_PORT}/api/v1/health"

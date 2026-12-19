@@ -35,7 +35,11 @@ afterAll(() => {
 });
 
 interface DeploySandbox {
-  run: () => { status: number | null; stdout: string; stderr: string };
+  run: (extraEnv?: Record<string, string>) => {
+    status: number | null;
+    stdout: string;
+    stderr: string;
+  };
   certPath: string;
   dockerLogPath: string;
   curlLogPath: string;
@@ -62,13 +66,79 @@ function createSandbox(options: { san: string; publicHost: string }): DeploySand
 
   const dockerLogPath = path.join(logDir, 'docker.log');
   const curlLogPath = path.join(logDir, 'curl.log');
+  // Stub `docker` / `curl` record every invocation and simulate outcomes via
+  // environment variables so deploy.sh's success/failure branches can be
+  // exercised without a Docker daemon or network access:
+  //   STUB_COMPOSE_SUPPORTS_WAIT  "1" (default) advertises `up --wait`; "0" hides it.
+  //   STUB_DOCKER_UP_EXIT         exit code for `compose ... up ...` (default 0).
+  //   STUB_CONTAINER_HEALTH       value returned by `docker inspect` (default healthy).
+  //   STUB_CURL_HTTP_EXIT         exit code for the plain HTTP /healthz probe.
+  //   STUB_CURL_HTTPS_EXIT        exit code for the HTTPS /api/v1/health probe.
   writeExecutable(
     path.join(binDir, 'docker'),
-    '#!/usr/bin/env bash\nprintf \'%s\\n\' "$*" >> "${STUB_LOG_DIR}/docker.log"\nexit 0\n',
+    [
+      '#!/usr/bin/env bash',
+      'printf \'%s\\n\' "$*" >> "${STUB_LOG_DIR}/docker.log"',
+      'case " $* " in',
+      '  *" compose up --help "*)',
+      '    if [[ "${STUB_COMPOSE_SUPPORTS_WAIT:-1}" == "1" ]]; then',
+      '      printf \'%s\\n\' "  --wait                         Wait for services to be running|healthy" "  --wait-timeout int             Maximum duration in seconds to wait"',
+      '    fi',
+      '    exit 0',
+      '    ;;',
+      '  *" inspect "*)',
+      '    printf \'%s\\n\' "${STUB_CONTAINER_HEALTH:-healthy}"',
+      '    exit 0',
+      '    ;;',
+      '  *" compose "*" logs "*)',
+      '    printf \'%s\\n\' \'[stub] web-1 | nginx: [emerg] cannot load certificate "/etc/nginx/certs/tls.crt"\'',
+      '    exit 0',
+      '    ;;',
+      '  *" compose "*" ps -q "*)',
+      '    last="${!#}"',
+      '    printf \'%s\\n\' "stub-${last}-container"',
+      '    exit 0',
+      '    ;;',
+      '  *" compose "*" up "*)',
+      '    if [[ "${STUB_DOCKER_UP_EXIT:-0}" != "0" ]]; then',
+      '      printf \'%s\\n\' "container stub-web-1 is unhealthy" >&2',
+      '      exit "${STUB_DOCKER_UP_EXIT}"',
+      '    fi',
+      '    exit 0',
+      '    ;;',
+      '  *" compose "*" ps "*)',
+      '    printf \'%s\\n\' "NAME  SERVICE  STATUS"',
+      '    exit 0',
+      '    ;;',
+      'esac',
+      'exit 0',
+      '',
+    ].join('\n'),
   );
   writeExecutable(
     path.join(binDir, 'curl'),
-    '#!/usr/bin/env bash\nprintf \'%s\\n\' "$*" >> "${STUB_LOG_DIR}/curl.log"\nexit 0\n',
+    [
+      '#!/usr/bin/env bash',
+      'printf \'%s\\n\' "$*" >> "${STUB_LOG_DIR}/curl.log"',
+      'for arg in "$@"; do',
+      '  case "${arg}" in',
+      '    https://*)',
+      '      if [[ "${STUB_CURL_HTTPS_EXIT:-0}" != "0" ]]; then',
+      '        printf \'%s\\n\' "curl: (${STUB_CURL_HTTPS_EXIT}) stub HTTPS probe failure" >&2',
+      '        exit "${STUB_CURL_HTTPS_EXIT}"',
+      '      fi',
+      '      ;;',
+      '    http://*)',
+      '      if [[ "${STUB_CURL_HTTP_EXIT:-0}" != "0" ]]; then',
+      '        printf \'%s\\n\' "curl: (${STUB_CURL_HTTP_EXIT}) stub HTTP probe failure" >&2',
+      '        exit "${STUB_CURL_HTTP_EXIT}"',
+      '      fi',
+      '      ;;',
+      '  esac',
+      'done',
+      'exit 0',
+      '',
+    ].join('\n'),
   );
 
   const keyPath = path.join(certDir, 'tls.key');
@@ -117,7 +187,7 @@ function createSandbox(options: { san: string; publicHost: string }): DeploySand
     certPath,
     dockerLogPath,
     curlLogPath,
-    run: () =>
+    run: (extraEnv: Record<string, string> = {}) =>
       spawnSync('bash', [scriptPath], {
         cwd: dir,
         encoding: 'utf8',
@@ -127,6 +197,7 @@ function createSandbox(options: { san: string; publicHost: string }): DeploySand
           PATH: `${binDir}${path.delimiter}${process.env.PATH ?? ''}`,
           STUB_LOG_DIR: logDir,
           PUBLIC_HOST: options.publicHost,
+          ...extraEnv,
         },
       }),
   };
@@ -209,5 +280,105 @@ describe.skipIf(!hasBash || !hasOpenssl)('deploy.sh dynamic TLS probe scenarios 
     expect(tokens).not.toContain('-k');
     expect(tokens).not.toContain('--insecure');
     expect(httpsProbe).not.toContain('-kfsS');
+  }, 30_000);
+
+  it('uses docker compose up --wait and exits 0 when containers are healthy and the HTTPS probe succeeds', () => {
+    const sandbox = createSandbox({
+      san: 'DNS:localhost,IP:127.0.0.1',
+      publicHost: '127.0.0.1',
+    });
+
+    const result = sandbox.run();
+
+    expect(result.status).toBe(0);
+    expect(result.stdout).toContain('SmartPack KD is live and healthy');
+    const dockerLog = readLog(sandbox.dockerLogPath);
+    expect(dockerLog).toContain('up -d --build --wait --wait-timeout');
+    expect(dockerLog).toMatch(/compose .* ps -q postgres/);
+    expect(dockerLog).toMatch(/compose .* ps -q api/);
+    expect(dockerLog).toMatch(/compose .* ps -q web/);
+  }, 30_000);
+
+  it('exits non-zero with probe diagnostics when the HTTPS health probe keeps failing', () => {
+    const sandbox = createSandbox({
+      san: 'DNS:localhost,IP:127.0.0.1',
+      publicHost: '127.0.0.1',
+    });
+
+    const result = sandbox.run({
+      STUB_CURL_HTTPS_EXIT: '22',
+      DEPLOY_PROBE_ATTEMPTS: '2',
+      DEPLOY_PROBE_INTERVAL: '0',
+    });
+
+    expect(result.status).toBe(1);
+    expect(result.stdout).not.toContain('SmartPack KD is live and healthy');
+    expect(result.stderr).toContain('failed HTTPS health verification');
+    expect(result.stderr).toContain('HTTPS probe https://127.0.0.1:18443/api/v1/health -> exit=22');
+    expect(result.stderr).toContain('stub HTTPS probe failure');
+    expect(result.stderr).toContain('Containers were left in place');
+    expect(result.stderr).toContain('cannot load certificate');
+    const dockerLog = readLog(sandbox.dockerLogPath);
+    expect(dockerLog).toContain('logs --no-color --tail=50 web api postgres');
+    expect(dockerLog).not.toMatch(/\bdown\b/);
+  }, 30_000);
+
+  it('exits non-zero with container diagnostics when web crashes during startup', () => {
+    const sandbox = createSandbox({
+      san: 'DNS:localhost,IP:127.0.0.1',
+      publicHost: '127.0.0.1',
+    });
+
+    const result = sandbox.run({ STUB_DOCKER_UP_EXIT: '1' });
+
+    expect(result.status).toBe(1);
+    expect(result.stdout).not.toContain('SmartPack KD is live and healthy');
+    expect(result.stderr).toContain('deployment failed while starting containers');
+    expect(result.stderr).toContain('container stub-web-1 is unhealthy');
+    expect(result.stderr).toContain('Containers were left in place');
+    expect(result.stderr).toContain('cannot load certificate');
+    const dockerLog = readLog(sandbox.dockerLogPath);
+    expect(dockerLog).toContain('up -d --build --wait --wait-timeout');
+    expect(dockerLog).toContain('ps -a');
+    expect(dockerLog).toContain('logs --no-color --tail=50 web api postgres');
+    expect(dockerLog).not.toMatch(/\bdown\b/);
+    // The HTTPS probe must not be reached when startup already failed.
+    expect(readLog(sandbox.curlLogPath)).toBe('');
+  }, 30_000);
+
+  it('falls back to health polling when --wait is unsupported and exits 0 only when containers are healthy', () => {
+    const healthy = createSandbox({
+      san: 'DNS:localhost,IP:127.0.0.1',
+      publicHost: '127.0.0.1',
+    });
+    const healthyResult = healthy.run({
+      STUB_COMPOSE_SUPPORTS_WAIT: '0',
+      DEPLOY_WAIT_TIMEOUT: '0',
+      DEPLOY_HEALTH_POLL_INTERVAL: '0',
+    });
+
+    expect(healthyResult.status).toBe(0);
+    expect(healthyResult.stdout).toContain('SmartPack KD is live and healthy');
+    expect(readLog(healthy.dockerLogPath)).toContain('up -d --build');
+
+    const unhealthy = createSandbox({
+      san: 'DNS:localhost,IP:127.0.0.1',
+      publicHost: '127.0.0.1',
+    });
+    const unhealthyResult = unhealthy.run({
+      STUB_COMPOSE_SUPPORTS_WAIT: '0',
+      STUB_CONTAINER_HEALTH: 'unhealthy',
+      DEPLOY_WAIT_TIMEOUT: '0',
+      DEPLOY_HEALTH_POLL_INTERVAL: '0',
+    });
+
+    expect(unhealthyResult.status).toBe(1);
+    expect(unhealthyResult.stderr).toContain('containers did not become healthy');
+    expect(unhealthyResult.stderr).toContain('web=unhealthy');
+    expect(unhealthyResult.stderr).toContain('Containers were left in place');
+    const unhealthyDockerLog = readLog(unhealthy.dockerLogPath);
+    expect(unhealthyDockerLog).not.toContain('--wait --wait-timeout');
+    expect(unhealthyDockerLog).not.toMatch(/\bdown\b/);
+    expect(readLog(unhealthy.curlLogPath)).toBe('');
   }, 30_000);
 });

@@ -528,8 +528,15 @@
       "status": "done",
       "commit": null,
       "lastError": null
+    },
+    {
+      "id": "P0-2-fix",
+      "milestone": "R11-P1",
+      "status": "done",
+      "commit": null,
+      "lastError": null
     }
   ],
   "blockedReason": null,
-  "updatedAt": "2026-12-19T08:45:57+08:00"
+  "updatedAt": "2026-12-19T08:57:34+08:00"
 }
