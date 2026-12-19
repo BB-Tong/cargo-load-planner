@@ -1,12 +1,13 @@
 import { AlertCircle, Download, FileSpreadsheet, Upload } from 'lucide-react';
 import { useState } from 'react';
-import { t } from '../../i18n';
+import { useI18n } from '../../i18n';
 import { Button } from '../../ui/common/Button';
 import { Modal } from '../../ui/common/Modal';
 import { ApiError, ordersApi } from '../api/client';
 import { useSmartPackStore } from '../store';
 
 export function CsvImportModal({ open, onClose }: { open: boolean; onClose: () => void }) {
+  const { t } = useI18n();
   const { thresholds, importOrdersCsv } = useSmartPackStore();
   const [file, setFile] = useState<File | null>(null);
   const [submitting, setSubmitting] = useState(false);
@@ -37,7 +38,7 @@ export function CsvImportModal({ open, onClose }: { open: boolean; onClose: () =
         setFile(null);
         onClose();
       } else {
-        setErrMsg(res.error ?? 'CSV 导入失败');
+        setErrMsg(res.error ?? t('sp.toast.csvImportFailed'));
         setRowErrors(res.rowErrors ?? []);
       }
     } finally {
@@ -50,11 +51,11 @@ export function CsvImportModal({ open, onClose }: { open: boolean; onClose: () =
       open={open}
       onClose={onClose}
       icon={<FileSpreadsheet />}
-      title="CSV 批量导入 KD 订单与托盘"
+      title={t('sp.csv.modalTitle')}
       footer={
         <>
           <Button variant="secondary" size="sm" onClick={onClose}>
-            关闭
+            {t('common.close')}
           </Button>
           <Button
             variant="primary"
@@ -63,7 +64,7 @@ export function CsvImportModal({ open, onClose }: { open: boolean; onClose: () =
             icon={<Upload className="h-3.5 w-3.5" />}
             onClick={() => void handleUpload()}
           >
-            {submitting ? '上传校验中...' : '开始导入'}
+            {submitting ? t('sp.csv.uploading') : t('sp.csv.startImport')}
           </Button>
         </>
       }
@@ -71,10 +72,15 @@ export function CsvImportModal({ open, onClose }: { open: boolean; onClose: () =
       <div className="space-y-3 text-xs">
         <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-line bg-canvas p-3">
           <div>
-            <div className="font-semibold text-ink">当前系统导入限制</div>
+            <div className="font-semibold text-ink">{t('sp.csv.limitsTitle')}</div>
             <div className="mt-0.5 text-muted">
-              单文件上限 <b className="text-ink">{thresholds?.maxCsvFileMb ?? 5} MB</b> · 单次最大{' '}
-              <b className="text-ink">{thresholds?.maxCsvRows ?? 1000} 行</b>（含品牌权限自动校验）
+              {t('sp.csv.fileLimitPrefix')}
+              <b className="text-ink">{thresholds?.maxCsvFileMb ?? 5}</b>
+              {t('sp.csv.fileLimitUnit')}
+              {t('sp.csv.rowLimitPrefix')}
+              <b className="text-ink">{thresholds?.maxCsvRows ?? 1000}</b>
+              {t('sp.csv.rowLimitUnit')}
+              {t('sp.csv.brandCheckNote')}
             </div>
           </div>
           <button
@@ -84,12 +90,12 @@ export function CsvImportModal({ open, onClose }: { open: boolean; onClose: () =
             className="inline-flex items-center gap-1.5 rounded-lg border border-line bg-card px-3 py-1.5 font-semibold text-accent-strong hover:bg-black/5 disabled:opacity-60"
           >
             <Download className="h-3.5 w-3.5" />
-            下载标准模板
+            {t('sp.csv.downloadTemplate')}
           </button>
         </div>
 
         <label className="block space-y-1.5">
-          <span className="font-medium text-ink">选择 UTF-8 CSV 文件</span>
+          <span className="font-medium text-ink">{t('sp.csv.chooseFile')}</span>
           <input
             type="file"
             accept=".csv,text/csv"

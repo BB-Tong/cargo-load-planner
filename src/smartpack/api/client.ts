@@ -88,8 +88,11 @@ const API_ERROR_KEY_MAP: Partial<Record<string, MessageKey>> = {
   PHYSICAL_VALIDATION_FAILED: 'sp.api.err.PHYSICAL_VALIDATION_FAILED',
   CSV_EMPTY: 'sp.api.err.CSV_EMPTY',
   CSV_FILE_REQUIRED: 'sp.api.err.CSV_FILE_REQUIRED',
+  CSV_FILE_TOO_LARGE: 'sp.api.err.CSV_FILE_TOO_LARGE',
   CSV_MISSING_COLUMNS: 'sp.api.err.CSV_MISSING_COLUMNS',
+  CSV_ROWS_EXCEEDED: 'sp.api.err.CSV_ROWS_EXCEEDED',
   CSV_VALIDATION_ERROR: 'sp.api.err.CSV_VALIDATION_ERROR',
+  PALLET_LIMIT_EXCEEDED: 'sp.api.err.PALLET_LIMIT_EXCEEDED',
   EMPTY_CONTAINER: 'sp.api.err.EMPTY_CONTAINER',
   EMPTY_ACTIVE_CONTAINER: 'sp.api.err.EMPTY_ACTIVE_CONTAINER',
   USER_NOT_FOUND: 'sp.api.err.USER_NOT_FOUND',
@@ -195,6 +198,65 @@ function formatHardConstraintError(
   return t('sp.api.err.HARD_CONSTRAINT_FAILED', undefined, locale);
 }
 
+function numericDetail(details: unknown, keys: string[]): number | null {
+  if (!details || typeof details !== 'object') return null;
+  const record = details as Record<string, unknown>;
+  for (const key of keys) {
+    const value = record[key];
+    if (typeof value === 'number' && Number.isFinite(value)) return value;
+    if (typeof value === 'string' && value.trim() !== '' && Number.isFinite(Number(value))) {
+      return Number(value);
+    }
+  }
+  return null;
+}
+
+function numbersInMessage(message?: string): number[] {
+  if (!message) return [];
+  return Array.from(message.matchAll(/\d+(?:\.\d+)?/g))
+    .map((m) => Number(m[0]))
+    .filter((n) => Number.isFinite(n));
+}
+
+function formatCsvRowsExceeded(fallbackMessage: string | undefined, locale: Locale, details?: unknown): string {
+  const actualRows = numericDetail(details, ['rowCount', 'actualRows', 'rows']);
+  const maxRows = numericDetail(details, ['maxRows']);
+  const nums = numbersInMessage(fallbackMessage);
+  const actual = actualRows ?? (nums.length >= 1 ? nums[0] : null);
+  const max = maxRows ?? (nums.length >= 2 ? nums[1] : null);
+  if (actual !== null && max !== null) {
+    return t('sp.api.err.CSV_ROWS_EXCEEDED_DETAIL', { actualRows: actual, maxRows: max }, locale);
+  }
+  return t('sp.api.err.CSV_ROWS_EXCEEDED', undefined, locale);
+}
+
+function formatCsvFileTooLarge(fallbackMessage: string | undefined, locale: Locale, details?: unknown): string {
+  const maxMb =
+    numericDetail(details, ['maxFileMb', 'maxCsvFileMb', 'maxMb']) ??
+    numbersInMessage(fallbackMessage)[0] ??
+    null;
+  if (maxMb !== null) {
+    return t('sp.api.err.CSV_FILE_TOO_LARGE_DETAIL', { maxMb }, locale);
+  }
+  return t('sp.api.err.CSV_FILE_TOO_LARGE', undefined, locale);
+}
+
+function formatPalletLimitExceeded(fallbackMessage: string | undefined, locale: Locale, details?: unknown): string {
+  const actualPallets = numericDetail(details, ['palletCount', 'actualPallets', 'unitCount']);
+  const maxPallets = numericDetail(details, ['maxPallets', 'maxPalletsPerSolve']);
+  const nums = numbersInMessage(fallbackMessage);
+  const actual = actualPallets ?? (nums.length >= 1 ? nums[0] : null);
+  const max = maxPallets ?? (nums.length >= 2 ? nums[1] : null);
+  if (actual !== null && max !== null) {
+    return t(
+      'sp.api.err.PALLET_LIMIT_EXCEEDED_DETAIL',
+      { actualPallets: actual, maxPallets: max },
+      locale,
+    );
+  }
+  return t('sp.api.err.PALLET_LIMIT_EXCEEDED', undefined, locale);
+}
+
 export function translateApiError(
   code: string,
   status: number,
@@ -211,6 +273,15 @@ export function translateApiError(
   }
   if (code === 'HARD_CONSTRAINT_FAILED') {
     return formatHardConstraintError(fallbackMessage, locale, details);
+  }
+  if (code === 'CSV_ROWS_EXCEEDED') {
+    return formatCsvRowsExceeded(fallbackMessage, locale, details);
+  }
+  if (code === 'CSV_FILE_TOO_LARGE') {
+    return formatCsvFileTooLarge(fallbackMessage, locale, details);
+  }
+  if (code === 'PALLET_LIMIT_EXCEEDED') {
+    return formatPalletLimitExceeded(fallbackMessage, locale, details);
   }
   const key = API_ERROR_KEY_MAP[code];
   if (key) {

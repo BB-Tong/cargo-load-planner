@@ -1,5 +1,6 @@
 import { ClipboardList } from 'lucide-react';
 import { useEffect, useState } from 'react';
+import { useI18n } from '../../i18n';
 import { Button } from '../../ui/common/Button';
 import { Modal } from '../../ui/common/Modal';
 import { useAuthStore } from '../authStore';
@@ -15,6 +16,7 @@ export function OrderFormModal({
   initialOrder: KdOrder | null;
   onClose: () => void;
 }) {
+  const { t } = useI18n();
   const { user } = useAuthStore();
   const { createOrder, updateOrder } = useSmartPackStore();
 
@@ -29,8 +31,8 @@ export function OrderFormModal({
   const [brandCode, setBrandCode] = useState<ConcreteBrandCode>(allowedBrands[0]);
   const [kdMode, setKdMode] = useState<KdMode>('SKD');
   const [destCountry, setDestCountry] = useState('TH');
-  const [destCountryName, setDestCountryName] = useState('泰国');
-  const [shippingLine, setShippingLine] = useState('东南亚线');
+  const [destCountryName, setDestCountryName] = useState(() => t('sp.orders.defaultDestCountryName'));
+  const [shippingLine, setShippingLine] = useState(() => t('sp.orders.defaultShippingLine'));
   const [vehicleModel, setVehicleModel] = useState('AION Y Plus');
   const [setQty, setSetQty] = useState(30);
   const [etdDate, setEtdDate] = useState('2026-12-30');
@@ -53,8 +55,8 @@ export function OrderFormModal({
       setBrandCode(allowedBrands[0]);
       setKdMode('SKD');
       setDestCountry('TH');
-      setDestCountryName('泰国');
-      setShippingLine('东南亚线');
+      setDestCountryName(t('sp.orders.defaultDestCountryName'));
+      setShippingLine(t('sp.orders.defaultShippingLine'));
       setVehicleModel('AION Y Plus');
       setSetQty(30);
       setEtdDate('2026-12-30');
@@ -72,7 +74,7 @@ export function OrderFormModal({
           kdMode,
           destCountry: destCountry.trim().toUpperCase(),
           destCountryName: destCountryName.trim() || destCountry.trim().toUpperCase(),
-          shippingLine: shippingLine.trim() || '海运干线',
+          shippingLine: shippingLine.trim() || t('sp.orders.defaultShippingLineFallback'),
           vehicleModel: vehicleModel.trim(),
           setQty: Number(setQty),
           etdDate: etdDate.trim(),
@@ -85,7 +87,7 @@ export function OrderFormModal({
           kdMode,
           destCountry: destCountry.trim().toUpperCase(),
           destCountryName: destCountryName.trim() || destCountry.trim().toUpperCase(),
-          shippingLine: shippingLine.trim() || '海运干线',
+          shippingLine: shippingLine.trim() || t('sp.orders.defaultShippingLineFallback'),
           vehicleModel: vehicleModel.trim(),
           setQty: Number(setQty),
           etdDate: etdDate.trim(),
@@ -102,21 +104,29 @@ export function OrderFormModal({
       open={open}
       onClose={onClose}
       icon={<ClipboardList />}
-      title={initialOrder ? `编辑 KD 订单：${initialOrder.orderNo}` : '手工新建 KD 订单'}
+      title={
+        initialOrder
+          ? t('sp.orders.orderModalTitleEdit', { orderNo: initialOrder.orderNo })
+          : t('sp.orders.orderModalTitleCreate')
+      }
       footer={
         <>
           <Button variant="secondary" size="sm" onClick={onClose}>
-            取消
+            {t('common.cancel')}
           </Button>
           <Button variant="primary" size="sm" disabled={submitting} onClick={() => void handleSubmit()}>
-            {submitting ? '保存中...' : initialOrder ? '保存修改' : '确认新建'}
+            {submitting
+              ? t('sp.orders.saving')
+              : initialOrder
+                ? t('sp.orders.btnSaveEdit')
+                : t('sp.orders.btnConfirmCreate')}
           </Button>
         </>
       }
     >
       <div className="grid grid-cols-1 gap-3 text-xs sm:grid-cols-2">
         <label className="space-y-1 sm:col-span-2">
-          <span className="font-medium text-ink">KD 订单号</span>
+          <span className="font-medium text-ink">{t('sp.orders.fieldOrderNo')}</span>
           <input
             type="text"
             disabled={Boolean(initialOrder)}
@@ -126,7 +136,7 @@ export function OrderFormModal({
           />
         </label>
         <label className="space-y-1">
-          <span className="font-medium text-ink">品牌</span>
+          <span className="font-medium text-ink">{t('sp.orders.fieldBrand')}</span>
           <select
             value={brandCode}
             onChange={(e) => setBrandCode(e.target.value as ConcreteBrandCode)}
@@ -134,13 +144,13 @@ export function OrderFormModal({
           >
             {allowedBrands.map((b) => (
               <option key={b} value={b}>
-                {b === 'GAC_AION' ? '广汽埃安 (GAC_AION)' : '广汽传祺 (GAC_TRUMPCHI)'}
+                {t(`sp.brand.${b}`)} ({b})
               </option>
             ))}
           </select>
         </label>
         <label className="space-y-1">
-          <span className="font-medium text-ink">KD 模式</span>
+          <span className="font-medium text-ink">{t('sp.orders.fieldKdMode')}</span>
           <select
             value={kdMode}
             onChange={(e) => setKdMode(e.target.value as KdMode)}
@@ -152,7 +162,7 @@ export function OrderFormModal({
           </select>
         </label>
         <label className="space-y-1">
-          <span className="font-medium text-ink">目的国代码</span>
+          <span className="font-medium text-ink">{t('sp.orders.fieldDestCountry')}</span>
           <input
             type="text"
             value={destCountry}
@@ -162,7 +172,7 @@ export function OrderFormModal({
           />
         </label>
         <label className="space-y-1">
-          <span className="font-medium text-ink">目的国名称</span>
+          <span className="font-medium text-ink">{t('sp.orders.fieldDestCountryName')}</span>
           <input
             type="text"
             value={destCountryName}
@@ -171,7 +181,7 @@ export function OrderFormModal({
           />
         </label>
         <label className="space-y-1">
-          <span className="font-medium text-ink">航线 / 船司</span>
+          <span className="font-medium text-ink">{t('sp.orders.fieldShippingLine')}</span>
           <input
             type="text"
             value={shippingLine}
@@ -180,7 +190,7 @@ export function OrderFormModal({
           />
         </label>
         <label className="space-y-1">
-          <span className="font-medium text-ink">车型名称</span>
+          <span className="font-medium text-ink">{t('sp.orders.fieldVehicleModel')}</span>
           <input
             type="text"
             value={vehicleModel}
@@ -189,7 +199,7 @@ export function OrderFormModal({
           />
         </label>
         <label className="space-y-1">
-          <span className="font-medium text-ink">批次台套数</span>
+          <span className="font-medium text-ink">{t('sp.orders.fieldSetQty')}</span>
           <input
             type="number"
             min={1}
@@ -200,7 +210,7 @@ export function OrderFormModal({
           />
         </label>
         <label className="space-y-1">
-          <span className="font-medium text-ink">计划开船日 (ETD)</span>
+          <span className="font-medium text-ink">{t('sp.orders.fieldEtd')}</span>
           <input
             type="date"
             value={etdDate}

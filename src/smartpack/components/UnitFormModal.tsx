@@ -1,5 +1,6 @@
 import { Box } from 'lucide-react';
 import { useEffect, useState } from 'react';
+import { useI18n } from '../../i18n';
 import { Button } from '../../ui/common/Button';
 import { Modal } from '../../ui/common/Modal';
 import { useSmartPackStore } from '../store';
@@ -16,6 +17,7 @@ export function UnitFormModal({
   defaultOrderId?: string;
   onClose: () => void;
 }) {
+  const { t } = useI18n();
   const { createUnit } = useSmartPackStore();
 
   const [orderId, setOrderId] = useState('');
@@ -37,8 +39,8 @@ export function UnitFormModal({
     if (!open) return;
     setOrderId(defaultOrderId || orders[0]?.id || '');
     setUnitCode(`PLT-${Math.floor(100 + Math.random() * 899)}`);
-    setUnitName('KD 总成托盘');
-    setPartSummary('标准总成件 × 10');
+    setUnitName(t('sp.orders.unitDefaultName'));
+    setPartSummary(t('sp.orders.unitDefaultPartSummary'));
     setLengthMm(1200);
     setWidthMm(1000);
     setHeightMm(900);
@@ -82,11 +84,11 @@ export function UnitFormModal({
       open={open}
       onClose={onClose}
       icon={<Box />}
-      title="手工新增装柜单元（托盘/木箱）"
+      title={t('sp.orders.unitModalTitle')}
       footer={
         <>
           <Button variant="secondary" size="sm" onClick={onClose}>
-            取消
+            {t('common.cancel')}
           </Button>
           <Button
             variant="primary"
@@ -94,14 +96,14 @@ export function UnitFormModal({
             disabled={submitting || !orderId}
             onClick={() => void handleSubmit()}
           >
-            {submitting ? '保存中...' : '确认新增'}
+            {submitting ? t('sp.orders.saving') : t('sp.orders.btnConfirmAdd')}
           </Button>
         </>
       }
     >
       <div className="grid grid-cols-1 gap-3 text-xs sm:grid-cols-2">
         <label className="space-y-1 sm:col-span-2">
-          <span className="font-medium text-ink">所属 KD 订单</span>
+          <span className="font-medium text-ink">{t('sp.orders.unitFieldOrder')}</span>
           <select
             value={orderId}
             onChange={(e) => setOrderId(e.target.value)}
@@ -109,13 +111,13 @@ export function UnitFormModal({
           >
             {orders.map((o) => (
               <option key={o.id} value={o.id}>
-                {o.orderNo} ({o.brandCode === 'GAC_AION' ? '埃安' : '传祺'} · {o.vehicleModel})
+                {o.orderNo} ({t(`sp.brandShort.${o.brandCode}`)} · {o.vehicleModel})
               </option>
             ))}
           </select>
         </label>
         <label className="space-y-1">
-          <span className="font-medium text-ink">托盘编号</span>
+          <span className="font-medium text-ink">{t('sp.orders.unitFieldCode')}</span>
           <input
             type="text"
             value={unitCode}
@@ -124,7 +126,7 @@ export function UnitFormModal({
           />
         </label>
         <label className="space-y-1">
-          <span className="font-medium text-ink">托盘 / 货物名称</span>
+          <span className="font-medium text-ink">{t('sp.orders.unitFieldName')}</span>
           <input
             type="text"
             value={unitName}
@@ -133,7 +135,7 @@ export function UnitFormModal({
           />
         </label>
         <label className="space-y-1 sm:col-span-2">
-          <span className="font-medium text-ink">零件摘要说明</span>
+          <span className="font-medium text-ink">{t('sp.orders.unitFieldPartSummary')}</span>
           <input
             type="text"
             value={partSummary}
@@ -142,7 +144,7 @@ export function UnitFormModal({
           />
         </label>
         <label className="space-y-1">
-          <span className="font-medium text-ink">长 (mm)</span>
+          <span className="font-medium text-ink">{t('sp.orders.unitFieldLength')}</span>
           <input
             type="number"
             value={lengthMm}
@@ -151,7 +153,7 @@ export function UnitFormModal({
           />
         </label>
         <label className="space-y-1">
-          <span className="font-medium text-ink">宽 (mm)</span>
+          <span className="font-medium text-ink">{t('sp.orders.unitFieldWidth')}</span>
           <input
             type="number"
             value={widthMm}
@@ -160,7 +162,7 @@ export function UnitFormModal({
           />
         </label>
         <label className="space-y-1">
-          <span className="font-medium text-ink">高 (mm)</span>
+          <span className="font-medium text-ink">{t('sp.orders.unitFieldHeight')}</span>
           <input
             type="number"
             value={heightMm}
@@ -169,7 +171,7 @@ export function UnitFormModal({
           />
         </label>
         <label className="space-y-1">
-          <span className="font-medium text-ink">毛重 (kg)</span>
+          <span className="font-medium text-ink">{t('sp.orders.unitFieldGrossWeight')}</span>
           <input
             type="number"
             value={grossWeightKg}
@@ -178,22 +180,22 @@ export function UnitFormModal({
           />
         </label>
         <label className="space-y-1">
-          <span className="font-medium text-ink">承重等级</span>
+          <span className="font-medium text-ink">{t('sp.orders.unitFieldBearing')}</span>
           <select
             value={bearingLevel}
             onChange={(e) => setBearingLevel(e.target.value as BearingLevel)}
             className="h-9 w-full rounded-lg border border-line bg-card px-3 text-sm text-ink"
           >
-            <option value="A">A · 只能放底</option>
-            <option value="B">B · 可放底</option>
-            <option value="C">C · 可叠放</option>
-            <option value="D">D · 必须顶层</option>
+            <option value="A">{t('sp.orders.bearingOptionA')}</option>
+            <option value="B">{t('sp.orders.bearingOptionB')}</option>
+            <option value="C">{t('sp.orders.bearingOptionC')}</option>
+            <option value="D">{t('sp.orders.bearingOptionD')}</option>
           </select>
         </label>
         <div className="flex flex-col justify-center gap-2">
           <label className="inline-flex items-center gap-2">
             <input type="checkbox" checked={allowYaw90} onChange={(e) => setAllowYaw90(e.target.checked)} />
-            <span>允许水平旋转 90°</span>
+            <span>{t('sp.orders.unitAllowYaw90')}</span>
           </label>
           <label className="inline-flex items-center gap-2">
             <input
@@ -201,16 +203,16 @@ export function UnitFormModal({
               checked={allowSideLying}
               onChange={(e) => setAllowSideLying(e.target.checked)}
             />
-            <span>允许侧卧摆放</span>
+            <span>{t('sp.orders.unitAllowSideLying')}</span>
           </label>
           <label className="inline-flex items-center gap-2">
             <input type="checkbox" checked={isHazmat} onChange={(e) => setIsHazmat(e.target.checked)} />
-            <span>IMDG 危险品</span>
+            <span>{t('sp.orders.unitIsHazmat')}</span>
           </label>
         </div>
         {isHazmat && (
           <label className="space-y-1 sm:col-span-2">
-            <span className="font-medium text-ink">危险品类别（如 9 / 3 / 2.1）</span>
+            <span className="font-medium text-ink">{t('sp.orders.unitHazmatClass')}</span>
             <input
               type="text"
               value={hazmatClass}

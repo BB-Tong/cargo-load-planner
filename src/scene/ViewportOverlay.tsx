@@ -32,9 +32,9 @@ export function ViewportOverlay({ glRef, kdMode = false }: { glRef: RefObject<We
 
   const colorModes: { value: ColorMode; label: string; title: string }[] = kdMode
     ? [
-        { value: 'stop', label: '承重 A-D', title: '按货物承重等级 (A/B/C/D) 着色' },
-        { value: 'hazmat', label: '危规', title: '按 IMDG 危险品类别着色' },
-        { value: 'weight', label: '重量热力', title: '按单托毛重热力图着色' },
+        { value: 'stop', label: t('sp.workbench.colorBearingLabel'), title: t('sp.workbench.colorBearingTitle') },
+        { value: 'hazmat', label: t('sp.workbench.colorHazmatLabel'), title: t('sp.workbench.colorHazmatTitle') },
+        { value: 'weight', label: t('sp.workbench.colorWeightLabel'), title: t('sp.workbench.colorWeightTitle') },
       ]
     : [
         { value: 'stop', label: t('color.stop'), title: t('color.stopTitle') },

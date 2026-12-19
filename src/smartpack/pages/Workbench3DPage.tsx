@@ -20,6 +20,13 @@ import {
 import { useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { getLocale, t, useI18n, type Locale, type MessageKey } from '../../i18n';
+import {
+  localizeBraceNote,
+  localizeBraceSuggestion,
+  localizeCheckActualText,
+  localizeCheckLabel,
+  localizeCheckThresholdText,
+} from '../../i18n/smartpack';
 import { Button } from '../../ui/common/Button';
 import { Card } from '../../ui/common/Card';
 import { SegmentedControl } from '../../ui/common/fields';
@@ -216,7 +223,7 @@ export function ConstructionPrintSheet({
                 {tr('sp.print.layerNo', { layer: p.layerNo })}
               </td>
               <td className="border border-line-strong px-2 py-1.5">
-                {p.braceNote ??
+                {localizeBraceNote(p.braceNote, locale) ??
                   tr(
                     p.layerNo === 1 ? 'sp.print.noteBottomLayer' : 'sp.print.noteUpperLayer',
                   )}
@@ -231,7 +238,7 @@ export function ConstructionPrintSheet({
           <h4 className="text-xs font-semibold text-warn">{tr('sp.print.braceHeading')}</h4>
           <ul className="mt-1 list-disc space-y-1 pl-5 text-[11px] text-ink-soft">
             {braceSuggestions.map((suggestion, index) => (
-              <li key={index}>{suggestion}</li>
+              <li key={index}>{localizeBraceSuggestion(suggestion, locale)}</li>
             ))}
           </ul>
         </section>
@@ -1174,10 +1181,13 @@ export function Workbench3DPage() {
         seq: b.containerSeq,
         containerCode: b.containerCode,
         reasons: b.failures
-          .map(
-            (f) =>
-              `${t(HARD_CHECK_LABEL_KEYS[f.code] ?? 'sp.check.UNKNOWN')}(${f.actualText} / ${f.thresholdText})`,
-          )
+          .map((f) => {
+            const label =
+              locale === 'en'
+                ? localizeCheckLabel(f, locale)
+                : t(HARD_CHECK_LABEL_KEYS[f.code] ?? 'sp.check.UNKNOWN');
+            return `${label}(${localizeCheckActualText(f, locale)} / ${localizeCheckThresholdText(f, locale)})`;
+          })
           .join(listSeparator),
       }),
     ),
@@ -1697,7 +1707,12 @@ export function Workbench3DPage() {
                 : t('sp.workbench.hardFailBanner', { reasons: blockerReasons })}
             </div>
             {!hasRecommendedCandidate && (blockerReasons || noFeasibleDiagnostics[0]) && (
-              <div>{blockerReasons || noFeasibleDiagnostics[0]}</div>
+              <div>
+                {blockerReasons ||
+                  (locale === 'zh'
+                    ? noFeasibleDiagnostics[0]
+                    : t('sp.workbench.noFeasiblePlanDetail'))}
+              </div>
             )}
           </div>
         </div>
@@ -1975,13 +1990,13 @@ export function Workbench3DPage() {
               <div className="space-y-1 rounded-lg border border-line bg-card p-2.5 text-[11px]">
                 {activeCtn.checks.items.map((item) => (
                   <div key={item.code} className="flex items-center justify-between gap-2 border-b border-line/40 py-1 last:border-0">
-                    <span className="text-muted">{item.label}</span>
+                    <span className="text-muted">{localizeCheckLabel(item, locale)}</span>
                     <span
                       className={`num font-mono font-semibold ${
                         item.status === 'PASS' ? 'text-ok' : item.status === 'TOLERATE' ? 'text-warn' : 'text-bad'
                       }`}
                     >
-                      {item.actualText}
+                      {localizeCheckActualText(item, locale)}
                     </span>
                   </div>
                 ))}
@@ -1994,7 +2009,7 @@ export function Workbench3DPage() {
                 <div className="font-semibold">{t('sp.workbench.braceSuggestionsTitle')}</div>
                 <ul className="mt-1 list-disc space-y-0.5 pl-4">
                   {activeCtn.checks.braceSuggestions.map((s, i) => (
-                    <li key={i}>{s}</li>
+                    <li key={i}>{localizeBraceSuggestion(s, locale)}</li>
                   ))}
                 </ul>
               </div>

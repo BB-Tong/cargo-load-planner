@@ -5,6 +5,7 @@ import type { Id, Plan, Vehicle } from '../../domain/types';
 import { formatLength, formatPercent, formatWeight } from '../../domain/units';
 import { t, useI18n, type Locale } from '../../i18n';
 import { materialName as localizedMaterialName, tempLabel, translateAxleLabel } from '../../i18n/domain';
+import { localizeBearingStopName } from '../../i18n/smartpack';
 import { formatLoadStepPosition } from '../../i18n/sequence';
 import { axleGroups, axlePositions } from '../../physics';
 import { loadingSequence, type LoadStep } from '../../sim/sequence';
@@ -541,7 +542,8 @@ export function PlanLegend({ plan, vehicleId }: { plan: Plan; vehicleId: Id }) {
       {stops.map((s) => (
         <span key={s.id} className="flex items-center gap-1.5">
           <ColorDot color={colors.get(s.sequence) ?? '#999'} />
-          <span className="num font-semibold">{s.sequence}</span> {customers.get(s.customerId) ?? s.name}
+          <span className="num font-semibold">{s.sequence}</span>{' '}
+          {localizeBearingStopName(s.id, customers.get(s.customerId) ?? s.name, locale)}
         </span>
       ))}
       {temps.map((tc) => (

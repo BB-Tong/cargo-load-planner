@@ -2,7 +2,7 @@ import { Forklift, Redo2, RotateCw, Trash2, Undo2 } from 'lucide-react';
 import { useEffect, useMemo, useRef } from 'react';
 import { lineIdOfUnit } from '../../domain/geometry';
 import type { Plan } from '../../domain/types';
-import { t } from '../../i18n';
+import { t, useI18n } from '../../i18n';
 import { Viewport } from '../../scene/Viewport';
 import { useStore, type ViewMode } from '../../state/store';
 import { Button, IconButton } from '../../ui/common/Button';
@@ -464,6 +464,7 @@ export function SmartPackViewport({
   selectedUnitId?: string | null;
   heightClass?: string;
 }) {
+  const { t } = useI18n();
   const isReadOnly = resolveSmartPackViewportReadOnly(mode, readOnly);
   const {
     hydrated,
@@ -628,10 +629,10 @@ export function SmartPackViewport({
   }, [isReadOnly, draftMatchesPlan, plan.id, plan.destCountry, containerSpecs, orders, units, loadingRule, repackConfig, oceanRules]);
 
   const viewOptions: { value: ViewMode; label: string }[] = [
-    { value: '3d', label: '3D 视图' },
-    { value: 'side', label: '侧视图' },
-    { value: 'top', label: '俯视图' },
-    { value: 'plan', label: '2D 平面图' },
+    { value: '3d', label: t('sp.workbench.view3d') },
+    { value: 'side', label: t('sp.workbench.viewSide') },
+    { value: 'top', label: t('sp.workbench.viewTop') },
+    { value: 'plan', label: t('sp.workbench.viewPlan') },
   ];
 
   const placedSel = nativeSelection.filter((id) => Boolean(useStore.getState().plan.placements[id]));
@@ -643,7 +644,7 @@ export function SmartPackViewport({
         <div className="flex flex-wrap items-center gap-2">
           <SegmentedControl<ViewMode>
             size="sm"
-            label="视图切换"
+            label={t('sp.workbench.viewSwitchLabel')}
             value={nativeView}
             onChange={setNativeView}
             options={viewOptions}
@@ -657,16 +658,16 @@ export function SmartPackViewport({
               else startLoadSim();
             }}
           >
-            {animMode !== 'idle' ? '退出装柜仿真' : '叉车装柜仿真'}
+            {animMode !== 'idle' ? t('sp.workbench.simExit') : t('sp.workbench.simStart')}
           </Button>
         </div>
 
         {!isReadOnly && (
           <div className="flex flex-wrap items-center gap-1.5">
-            <IconButton label="撤销 (Ctrl+Z)" size="sm" variant="secondary" disabled={pastLen === 0} onClick={nativeUndo}>
+            <IconButton label={t('sp.workbench.undoButton')} size="sm" variant="secondary" disabled={pastLen === 0} onClick={nativeUndo}>
               <Undo2 className="h-3.5 w-3.5" />
             </IconButton>
-            <IconButton label="重做 (Ctrl+Y)" size="sm" variant="secondary" disabled={futureLen === 0} onClick={nativeRedo}>
+            <IconButton label={t('sp.workbench.redoButton')} size="sm" variant="secondary" disabled={futureLen === 0} onClick={nativeRedo}>
               <Redo2 className="h-3.5 w-3.5" />
             </IconButton>
             {placedSel.length > 0 && (
@@ -677,7 +678,7 @@ export function SmartPackViewport({
                   icon={<RotateCw className="h-3.5 w-3.5" />}
                   onClick={() => nativeRotate(placedSel[0])}
                 >
-                  旋转 90° (R)
+                  {t('sp.workbench.rotate90WithKey')}
                 </Button>
                 <Button
                   size="sm"
@@ -685,7 +686,7 @@ export function SmartPackViewport({
                   icon={<Trash2 className="h-3.5 w-3.5" />}
                   onClick={() => nativeUnplace(placedSel)}
                 >
-                  移至月台 (Del)
+                  {t('sp.workbench.moveToDockWithKey')}
                 </Button>
               </>
             )}
@@ -700,7 +701,7 @@ export function SmartPackViewport({
             nativeView === 'plan' ? <PlanView /> : <Viewport kdMode={kdMode} readOnly={isReadOnly} />
           ) : (
             <div className="flex h-full items-center justify-center text-xs text-muted">
-              正在同步当前方案 3D 视口…
+              {t('sp.workbench.syncingViewport')}
             </div>
           )}
         </div>

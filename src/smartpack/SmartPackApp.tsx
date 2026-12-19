@@ -119,7 +119,7 @@ export function SmartPackApp() {
           </div>
         </div>
 
-        <nav aria-label="主工作流导航" className="flex items-center gap-1 rounded-xl border border-line bg-canvas p-1">
+        <nav aria-label={t('sp.shell.mainNavAria')} className="flex items-center gap-1 rounded-xl border border-line bg-canvas p-1">
           {tabs.map((tab) => {
             const Icon = tab.icon;
             const active = activePage === tab.id;
@@ -142,7 +142,7 @@ export function SmartPackApp() {
         <div className="flex items-center gap-2 text-xs">
           {authorizedBrands.length > 1 ? (
             <select
-              aria-label="授权品牌筛选"
+              aria-label={t('sp.shell.brandFilterAria')}
               value={brandFilter}
               onChange={(e) => setBrandFilter(e.target.value as BrandCode)}
               className="hidden h-8 rounded-lg border border-line bg-card px-2 text-xs font-medium text-ink focus:border-accent focus:outline-none md:block"
@@ -172,7 +172,7 @@ export function SmartPackApp() {
             onClick={() => setLocale(locale === 'zh' ? 'en' : 'zh')}
             className="hidden h-8 rounded-lg border border-line bg-card px-2 text-xs font-medium text-ink-soft hover:bg-black/5 sm:inline-block"
           >
-            {locale === 'zh' ? 'EN' : '中文'}
+            {t('sp.shell.switchLocale')}
           </button>
 
           <button
@@ -211,10 +211,10 @@ export function SmartPackApp() {
         ) : !hydrated || !currentScopeKey || hydratedScopeKey !== currentScopeKey ? (
           hydrateError ? (
             <div className="mx-auto mt-12 max-w-md rounded-card border border-bad/30 bg-card p-6 text-center shadow-card">
-              <div className="text-sm font-semibold text-bad">当前账号数据加载失败</div>
+              <div className="text-sm font-semibold text-bad">{t('sp.shell.accountLoadFailed')}</div>
               <p className="mt-1 text-xs text-muted">{hydrateError}</p>
               <Button className="mt-4" size="sm" variant="primary" onClick={() => void hydrateAll()}>
-                重新加载
+                {t('sp.shell.reload')}
               </Button>
             </div>
           ) : (

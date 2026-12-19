@@ -3,6 +3,7 @@ import { hazmatColor, heatColor, stopColor, TEMP_COLORS } from '../domain/colors
 import type { CargoUnit, ColorMode, Id, Plan, TempClass } from '../domain/types';
 import { getLocale, t, type Locale } from '../i18n';
 import { hazmatClassName, tempLabel } from '../i18n/domain';
+import { localizeBearingStopName } from '../i18n/smartpack';
 
 /** Inputs shared by every unit colour lookup of one render. */
 export interface ColorContext {
@@ -51,7 +52,14 @@ export function legendEntries(plan: Plan, units: readonly CargoUnit[], ctx: Colo
     case 'stop':
       return [...plan.stops]
         .sort((a, b) => a.sequence - b.sequence)
-        .map((s) => ({ key: s.id, color: ctx.stopColors.get(s.id) ?? NEUTRAL_COLOR, label: `${s.sequence} · ${plan.customers.find((c) => c.id === s.customerId)?.name ?? s.name}` }));
+        .map((s) => {
+          const name = plan.customers.find((c) => c.id === s.customerId)?.name ?? s.name;
+          return {
+            key: s.id,
+            color: ctx.stopColors.get(s.id) ?? NEUTRAL_COLOR,
+            label: `${s.sequence} · ${localizeBearingStopName(s.id, name, locale)}`,
+          };
+        });
     case 'customer': {
       const rows: LegendEntry[] = plan.customers.map((c) => ({ key: c.id, color: c.color, label: c.name }));
       const custom = new Map<string, string>();

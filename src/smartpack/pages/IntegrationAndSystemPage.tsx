@@ -1,5 +1,6 @@
 import { Activity, Play, Plus, PlusCircle, ShieldCheck } from 'lucide-react';
 import { useState } from 'react';
+import { useI18n } from '../../i18n';
 import { Button } from '../../ui/common/Button';
 import { Card, CardHeader } from '../../ui/common/Card';
 import { Modal } from '../../ui/common/Modal';
@@ -8,6 +9,7 @@ import { useSmartPackStore } from '../store';
 import type { ActualLoadingRecord, ConcreteBrandCode } from '../types';
 
 export function IntegrationAndSystemPage() {
+  const { t } = useI18n();
   const { user } = useAuthStore();
   const {
     inboundLogs,
@@ -63,10 +65,8 @@ export function IntegrationAndSystemPage() {
     <div className="space-y-4">
       <Card className="flex flex-wrap items-center justify-between gap-3 p-4">
         <div>
-          <h2 className="text-sm font-semibold text-ink">接口集成日志、Mock 接入与装柜实绩复盘</h2>
-          <p className="text-xs text-muted">
-            保留标准 REST / Mock 报文接入与实绩回传记录持久化（未来可平滑挂载真实 ESB / KDMS）。
-          </p>
+          <h2 className="text-sm font-semibold text-ink">{t('sp.integration.title')}</h2>
+          <p className="text-xs text-muted">{t('sp.integration.subtitle')}</p>
         </div>
         {canWrite && (
           <div className="flex flex-wrap gap-2">
@@ -76,7 +76,7 @@ export function IntegrationAndSystemPage() {
               icon={<PlusCircle className="h-4 w-4" />}
               onClick={() => void injectMockOrder()}
             >
-              Mock 注入新 KD 订单 (10托齐套)
+              {t('sp.integration.btnMockOrder')}
             </Button>
             <Button
               variant="secondary"
@@ -84,7 +84,7 @@ export function IntegrationAndSystemPage() {
               icon={<Play className="h-4 w-4" />}
               onClick={() => void runActualRecalcMock()}
             >
-              模拟实绩重算记录
+              {t('sp.integration.btnRecalcMock')}
             </Button>
             <Button
               variant="secondary"
@@ -95,7 +95,7 @@ export function IntegrationAndSystemPage() {
                 setManualOpen(true);
               }}
             >
-              手工录入实绩
+              {t('sp.integration.btnManualActual')}
             </Button>
           </div>
         )}
@@ -103,10 +103,10 @@ export function IntegrationAndSystemPage() {
 
       <div className="grid grid-cols-1 gap-3 lg:grid-cols-2">
         <Card className="p-4">
-          <CardHeader icon={<Activity />} title="接收报文日志 (inbound_logs)" />
+          <CardHeader icon={<Activity />} title={t('sp.integration.inboundTitle')} />
           <div className="mt-3 space-y-2 text-xs">
             {inboundLogs.length === 0 ? (
-              <div className="text-muted">暂无入站报文日志</div>
+              <div className="text-muted">{t('sp.integration.inboundEmpty')}</div>
             ) : (
               inboundLogs.map((l) => (
                 <div key={l.id} className="rounded-lg border border-line bg-canvas/50 p-2.5">
@@ -127,10 +127,10 @@ export function IntegrationAndSystemPage() {
         </Card>
 
         <Card className="p-4">
-          <CardHeader icon={<Activity />} title="推 ESB 记录 (esb_outbound_logs)" />
+          <CardHeader icon={<Activity />} title={t('sp.integration.outboundTitle')} />
           <div className="mt-3 space-y-2 text-xs">
             {outboundLogs.length === 0 ? (
-              <div className="text-muted">暂无出站推送日志</div>
+              <div className="text-muted">{t('sp.integration.outboundEmpty')}</div>
             ) : (
               outboundLogs.map((l) => (
                 <div key={l.id} className="rounded-lg border border-line bg-canvas/50 p-2.5">
@@ -152,22 +152,20 @@ export function IntegrationAndSystemPage() {
       </div>
 
       <Card className="p-4">
-        <h3 className="mb-3 text-sm font-semibold text-ink">
-          装柜实绩回传与满载率同口径重算复盘 (actual_loading_records)
-        </h3>
+        <h3 className="mb-3 text-sm font-semibold text-ink">{t('sp.integration.actualTitle')}</h3>
         {actualRecords.length === 0 ? (
-          <div className="text-xs text-muted">暂无实绩复盘记录</div>
+          <div className="text-xs text-muted">{t('sp.integration.actualEmpty')}</div>
         ) : (
           <table className="w-full text-left text-xs">
             <thead className="border-b border-line bg-canvas/70 text-muted">
               <tr>
-                <th className="px-3 py-2 font-medium">虚拟柜号</th>
-                <th className="px-3 py-2 font-medium">实际箱号</th>
-                <th className="px-3 py-2 font-medium">柜型</th>
-                <th className="px-3 py-2 font-medium">计划满载率</th>
-                <th className="px-3 py-2 font-medium">实绩重算满载率</th>
-                <th className="px-3 py-2 font-medium">差异归因</th>
-                <th className="px-3 py-2 font-medium">重算时间</th>
+                <th className="px-3 py-2 font-medium">{t('sp.integration.colVirtualCtnNo')}</th>
+                <th className="px-3 py-2 font-medium">{t('sp.integration.colRealCtnNo')}</th>
+                <th className="px-3 py-2 font-medium">{t('sp.integration.colContainerType')}</th>
+                <th className="px-3 py-2 font-medium">{t('sp.integration.colPlannedLoadPct')}</th>
+                <th className="px-3 py-2 font-medium">{t('sp.integration.colActualLoadPct')}</th>
+                <th className="px-3 py-2 font-medium">{t('sp.integration.colDiffReason')}</th>
+                <th className="px-3 py-2 font-medium">{t('sp.integration.colRecalcTime')}</th>
               </tr>
             </thead>
             <tbody>
@@ -196,32 +194,35 @@ export function IntegrationAndSystemPage() {
 
       <Card className="p-4 text-xs">
         <div className="flex items-center gap-2 font-semibold text-ink">
-          <ShieldCheck className="h-4 w-4 text-ok" /> 服务端 RBAC + PostgreSQL RLS 与品牌行级隔离已启用
+          <ShieldCheck className="h-4 w-4 text-ok" /> {t('sp.integration.securityTitle')}
         </div>
         <div className="mt-2 text-ink-soft">
-          当前认证角色：<b className="font-mono text-ink">{activeRole}</b> · 当前品牌视图范围：
-          <b className="font-mono text-accent-strong">{brandFilter}</b>（所有查询与写入均由服务端独立校验登录态、角色权限与组织/品牌归属）。
+          {t('sp.integration.currentRoleLabel')}
+          <b className="font-mono text-ink">{activeRole}</b>
+          {t('sp.integration.currentBrandScopeLabel')}
+          <b className="font-mono text-accent-strong">{brandFilter}</b>
+          {t('sp.integration.securityDescSuffix')}
         </div>
       </Card>
 
       <Modal
         open={manualOpen}
         onClose={() => setManualOpen(false)}
-        title="手工录入装柜实绩复盘"
+        title={t('sp.integration.manualModalTitle')}
         footer={
           <>
             <Button variant="secondary" size="sm" onClick={() => setManualOpen(false)}>
-              取消
+              {t('common.cancel')}
             </Button>
             <Button variant="primary" size="sm" onClick={() => void handleManualSubmit()}>
-              保存记录
+              {t('sp.integration.btnSaveRecord')}
             </Button>
           </>
         }
       >
         <div className="grid grid-cols-1 gap-3 text-xs sm:grid-cols-2">
           <label className="space-y-1">
-            <span className="font-medium text-ink">品牌</span>
+            <span className="font-medium text-ink">{t('sp.integration.fieldBrand')}</span>
             <select
               value={brandCode}
               onChange={(e) => setBrandCode(e.target.value as ConcreteBrandCode)}
@@ -229,13 +230,13 @@ export function IntegrationAndSystemPage() {
             >
               {allowedBrands.map((b) => (
                 <option key={b} value={b}>
-                  {b === 'GAC_AION' ? '广汽埃安' : '广汽传祺'}
+                  {t(`sp.brand.${b}`)}
                 </option>
               ))}
             </select>
           </label>
           <label className="space-y-1">
-            <span className="font-medium text-ink">柜型</span>
+            <span className="font-medium text-ink">{t('sp.integration.colContainerType')}</span>
             <input
               type="text"
               value={containerCode}
@@ -244,7 +245,7 @@ export function IntegrationAndSystemPage() {
             />
           </label>
           <label className="space-y-1">
-            <span className="font-medium text-ink">虚拟柜号</span>
+            <span className="font-medium text-ink">{t('sp.integration.colVirtualCtnNo')}</span>
             <input
               type="text"
               value={virtualCtnNo}
@@ -254,7 +255,7 @@ export function IntegrationAndSystemPage() {
             />
           </label>
           <label className="space-y-1">
-            <span className="font-medium text-ink">实际箱号</span>
+            <span className="font-medium text-ink">{t('sp.integration.colRealCtnNo')}</span>
             <input
               type="text"
               value={realCtnNo}
@@ -264,7 +265,7 @@ export function IntegrationAndSystemPage() {
             />
           </label>
           <label className="space-y-1">
-            <span className="font-medium text-ink">计划满载率 (%)</span>
+            <span className="font-medium text-ink">{t('sp.integration.fieldPlannedLoadPct')}</span>
             <input
               type="number"
               step="0.1"
@@ -274,7 +275,7 @@ export function IntegrationAndSystemPage() {
             />
           </label>
           <label className="space-y-1">
-            <span className="font-medium text-ink">实绩满载率 (%)</span>
+            <span className="font-medium text-ink">{t('sp.integration.fieldActualLoadPct')}</span>
             <input
               type="number"
               step="0.1"
@@ -284,7 +285,7 @@ export function IntegrationAndSystemPage() {
             />
           </label>
           <label className="space-y-1">
-            <span className="font-medium text-ink">差异归因</span>
+            <span className="font-medium text-ink">{t('sp.integration.colDiffReason')}</span>
             <select
               value={diffReasonCode}
               onChange={(e) =>
@@ -292,14 +293,14 @@ export function IntegrationAndSystemPage() {
               }
               className="h-9 w-full rounded-lg border border-line bg-card px-3"
             >
-              <option value="MATCH">MATCH · 与计划一致</option>
-              <option value="SHORT_LOAD">SHORT_LOAD · 少装</option>
-              <option value="WRONG_LOAD">WRONG_LOAD · 错装</option>
-              <option value="SWAP">SWAP · 换位</option>
+              <option value="MATCH">{t('sp.integration.diffMatch')}</option>
+              <option value="SHORT_LOAD">{t('sp.integration.diffShortLoad')}</option>
+              <option value="WRONG_LOAD">{t('sp.integration.diffWrongLoad')}</option>
+              <option value="SWAP">{t('sp.integration.diffSwap')}</option>
             </select>
           </label>
           <label className="space-y-1 sm:col-span-2">
-            <span className="font-medium text-ink">差异说明</span>
+            <span className="font-medium text-ink">{t('sp.integration.fieldDiffNote')}</span>
             <input
               type="text"
               value={diffNote}

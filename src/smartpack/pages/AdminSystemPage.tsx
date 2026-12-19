@@ -30,7 +30,8 @@ const ROLE_OPTIONS: AppRoleCode[] = ['BIZ_ADMIN', 'LOAD_PLANNER', 'PACK_ENG', 'O
 const BRAND_OPTIONS: ConcreteBrandCode[] = ['GAC_AION', 'GAC_TRUMPCHI'];
 
 export function AdminSystemPage() {
-  const { t } = useI18n();
+  const { t, locale } = useI18n();
+  const brandSeparator = locale === 'zh' ? '、' : ', ';
   const { user: currentUser } = useAuthStore();
   const { showToast } = useSmartPackStore();
 
@@ -89,7 +90,7 @@ export function AdminSystemPage() {
       });
       setAuditLogs(logRes.logs);
     } catch (err) {
-      showToast(err instanceof ApiError ? err.message : '加载管理后台数据失败', 'err');
+      showToast(err instanceof ApiError ? err.message : t('sp.toast.adminLoadFailed'), 'err');
     } finally {
       setLoading(false);
     }
@@ -121,14 +122,14 @@ export function AdminSystemPage() {
         role: newRole,
         allowedBrands: newBrands,
       });
-      showToast(`已创建账号 ${newUsername.trim()}`, 'ok');
+      showToast(t('sp.toast.adminCreateUserOk', { username: newUsername.trim() }), 'ok');
       setCreateOpen(false);
       setNewUsername('');
       setNewDisplayName('');
       setNewPassword('');
       await loadAll();
     } catch (err) {
-      showToast(err instanceof ApiError ? err.message : '创建账号失败', 'err');
+      showToast(err instanceof ApiError ? err.message : t('sp.toast.adminCreateUserFailed'), 'err');
     }
   };
 
@@ -150,11 +151,11 @@ export function AdminSystemPage() {
         status: editStatus,
         expectedVersion: editTarget.version,
       });
-      showToast(`已更新账号 ${editTarget.username}`, 'ok');
+      showToast(t('sp.toast.adminUpdateUserOk', { username: editTarget.username }), 'ok');
       setEditTarget(null);
       await loadAll();
     } catch (err) {
-      showToast(err instanceof ApiError ? err.message : '更新账号失败', 'err');
+      showToast(err instanceof ApiError ? err.message : t('sp.toast.adminUpdateUserFailed'), 'err');
       if (err instanceof ApiError && err.status === 409) {
         await loadAll();
       }
@@ -165,12 +166,12 @@ export function AdminSystemPage() {
     if (!resetTarget) return;
     try {
       await adminApi.resetPassword(resetTarget.id, resetPassword);
-      showToast(`已重置 ${resetTarget.username} 密码（下次登录需修改）`, 'ok');
+      showToast(t('sp.toast.adminResetPasswordOk', { username: resetTarget.username }), 'ok');
       setResetTarget(null);
       setResetPassword('');
       await loadAll();
     } catch (err) {
-      showToast(err instanceof ApiError ? err.message : '重置密码失败', 'err');
+      showToast(err instanceof ApiError ? err.message : t('sp.toast.adminResetPasswordFailed'), 'err');
     }
   };
 
@@ -183,10 +184,10 @@ export function AdminSystemPage() {
       });
       setThresholds(res.thresholds);
       setBounds(res.bounds);
-      showToast('系统运行阈值已保存并即时生效', 'ok');
+      showToast(t('sp.toast.adminSaveThresholdsOk'), 'ok');
       await loadAll();
     } catch (err) {
-      showToast(err instanceof ApiError ? err.message : '保存系统阈值失败', 'err');
+      showToast(err instanceof ApiError ? err.message : t('sp.toast.adminSaveThresholdsFailed'), 'err');
       if (err instanceof ApiError && err.status === 409) {
         await loadAll();
       }
@@ -197,12 +198,16 @@ export function AdminSystemPage() {
     try {
       const res = await adminApi.seedDemo();
       showToast(
-        `演示数据加载完成：新增订单 ${res.summary.insertedOrders}、托盘 ${res.summary.insertedUnits}、方案 ${res.summary.insertedPlans}`,
+        t('sp.toast.adminSeedDemoOk', {
+          orders: res.summary.insertedOrders,
+          units: res.summary.insertedUnits,
+          plans: res.summary.insertedPlans,
+        }),
         'ok',
       );
       await loadAll();
     } catch (err) {
-      showToast(err instanceof ApiError ? err.message : '加载演示数据失败', 'err');
+      showToast(err instanceof ApiError ? err.message : t('sp.toast.adminSeedDemoFailed'), 'err');
     }
   };
 
@@ -212,10 +217,8 @@ export function AdminSystemPage() {
         <div className="flex items-center gap-2.5">
           <Shield className="h-5 w-5 text-accent-strong" />
           <div>
-            <h2 className="text-sm font-semibold text-ink">系统管理、账号权限与运行阈值</h2>
-            <p className="text-xs text-muted">
-              当前组织级隔离已启用（PostgreSQL RLS + 品牌行级隔离），仅业务管理员可操作。
-            </p>
+            <h2 className="text-sm font-semibold text-ink">{t('sp.admin.title')}</h2>
+            <p className="text-xs text-muted">{t('sp.admin.subtitle')}</p>
           </div>
         </div>
         <div className="flex flex-wrap items-center gap-2">
@@ -234,7 +237,7 @@ export function AdminSystemPage() {
             icon={<RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />}
             onClick={() => void loadAll()}
           >
-            刷新
+            {t('sp.admin.refresh')}
           </Button>
         </div>
       </Card>
@@ -244,7 +247,7 @@ export function AdminSystemPage() {
           <div className="mb-3 flex items-center justify-between">
             <div className="flex items-center gap-2 text-sm font-semibold text-ink">
               <Users className="h-4 w-4 text-accent-strong" />
-              <span>账号与授权品牌列表（{users.length}）</span>
+              <span>{t('sp.admin.usersTitle', { count: users.length })}</span>
             </div>
             <Button
               size="sm"
@@ -260,13 +263,13 @@ export function AdminSystemPage() {
             <table className="w-full text-left text-xs">
               <thead className="border-b border-line bg-canvas/70 text-muted">
                 <tr>
-                  <th className="px-3 py-2 font-medium">账号</th>
-                  <th className="px-3 py-2 font-medium">显示名称</th>
-                  <th className="px-3 py-2 font-medium">角色</th>
-                  <th className="px-3 py-2 font-medium">授权品牌</th>
-                  <th className="px-3 py-2 font-medium">状态</th>
-                  <th className="px-3 py-2 font-medium">版本</th>
-                  <th className="px-3 py-2 font-medium text-right">操作</th>
+                  <th className="px-3 py-2 font-medium">{t('sp.admin.colUsername')}</th>
+                  <th className="px-3 py-2 font-medium">{t('sp.admin.colDisplayName')}</th>
+                  <th className="px-3 py-2 font-medium">{t('sp.admin.colRole')}</th>
+                  <th className="px-3 py-2 font-medium">{t('sp.admin.colBrands')}</th>
+                  <th className="px-3 py-2 font-medium">{t('sp.admin.colStatus')}</th>
+                  <th className="px-3 py-2 font-medium">{t('sp.admin.colVersion')}</th>
+                  <th className="px-3 py-2 text-right font-medium">{t('sp.admin.colActions')}</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-line">
@@ -280,7 +283,7 @@ export function AdminSystemPage() {
                       </span>
                     </td>
                     <td className="px-3 py-2 text-ink-soft">
-                      {u.allowedBrands.map((b) => t(`sp.brand.${b}`)).join('、')}
+                      {u.allowedBrands.map((b) => t(`sp.brand.${b}`)).join(brandSeparator)}
                     </td>
                     <td className="px-3 py-2">
                       <span
@@ -288,14 +291,16 @@ export function AdminSystemPage() {
                           u.status === 'ACTIVE' ? 'bg-ok-soft text-ok' : 'bg-bad-soft text-bad'
                         }`}
                       >
-                        {u.status === 'ACTIVE' ? '启用' : '已禁用'}
+                        {u.status === 'ACTIVE'
+                          ? t('sp.admin.userStatusActive')
+                          : t('sp.admin.userStatusDisabled')}
                       </span>
                     </td>
                     <td className="num px-3 py-2 font-mono text-muted">v{u.version}</td>
                     <td className="px-3 py-2 text-right">
                       <div className="inline-flex gap-1.5">
                         <Button size="sm" variant="secondary" onClick={() => openEditUser(u)}>
-                          编辑
+                          {t('sp.admin.edit')}
                         </Button>
                         <Button
                           size="sm"
@@ -306,7 +311,7 @@ export function AdminSystemPage() {
                             setResetPassword('');
                           }}
                         >
-                          重置密码
+                          {t('sp.admin.resetPassword')}
                         </Button>
                       </div>
                     </td>
@@ -324,11 +329,11 @@ export function AdminSystemPage() {
             <div className="mb-3 flex items-center justify-between">
               <div className="flex items-center gap-2 text-sm font-semibold text-ink">
                 <Sliders className="h-4 w-4 text-accent-strong" />
-                <span>后台自定义运行阈值（服务端动态生效）</span>
+                <span>{t('sp.admin.thresholdsTitle')}</span>
               </div>
               {thresholds && (
                 <span className="num font-mono text-[11px] text-muted">
-                  当前乐观锁版本：v{thresholds.version}
+                  {t('sp.admin.thresholdsVersion', { version: thresholds.version })}
                 </span>
               )}
             </div>
@@ -336,8 +341,10 @@ export function AdminSystemPage() {
             <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
               <label className="space-y-1 text-xs">
                 <span className="font-medium text-ink">
-                  单批算柜最大托盘数（范围 {bounds?.maxPalletsPerSolve.min ?? 10} ~{' '}
-                  {bounds?.maxPalletsPerSolve.max ?? 1000}）
+                  {t('sp.admin.thresholdMaxPallets', {
+                    min: bounds?.maxPalletsPerSolve.min ?? 10,
+                    max: bounds?.maxPalletsPerSolve.max ?? 1000,
+                  })}
                 </span>
                 <input
                   type="number"
@@ -351,8 +358,10 @@ export function AdminSystemPage() {
 
               <label className="space-y-1 text-xs">
                 <span className="font-medium text-ink">
-                  单次算柜超时秒数（范围 {bounds?.solveTimeoutSec.min ?? 5} ~{' '}
-                  {bounds?.solveTimeoutSec.max ?? 120} s）
+                  {t('sp.admin.thresholdSolveTimeout', {
+                    min: bounds?.solveTimeoutSec.min ?? 5,
+                    max: bounds?.solveTimeoutSec.max ?? 120,
+                  })}
                 </span>
                 <input
                   type="number"
@@ -366,8 +375,10 @@ export function AdminSystemPage() {
 
               <label className="space-y-1 text-xs">
                 <span className="font-medium text-ink">
-                  CSV 单文件大小上限（范围 {bounds?.maxCsvFileMb.min ?? 1} ~{' '}
-                  {bounds?.maxCsvFileMb.max ?? 20} MB）
+                  {t('sp.admin.thresholdMaxCsvFileMb', {
+                    min: bounds?.maxCsvFileMb.min ?? 1,
+                    max: bounds?.maxCsvFileMb.max ?? 20,
+                  })}
                 </span>
                 <input
                   type="number"
@@ -381,8 +392,10 @@ export function AdminSystemPage() {
 
               <label className="space-y-1 text-xs">
                 <span className="font-medium text-ink">
-                  CSV 单次最大导入行数（范围 {bounds?.maxCsvRows.min ?? 10} ~{' '}
-                  {bounds?.maxCsvRows.max ?? 5000} 行）
+                  {t('sp.admin.thresholdMaxCsvRows', {
+                    min: bounds?.maxCsvRows.min ?? 10,
+                    max: bounds?.maxCsvRows.max ?? 5000,
+                  })}
                 </span>
                 <input
                   type="number"
@@ -396,8 +409,10 @@ export function AdminSystemPage() {
 
               <label className="space-y-1 text-xs">
                 <span className="font-medium text-ink">
-                  单方案历史版本保留上限（范围 {bounds?.maxPlanVersions.min ?? 1} ~{' '}
-                  {bounds?.maxPlanVersions.max ?? 100} 版）
+                  {t('sp.admin.thresholdMaxPlanVersions', {
+                    min: bounds?.maxPlanVersions.min ?? 1,
+                    max: bounds?.maxPlanVersions.max ?? 100,
+                  })}
                 </span>
                 <input
                   type="number"
@@ -421,11 +436,9 @@ export function AdminSystemPage() {
             <div className="space-y-2">
               <div className="flex items-center gap-2 text-sm font-semibold text-ink">
                 <DatabaseZap className="h-4 w-4 text-accent-strong" />
-                <span>空库演示数据初始化</span>
+                <span>{t('sp.admin.seedDemoTitle')}</span>
               </div>
-              <p className="text-xs leading-relaxed text-muted">
-                全新部署后数据库订单默认为空。点击下方按钮可幂等灌入 4 笔脱敏 KD 演示订单、3D 候选方案与复盘样例（不会重复覆盖已有订单）。
-              </p>
+              <p className="text-xs leading-relaxed text-muted">{t('sp.admin.seedDemoDesc')}</p>
             </div>
             <Button
               className="mt-4 w-full justify-center"
@@ -444,17 +457,17 @@ export function AdminSystemPage() {
         <Card className="p-4">
           <div className="mb-3 flex items-center gap-2 text-sm font-semibold text-ink">
             <History className="h-4 w-4 text-accent-strong" />
-            <span>关键操作审计日志（最近 {auditLogs.length} 条）</span>
+            <span>{t('sp.admin.auditTitle', { count: auditLogs.length })}</span>
           </div>
           <div className="overflow-x-auto">
             <table className="w-full text-left text-xs">
               <thead className="border-b border-line bg-canvas/70 text-muted">
                 <tr>
-                  <th className="px-3 py-2 font-medium">时间</th>
-                  <th className="px-3 py-2 font-medium">操作人</th>
-                  <th className="px-3 py-2 font-medium">动作</th>
-                  <th className="px-3 py-2 font-medium">资源</th>
-                  <th className="px-3 py-2 font-medium">摘要</th>
+                  <th className="px-3 py-2 font-medium">{t('sp.admin.colTime')}</th>
+                  <th className="px-3 py-2 font-medium">{t('sp.admin.colActor')}</th>
+                  <th className="px-3 py-2 font-medium">{t('sp.admin.colAction')}</th>
+                  <th className="px-3 py-2 font-medium">{t('sp.admin.colResource')}</th>
+                  <th className="px-3 py-2 font-medium">{t('sp.admin.colSummary')}</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-line">
@@ -486,17 +499,17 @@ export function AdminSystemPage() {
         footer={
           <>
             <Button variant="secondary" size="sm" onClick={() => setCreateOpen(false)}>
-              取消
+              {t('common.cancel')}
             </Button>
             <Button variant="primary" size="sm" onClick={() => void handleCreateUser()}>
-              确认创建
+              {t('sp.admin.confirmCreate')}
             </Button>
           </>
         }
       >
         <div className="space-y-3 text-xs">
           <label className="block space-y-1">
-            <span className="font-medium text-ink">账号（唯一）</span>
+            <span className="font-medium text-ink">{t('sp.admin.fieldUsername')}</span>
             <input
               type="text"
               value={newUsername}
@@ -506,17 +519,17 @@ export function AdminSystemPage() {
             />
           </label>
           <label className="block space-y-1">
-            <span className="font-medium text-ink">显示名称</span>
+            <span className="font-medium text-ink">{t('sp.admin.fieldDisplayName')}</span>
             <input
               type="text"
               value={newDisplayName}
               onChange={(e) => setNewDisplayName(e.target.value)}
-              placeholder="埃安计划员"
+              placeholder={t('sp.admin.placeholderDisplayName')}
               className="h-9 w-full rounded-lg border border-line bg-card px-3 text-sm text-ink focus:border-accent focus:outline-none"
             />
           </label>
           <label className="block space-y-1">
-            <span className="font-medium text-ink">初始密码（至少 8 位）</span>
+            <span className="font-medium text-ink">{t('sp.admin.fieldInitialPassword')}</span>
             <input
               type="password"
               value={newPassword}
@@ -526,7 +539,7 @@ export function AdminSystemPage() {
             />
           </label>
           <label className="block space-y-1">
-            <span className="font-medium text-ink">角色</span>
+            <span className="font-medium text-ink">{t('sp.admin.fieldRole')}</span>
             <select
               value={newRole}
               onChange={(e) => setNewRole(e.target.value as AppRoleCode)}
@@ -540,7 +553,7 @@ export function AdminSystemPage() {
             </select>
           </label>
           <div className="space-y-1">
-            <span className="font-medium text-ink">授权可访问品牌</span>
+            <span className="font-medium text-ink">{t('sp.admin.fieldAllowedBrands')}</span>
             <div className="flex gap-3 pt-1">
               {BRAND_OPTIONS.map((b) => (
                 <label key={b} className="inline-flex items-center gap-1.5">
@@ -561,21 +574,21 @@ export function AdminSystemPage() {
       <Modal
         open={Boolean(editTarget)}
         onClose={() => setEditTarget(null)}
-        title={`编辑账号：${editTarget?.username ?? ''}`}
+        title={t('sp.admin.editUserTitle', { username: editTarget?.username ?? '' })}
         footer={
           <>
             <Button variant="secondary" size="sm" onClick={() => setEditTarget(null)}>
-              取消
+              {t('common.cancel')}
             </Button>
             <Button variant="primary" size="sm" onClick={() => void handleSaveEditUser()}>
-              保存变更
+              {t('sp.admin.saveChanges')}
             </Button>
           </>
         }
       >
         <div className="space-y-3 text-xs">
           <label className="block space-y-1">
-            <span className="font-medium text-ink">显示名称</span>
+            <span className="font-medium text-ink">{t('sp.admin.fieldDisplayName')}</span>
             <input
               type="text"
               value={editDisplayName}
@@ -584,7 +597,7 @@ export function AdminSystemPage() {
             />
           </label>
           <label className="block space-y-1">
-            <span className="font-medium text-ink">角色</span>
+            <span className="font-medium text-ink">{t('sp.admin.fieldRole')}</span>
             <select
               value={editRole}
               disabled={editTarget?.id === currentUser?.userId}
@@ -599,19 +612,19 @@ export function AdminSystemPage() {
             </select>
           </label>
           <label className="block space-y-1">
-            <span className="font-medium text-ink">账号状态</span>
+            <span className="font-medium text-ink">{t('sp.admin.fieldAccountStatus')}</span>
             <select
               value={editStatus}
               disabled={editTarget?.id === currentUser?.userId}
               onChange={(e) => setEditStatus(e.target.value as 'ACTIVE' | 'DISABLED')}
               className="h-9 w-full rounded-lg border border-line bg-card px-3 text-sm text-ink focus:border-accent focus:outline-none disabled:opacity-60"
             >
-              <option value="ACTIVE">启用（ACTIVE）</option>
-              <option value="DISABLED">禁用（DISABLED）</option>
+              <option value="ACTIVE">{t('sp.admin.statusActiveOption')}</option>
+              <option value="DISABLED">{t('sp.admin.statusDisabledOption')}</option>
             </select>
           </label>
           <div className="space-y-1">
-            <span className="font-medium text-ink">授权可访问品牌</span>
+            <span className="font-medium text-ink">{t('sp.admin.fieldAllowedBrands')}</span>
             <div className="flex gap-3 pt-1">
               {BRAND_OPTIONS.map((b) => (
                 <label key={b} className="inline-flex items-center gap-1.5">
@@ -632,23 +645,23 @@ export function AdminSystemPage() {
       <Modal
         open={Boolean(resetTarget)}
         onClose={() => setResetTarget(null)}
-        title={`重置密码：${resetTarget?.username ?? ''}`}
+        title={t('sp.admin.resetPasswordTitle', { username: resetTarget?.username ?? '' })}
         icon={<KeyRound />}
         footer={
           <>
             <Button variant="secondary" size="sm" onClick={() => setResetTarget(null)}>
-              取消
+              {t('common.cancel')}
             </Button>
             <Button variant="primary" size="sm" onClick={() => void handleResetPassword()}>
-              确认重置
+              {t('sp.admin.confirmReset')}
             </Button>
           </>
         }
       >
         <div className="space-y-3 text-xs">
-          <p className="text-muted">重置后该账号将被立即强制下线，且下次登录必须修改密码。</p>
+          <p className="text-muted">{t('sp.admin.resetPasswordHint')}</p>
           <label className="block space-y-1">
-            <span className="font-medium text-ink">新临时密码（至少 8 位）</span>
+            <span className="font-medium text-ink">{t('sp.admin.fieldTempPassword')}</span>
             <input
               type="password"
               value={resetPassword}
