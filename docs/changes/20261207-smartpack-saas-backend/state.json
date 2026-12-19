@@ -563,10 +563,17 @@
       "status": "done",
       "commit": null,
       "lastError": null
+    },
+    {
+      "id": "F6-D2-D3",
+      "milestone": "F-6-MERGE",
+      "status": "done",
+      "commit": null,
+      "lastError": null
     }
   ],
   "blockedReason": null,
-  "updatedAt": "2026-12-19T11:33:00+08:00",
+  "updatedAt": "2026-12-19T11:52:00+08:00",
   "mergeAcceptance": {
     "record": "docs/changes/20261207-smartpack-saas-backend/merge-acceptance.md",
     "executedAt": "2026-12-19T11:10:00+08:00",

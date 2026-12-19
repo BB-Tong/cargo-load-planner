@@ -819,20 +819,26 @@ export const useSmartPackStore = create<SmartPackState>((set, get) => {
         strategy,
       });
       if (!isSameSessionContext(ctx)) return { ok: false };
-      const recommended = res.plans.find((p) => p.isRecommended) ?? res.plans[0];
+      const recommended = res.plans.find((p) => p.isRecommended);
+      // F6 D-3: only an isRecommended candidate may be announced as recommended. When every
+      // candidate is infeasible, open the first one for inspection and report the honest
+      // no-feasible outcome instead of falling back to plans[0] as a recommendation.
+      const displayPlan = recommended ?? res.plans[0];
       await get().hydrateAll();
       if (!isSameSessionContext(ctx)) return { ok: false };
-      if (recommended) {
+      if (displayPlan) {
         set({
           activeTaskNo: res.taskNo,
-          activePlanId: recommended.id,
-          editorDraft: buildDraftForPlan(recommended),
+          activePlanId: displayPlan.id,
+          editorDraft: buildDraftForPlan(displayPlan),
           lastPrecheckIssues: [],
           activePage: 'workbench',
         });
         get().showToast(
-          t('sp.toast.solveComplete', { count: res.plans.length, planNo: recommended.planNo }),
-          'ok',
+          recommended
+            ? t('sp.toast.solveComplete', { count: res.plans.length, planNo: recommended.planNo })
+            : t('sp.toast.solveCompleteNoFeasible', { count: res.plans.length }),
+          recommended ? 'ok' : 'warn',
         );
       }
       return { ok: true, taskNo: res.taskNo };

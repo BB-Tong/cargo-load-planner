@@ -2052,10 +2052,10 @@ describe('support-aware construction sequencing (R3-P0-5b)', () => {
       ).toBe(true);
     }
 
-    // Mixed outcome: MIN_TEU tail-downgrades to a 20GP whose floor limit fails, while the two
-    // 40HQ candidates stay feasible; only a feasible candidate may be recommended.
+    // Mixed outcome: MIN_TEU picks its preferred 40GP whose lowered floor limit fails, while the
+    // two 40HQ candidates stay feasible; only a feasible candidate may be recommended.
     const c40 = SEED_CONTAINERS.find((c) => c.code === '40HQ')!;
-    const lowFloor20 = { ...c20, unitLengthLoadKgPerM: 3000 };
+    const lowFloor40 = { ...SEED_CONTAINERS.find((c) => c.code === '40GP')!, unitLengthLoadKgPerM: 1500 };
     const orderMixed = makeOrder('ord-floor-mixed');
     const unitsMixed = [
       makeUnit('u-mix-1', orderMixed, { grossWeightKg: 1600 }),
@@ -2065,7 +2065,7 @@ describe('support-aware construction sequencing (R3-P0-5b)', () => {
       taskNo: 'TSK-FLOOR-MIXED',
       orders: [orderMixed],
       units: unitsMixed,
-      containers: [c40, lowFloor20],
+      containers: [c40, lowFloor40],
       strategy: { ...DEFAULT_STRATEGY, allowTailDowngrade: false },
       rule: SEED_LOADING_RULE,
       repack: SEED_REPACK_CONFIG,
@@ -2074,7 +2074,7 @@ describe('support-aware construction sequencing (R3-P0-5b)', () => {
     expect(mixedPlans).toHaveLength(3);
     for (const plan of mixedPlans) expect(plan.unplacedCount).toBe(0);
     const minTeuPlan = mixedPlans.find((p) => p.strategyCode === 'MIN_TEU')!;
-    expect(minTeuPlan.containers.every((ctn) => ctn.containerCode === '20GP')).toBe(true);
+    expect(minTeuPlan.containers.every((ctn) => ctn.containerCode === '40GP')).toBe(true);
     expect(
       minTeuPlan.containers.flatMap((ctn) => getHardConstraintFailures(ctn.checks).map((i) => i.code)),
     ).toContain('FLOOR_LOAD');
@@ -2095,6 +2095,149 @@ describe('support-aware construction sequencing (R3-P0-5b)', () => {
       ),
     ).toHaveLength(0);
     expect(recommended[0].ruleHits.some((h) => h.stepNo === 10 && h.result === 'OK')).toBe(true);
+  });
+});
+
+describe('strategy container mode and tail downgrade (F6 D-2/D-3)', () => {
+  const makeOrder = (id: string): KdOrder => ({
+    id,
+    orderNo: id,
+    orderBatchNo: `OB-${id}`,
+    prodBatchNo: `PB-${id}`,
+    shipBatchNo: `SB-${id}`,
+    brandCode: 'GAC_AION',
+    kdMode: 'SKD',
+    destCountry: 'TH',
+    destCountryName: '泰国',
+    shippingLine: '东南亚线',
+    vehicleModel: 'AION Y Plus',
+    setQty: 12,
+    etdDate: '2026-12-30',
+    planStatus: 'UNPLANNED',
+    version: 1,
+  });
+
+  const makeUnit = (order: KdOrder, index: number, grossWeightKg: number): LoadingUnit => ({
+    id: `u-${index}`,
+    orderId: order.id,
+    orderNo: order.orderNo,
+    unitCode: `PLT-${index}`,
+    unitName: `Pallet ${index}`,
+    partSummary: `Part ${index}`,
+    lengthMm: 1150 + (index % 3) * 50,
+    widthMm: 1000,
+    heightMm: 950,
+    grossWeightKg,
+    bearingLevel: index % 2 === 0 ? 'B' : 'C',
+    bearingSource: 'MANUAL',
+    allowYaw90: true,
+    allowSideLying: false,
+    loadPriority: 1,
+    isHazmat: false,
+    isIrregular: false,
+    planStatus: 'UNPLANNED',
+    version: 1,
+  });
+
+  const solve = (
+    order: KdOrder,
+    units: LoadingUnit[],
+    strategy: typeof DEFAULT_STRATEGY,
+    taskNo: string,
+  ) =>
+    solveBatch3Candidates({
+      taskNo,
+      orders: [order],
+      units,
+      containers: SEED_CONTAINERS,
+      strategy,
+      rule: SEED_LOADING_RULE,
+      repack: SEED_REPACK_CONFIG,
+      destRules: SEED_OCEAN_RULES,
+    });
+
+  // 12 dense pallets (~700-820 kg each) matching the F6-CSV-001 acceptance input.
+  const denseUnits = (order: KdOrder) =>
+    Array.from({ length: 12 }, (_, i) => makeUnit(order, i + 1, 700 + ((i + 1) % 4) * 40));
+
+  it('SINGLE containerMode restricts every candidate to 40HQ and never tail-downgrades', () => {
+    const order = makeOrder('ord-single-40hq');
+    const plans = solve(order, denseUnits(order), { ...DEFAULT_STRATEGY, containerMode: 'SINGLE' }, 'TSK-SINGLE');
+
+    expect(plans).toHaveLength(3);
+    for (const plan of plans) {
+      expect(plan.unplacedCount).toBe(0);
+      expect(plan.containers.length).toBeGreaterThan(0);
+      expect(plan.containers.every((ctn) => ctn.containerCode === '40HQ')).toBe(true);
+      expect(plan.containers.flatMap((ctn) => getHardConstraintFailures(ctn.checks))).toHaveLength(0);
+      expect(plan.ruleHits.some((h) => h.ruleName === '尾柜降柜型')).toBe(false);
+    }
+    expect(plans.filter((p) => p.isRecommended)).toHaveLength(1);
+  });
+
+  it('allowTailDowngrade=false stops every candidate (including MIN_TEU) from downgrading its container type', () => {
+    const order = makeOrder('ord-tail-toggle');
+    // 14 x 2000 kg exceeds a 40HQ payload, so the 14th pallet is a genuine tail container.
+    const units = Array.from({ length: 14 }, (_, i) => makeUnit(order, i + 1, 2000));
+
+    const tailAllowed = solve(order, units, DEFAULT_STRATEGY, 'TSK-TAIL-ON');
+    expect(tailAllowed).toHaveLength(3);
+    for (const plan of tailAllowed) {
+      expect(plan.containers.at(-1)?.containerCode).toBe('20GP');
+    }
+    // MIN_TEU previously hard-coded tailDowngrade: true and ignored the strategy switch.
+    const minTeuAllowed = tailAllowed.find((p) => p.strategyCode === 'MIN_TEU')!;
+    expect(minTeuAllowed.containers.some((ctn) => ctn.containerCode === '20GP')).toBe(true);
+
+    const tailLocked = solve(
+      order,
+      units,
+      { ...DEFAULT_STRATEGY, allowTailDowngrade: false },
+      'TSK-TAIL-OFF',
+    );
+    for (const plan of tailLocked) {
+      const codes = plan.containers.map((ctn) => ctn.containerCode);
+      expect(new Set(codes).size).toBe(1);
+      expect(codes).not.toContain('20GP');
+      expect(codes.every((code) => code === (plan.strategyCode === 'MIN_TEU' ? '40GP' : '40HQ'))).toBe(true);
+      expect(plan.ruleHits.some((h) => h.ruleName === '尾柜降柜型')).toBe(false);
+    }
+  });
+
+  it('default MIXED strategy with tail downgrade yields a feasible recommended candidate for the dense 12-pallet order', () => {
+    const order = makeOrder('ord-dense-default');
+    const plans = solve(order, denseUnits(order), DEFAULT_STRATEGY, 'TSK-DENSE-DEFAULT');
+
+    expect(plans).toHaveLength(3);
+    for (const plan of plans) {
+      expect(plan.unplacedCount).toBe(0);
+      expect(plan.containers.flatMap((ctn) => getHardConstraintFailures(ctn.checks))).toHaveLength(0);
+      // An infeasible 20GP trial (FLOOR_LOAD) must fall back to the main container type.
+      expect(plan.containers.some((ctn) => ctn.containerCode === '20GP')).toBe(false);
+      expect(plan.containers.every((ctn) => ctn.checks.floorPeakKgPerM <= 4500)).toBe(true);
+    }
+    const recommended = plans.filter((p) => p.isRecommended);
+    expect(recommended).toHaveLength(1);
+    expect(
+      recommended[0].containers.flatMap((ctn) => getHardConstraintFailures(ctn.checks)),
+    ).toHaveLength(0);
+    expect(recommended[0].ruleHits.some((h) => h.action.includes('无可行方案'))).toBe(false);
+  });
+
+  it('leaves every candidate unrecommended when the default strategy cannot satisfy hard constraints', () => {
+    const order = makeOrder('ord-dense-infeasible');
+    // A single 4800 kg pallet exceeds the 4500 kg/m floor limit on any container footprint.
+    const heavyUnit: LoadingUnit = { ...makeUnit(order, 1, 4800), lengthMm: 1000, widthMm: 1000, heightMm: 1000 };
+    const plans = solve(order, [heavyUnit], DEFAULT_STRATEGY, 'TSK-DEFAULT-ALL-FAIL');
+
+    expect(plans).toHaveLength(3);
+    for (const plan of plans) {
+      expect(plan.isRecommended).toBe(false);
+      expect(
+        plan.containers.flatMap((ctn) => getHardConstraintFailures(ctn.checks).map((i) => i.code)),
+      ).toContain('FLOOR_LOAD');
+      expect(plan.ruleHits.some((h) => h.action.includes('无可行方案'))).toBe(true);
+    }
   });
 });
 

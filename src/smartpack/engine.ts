@@ -2382,10 +2382,23 @@ export function solveBatch3Candidates(params: {
     return r ? r.allowCoLoad : true;
   };
 
-  const availContainers =
+  // Container mode (F6 D-2): `strategy.containerMode` now participates in candidate container
+  // selection. SINGLE locks every candidate to one container type (40HQ when available, else the
+  // largest allowed type) and never tail-downgrades; SPECIFIED/MIXED/AUTO honour allowedContainerCodes.
+  const allowedContainers =
     strategy.allowedContainerCodes.length > 0
       ? containers.filter((c) => strategy.allowedContainerCodes.includes(c.code))
       : containers;
+  const singleMode = strategy.containerMode === 'SINGLE';
+  const singlePool = allowedContainers.length > 0 ? allowedContainers : containers;
+  const singleContainer =
+    singlePool.find((c) => c.code === '40HQ') ??
+    [...singlePool].sort((a, b) => b.volumeM3 - a.volumeM3)[0];
+  const availContainers = singleMode
+    ? singleContainer
+      ? [singleContainer]
+      : []
+    : allowedContainers;
 
   const findContainer = (code: string) =>
     availContainers.find((c) => c.code === code) ?? availContainers[0] ?? containers[0];
@@ -2435,17 +2448,25 @@ export function solveBatch3Candidates(params: {
       const remVol = remaining.reduce((s, u) => s + (u.lengthMm * u.widthMm * u.heightMm) / 1e9, 0);
       const remKg = remaining.reduce((s, u) => s + u.grossWeightKg, 0);
       const c20 = availContainers.find((c) => c.code === '20GP');
-      let chosenCtn = findContainer(preferOrder[0]);
+      let chosenCtn = mainCtn;
+      let tailDowngradedFrom: ContainerTypeSpec | null = null;
       if (
         opts.tailDowngrade &&
         c20 &&
+        c20.code !== chosenCtn.code &&
         remVol <= c20.volumeM3 * 0.92 &&
         remKg <= c20.maxPayloadKg &&
         remaining.every((u) => u.lengthMm <= c20.innerLengthMm && u.widthMm <= c20.doorWidthMm && u.heightMm <= c20.doorHeightMm)
       ) {
         chosenCtn = c20;
-        addTrace(3, null, '尾柜降柜型', `剩余货物 ${remVol.toFixed(1)}m³ / ${Math.round(remKg)}kg 降型为 20GP`, 'TRIGGERED', seq);
-      } else if (preferOrder[1] && seq > 1 && chosenCtn.code !== preferOrder[1] && remVol < chosenCtn.volumeM3 * 0.72) {
+        tailDowngradedFrom = mainCtn;
+      } else if (
+        opts.tailDowngrade &&
+        preferOrder[1] &&
+        seq > 1 &&
+        chosenCtn.code !== preferOrder[1] &&
+        remVol < chosenCtn.volumeM3 * 0.72
+      ) {
         chosenCtn = findContainer(preferOrder[1]);
       }
 
@@ -2478,6 +2499,7 @@ export function solveBatch3Candidates(params: {
           const retry = packUnitsIntoSingleContainer(retryPool, largest, rule, repack, opts);
           if (retry.placements.length > 0) {
             chosenCtn = largest;
+            tailDowngradedFrom = null;
             packRes.placements = retry.placements;
             packRes.unplaced = retry.unplaced;
           }
@@ -2485,6 +2507,46 @@ export function solveBatch3Candidates(params: {
       }
 
       if (packRes.placements.length === 0) break;
+
+      // F6 D-3: a 20GP tail downgrade must itself satisfy hard constraints. Dense cargo that
+      // only fits a 20GP by double-stacking can breach FLOOR_LOAD (e.g. 12 pallets at ~800 kg
+      // stacked in a 20GP), so re-pack into the main container instead of emitting an
+      // infeasible downgraded candidate.
+      if (tailDowngradedFrom) {
+        const trialDestRule = resolveOceanDestRuleForContainer({
+          containerCode: chosenCtn.code,
+          destRules,
+          orders,
+          placements: packRes.placements,
+          fallbackOrderId: orders.length === 1 ? primaryOrder.id : null,
+          fallbackDestCountry: primaryOrder.destCountry,
+          fallbackShippingLine: primaryOrder.shippingLine,
+        });
+        const trialEval = evaluateContainer(
+          packRes.placements,
+          chosenCtn,
+          rule,
+          repack,
+          trialDestRule,
+          undefined,
+          strategy,
+        );
+        if (getHardConstraintFailures(trialEval.checks).length > 0) {
+          const mainPool = filterPoolForContainer(remaining, tailDowngradedFrom.code);
+          const mainPack = packUnitsIntoSingleContainer(mainPool, tailDowngradedFrom, rule, repack, opts);
+          if (mainPack.placements.length > 0) {
+            const fallbackCode = tailDowngradedFrom.code;
+            chosenCtn = tailDowngradedFrom;
+            tailDowngradedFrom = null;
+            packRes.placements = mainPack.placements;
+            packRes.unplaced = mainPack.unplaced;
+            addTrace(3, null, '尾柜降柜型', `20GP 试装触发硬约束失败，回退主选柜型 ${fallbackCode}`, 'WARN', seq);
+          }
+        }
+        if (tailDowngradedFrom) {
+          addTrace(3, null, '尾柜降柜型', `剩余货物 ${remVol.toFixed(1)}m³ / ${Math.round(remKg)}kg 降型为 20GP`, 'TRIGGERED', seq);
+        }
+      }
 
       const placedSet = new Set(packRes.placements.map((p) => p.unitId));
       remaining = remaining.filter((u) => !placedSet.has(u.id));
@@ -2598,28 +2660,34 @@ export function solveBatch3Candidates(params: {
     };
   };
 
-  const c1 = runStrategy(1, 'MAX_UTIL', '方案 A · 装载率极致优先', ['40HQ', '40GP', '20GP'], {
+  // F6 D-2: allowTailDowngrade now governs every candidate (including MIN_TEU); SINGLE mode
+  // fixes one container type (40HQ when available) and never downgrades a container type.
+  const tailDowngradeEnabled = strategy.allowTailDowngrade && !singleMode;
+  const preferForMode = (preferOrder: string[]): string[] =>
+    singleMode && singleContainer ? [singleContainer.code] : preferOrder;
+
+  const c1 = runStrategy(1, 'MAX_UTIL', '方案 A · 装载率极致优先', preferForMode(['40HQ', '40GP', '20GP']), {
     samePartPriority: false,
     crossPalletSupport: true,
     preferFlat: false,
     heavyMiddle: false,
-    tailDowngrade: strategy.allowTailDowngrade,
+    tailDowngrade: tailDowngradeEnabled,
   });
 
-  const c2 = runStrategy(2, 'MIN_TEU', '方案 B · 最少柜当量与尾柜降型', ['40GP', '40HQ', '20GP'], {
+  const c2 = runStrategy(2, 'MIN_TEU', '方案 B · 最少柜当量与尾柜降型', preferForMode(['40GP', '40HQ', '20GP']), {
     samePartPriority: strategy.samePartGrouping !== 'NONE',
     crossPalletSupport: strategy.crossPalletSupport,
     preferFlat: false,
     heavyMiddle: true,
-    tailDowngrade: true,
+    tailDowngrade: tailDowngradeEnabled,
   });
 
-  const c3 = runStrategy(3, 'BALANCED', '方案 C · 均衡易作业优先', ['40HQ', '40GP', '20GP'], {
+  const c3 = runStrategy(3, 'BALANCED', '方案 C · 均衡易作业优先', preferForMode(['40HQ', '40GP', '20GP']), {
     samePartPriority: true,
     crossPalletSupport: false,
     preferFlat: true,
     heavyMiddle: true,
-    tailDowngrade: strategy.allowTailDowngrade,
+    tailDowngrade: tailDowngradeEnabled,
   });
 
   const candidates = [c1, c2, c3];

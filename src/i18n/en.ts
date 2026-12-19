@@ -2016,6 +2016,7 @@ export const en = {
   'sp.toast.unitOverrideSaved': 'Saved manual bearing level and hazmat override',
   'sp.toast.unitOverrideFailed': 'Failed to update pallet unit attributes',
   'sp.toast.solveComplete': 'Server solve completed: generated {count} candidate plans, recommended {planNo}',
+  'sp.toast.solveCompleteNoFeasible': 'Server solve completed: generated {count} candidate plans, but none is feasible (hard-constraint failures or unplaced pallets)',
   'sp.toast.solveFailed': 'Packing solve failed',
   'sp.toast.planSelected': 'Plan {planNo} selected and virtual containers assigned',
   'sp.toast.selectConflict': 'Plan was updated by another user. Refresh plans before selecting',

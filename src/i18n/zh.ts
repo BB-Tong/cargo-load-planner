@@ -2018,6 +2018,7 @@ export const zh: Record<MessageKey, string> = {
   'sp.toast.unitOverrideSaved': '已保存托盘承重等级与危险品手工覆写',
   'sp.toast.unitOverrideFailed': '更新托盘属性失败',
   'sp.toast.solveComplete': '服务端算柜完成，已生成 {count} 套候选方案并推荐 {planNo}',
+  'sp.toast.solveCompleteNoFeasible': '服务端算柜完成，已生成 {count} 套候选方案，但均存在硬约束失败或未装托盘，无可行方案',
   'sp.toast.solveFailed': '算柜求解失败',
   'sp.toast.planSelected': '方案 {planNo} 已中选并生成待作业虚拟柜',
   'sp.toast.selectConflict': '方案已被其他人更新，请刷新方案后重试选定',

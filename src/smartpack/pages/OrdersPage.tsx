@@ -67,7 +67,7 @@ export function OrdersPage({ initialTab = 'orders' }: { initialTab?: 'orders' | 
   const visibleOrders = orders.filter((o) => brandFilter === 'ALL' || o.brandCode === brandFilter);
   const visibleOrderSet = new Set(visibleOrders.map((o) => o.id));
   const visibleItems = items.filter((it) => visibleOrderSet.has(it.orderId));
-  const recPlan = plans.find((p) => p.isRecommended) ?? plans[0];
+  const recPlan = plans.find((p) => p.isRecommended);
   const latestActual = actualRecords[0];
 
   const toggleOrder = (id: string) => {
