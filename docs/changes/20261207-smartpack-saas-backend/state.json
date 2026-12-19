@@ -68,9 +68,9 @@
     {
       "id": "F-6-MERGE",
       "title": "合并验收（发布清单 + 提案五组端到端场景）",
-      "status": "blocked",
+      "status": "done",
       "humanGateApproved": false,
-      "note": "验收已执行并产出 merge-acceptance.md；阻断项未全通过，合并放行建议：不可合并（暂缓合并）"
+      "note": "修复后复验于 2026-12-19 完成（F6-REVERIFY）：四道本地门禁退出码均为 0（npm test 628 passed / 41 skipped 与基线一致），全新 PG16 空库 + 非特权 NOBYPASSRLS 角色实库 7/7 套件 44/44、全量 npm test 669 passed / 0 skipped；场景 2 全链路、EN 双语与三类上限错误、策略 SINGLE/尾柜降型、409 候选锁定文案、D-5/D-7 与拖拽一致性复验通过；发布清单 19 条重判为 18 通过 / 0 失败 / 0 未覆盖 / 1 已移除（公制/英制，owner 2026-12-19 决定视为已移除）；合并放行建议：可合并（放行），待 owner 审批与合并/推送；残余 N-1~N-5 非阻断，未覆盖项见 merge-acceptance.md §7"
     }
   ],
   "slices": [
@@ -584,34 +584,102 @@
       "status": "done",
       "commit": null,
       "lastError": null
+    },
+    {
+      "id": "F6-REVERIFY",
+      "milestone": "F-6-MERGE",
+      "status": "done",
+      "commit": null,
+      "lastError": null
     }
   ],
   "blockedReason": null,
-  "updatedAt": "2026-12-19T12:51:00+08:00",
+  "updatedAt": "2026-12-19T14:05:00+08:00",
   "mergeAcceptance": {
     "record": "docs/changes/20261207-smartpack-saas-backend/merge-acceptance.md",
-    "executedAt": "2026-12-19T11:10:00+08:00",
-    "head": "b15aae44f736ac4e376c9ba6c235b2a46dec85ab",
+    "executedAt": "2026-12-19T14:05:00+08:00",
+    "head": "fc5b22cb7b5314577639d7e7c03944916f82acc8",
+    "fixCommits": [
+      "8a145d8",
+      "6b6e48b",
+      "42c9d19",
+      "fc5b22c"
+    ],
     "checklist": {
       "total": 19,
-      "passed": 13,
-      "failed": 5,
-      "uncovered": 1
+      "passed": 18,
+      "failed": 0,
+      "uncovered": 0,
+      "removedNotApplicable": 1,
+      "removedNote": "Metric/Imperial 切换项：owner 2026-12-19 决定视为已移除，不计入未覆盖/失败"
     },
     "scenarios": {
-      "s1": "pass",
-      "s2": "fail (D-1 native 3D drag edit clobbered; v2 == v1)",
-      "s3": "pass",
-      "s4": "pass",
-      "s5": "pass-zh-main-flow; en i18n gaps (D-6/D-7)"
+      "s1": "pass (fresh deploy/forced password re-verified; prior-round seed/empty-state/viewport evidence retained)",
+      "s2": "pass (re-run: real pointer drag -> draft coords change -> save v2 != v1 -> rollback v1 -> select -> export/print)",
+      "s3": "pass (live RLS/auth suites re-run 44/44; prior-round browser RBAC matrix retained)",
+      "s4": "pass (threshold instant effect + stale optimistic-lock 409 re-verified; prior-round dual-window retained)",
+      "s5": "pass (EN error paths + D-7 draft-preserved notice + physical blocker re-verified; prior-round offline/zh flows retained)"
     },
-    "recommendation": "do-not-merge",
-    "blockingFindings": [
-      "D-1",
-      "D-2",
-      "D-3",
-      "D-9"
+    "recommendation": "merge",
+    "blockingFindings": [],
+    "residualFindings": [
+      "N-1",
+      "N-2",
+      "N-3",
+      "N-4",
+      "N-5"
     ],
-    "environment": "Chromium (Chrome for Testing 161.0.8219.4) headless, WebGL2 via ANGLE SwiftShader, Playwright 1.66.1 outside repo"
+    "gates": {
+      "typecheck": 0,
+      "testWithoutLiveDb": {
+        "exit": 0,
+        "filesPassed": 54,
+        "filesSkipped": 6,
+        "testsPassed": 628,
+        "testsSkipped": 41
+      },
+      "build": 0,
+      "buildServer": 0,
+      "liveIntegrationSuites": {
+        "exit": 0,
+        "files": 7,
+        "testsPassed": 44,
+        "testsFailed": 0,
+        "testsSkipped": 0
+      },
+      "testWithLiveDb": {
+        "exit": 0,
+        "filesPassed": 60,
+        "testsPassed": 669,
+        "testsSkipped": 0
+      }
+    },
+    "environment": "Chromium (Chrome for Testing 161.0.8219.4) headless, WebGL2 via ANGLE SwiftShader, Playwright 1.66.1 outside repo; fresh PG16.16 container + fresh DB/role; isolated compose project smartpack-f6-reverify",
+    "previousRound": {
+      "record": "docs/changes/20261207-smartpack-saas-backend/merge-acceptance.md",
+      "executedAt": "2026-12-19T11:10:00+08:00",
+      "head": "b15aae44f736ac4e376c9ba6c235b2a46dec85ab",
+      "checklist": {
+        "total": 19,
+        "passed": 13,
+        "failed": 5,
+        "uncovered": 1
+      },
+      "scenarios": {
+        "s1": "pass",
+        "s2": "fail (D-1 native 3D drag edit clobbered; v2 == v1)",
+        "s3": "pass",
+        "s4": "pass",
+        "s5": "pass-zh-main-flow; en i18n gaps (D-6/D-7)"
+      },
+      "recommendation": "do-not-merge",
+      "blockingFindings": [
+        "D-1",
+        "D-2",
+        "D-3",
+        "D-9"
+      ],
+      "environment": "Chromium (Chrome for Testing 161.0.8219.4) headless, WebGL2 via ANGLE SwiftShader, Playwright 1.66.1 outside repo"
+    }
   }
 }
