@@ -221,6 +221,76 @@ describe.skipIf(!hasLivePg)(
       });
     }
 
+    async function setMaxPlanVersions(value: number) {
+      await withTenantTx(adminPool, orgId, async (client) => {
+        await client.query(
+          'UPDATE system_thresholds SET max_plan_versions = $1 WHERE organization_id = $2',
+          [value, orgId],
+        );
+      });
+    }
+
+    async function fetchPlanVersionRows(planId: string) {
+      return withTenantTx(adminPool, orgId, async (client) => {
+        const res = await client.query<{
+          version_no: number;
+          change_type: string;
+          change_summary: string;
+          containers_json: Array<{
+            id: string;
+            status?: string;
+            placements: Array<{ unitId: string; [key: string]: unknown }>;
+            [key: string]: unknown;
+          }>;
+          unplaced_unit_ids: string[];
+        }>(
+          `SELECT version_no, change_type, change_summary, containers_json, unplaced_unit_ids
+           FROM loading_plan_versions
+           WHERE organization_id = $1 AND plan_id = $2
+           ORDER BY version_no`,
+          [orgId, planId],
+        );
+        return res.rows;
+      });
+    }
+
+    async function countVoidLogs() {
+      return withTenantTx(adminPool, orgId, async (client) => {
+        const auditRes = await client.query<{ cnt: string }>(
+          `SELECT COUNT(*)::text AS cnt FROM audit_logs
+           WHERE organization_id = $1 AND action = 'VOID_CONTAINERS'`,
+          [orgId],
+        );
+        const esbRes = await client.query<{ cnt: string }>(
+          `SELECT COUNT(*)::text AS cnt FROM esb_outbound_logs
+           WHERE organization_id = $1 AND biz_type = 'PLAN_VOIDED'`,
+          [orgId],
+        );
+        return {
+          audit: Number(auditRes.rows[0]?.cnt ?? 0),
+          esb: Number(esbRes.rows[0]?.cnt ?? 0),
+        };
+      });
+    }
+
+    async function fetchPlanPersistedState(planId: string) {
+      return withTenantTx(adminPool, orgId, async (client) => {
+        const res = await client.query<{
+          plan_status: string;
+          version: number;
+          current_version_no: number;
+          containers_json: Array<{ id: string }>;
+          unplaced_unit_ids: string[];
+        }>(
+          `SELECT plan_status, version, current_version_no, containers_json, unplaced_unit_ids
+           FROM loading_plans
+           WHERE organization_id = $1 AND id = $2`,
+          [orgId, planId],
+        );
+        return res.rows[0];
+      });
+    }
+
     it('releases all orders and units on multi-order void-plans, handles partial vs full void-containers, and preserves other SELECTED plans on voiding UNSELECTED/repeated ops', async () => {
       await resetState();
       const runner = createWorkerPackingRunner();
@@ -867,6 +937,461 @@ describe.skipIf(!hasLivePg)(
 
       await runScenario('solve');
       await runScenario('solve-select');
+    }, 360_000);
+
+    it('persists no-op semantics for repeated/mixed container void and keeps SELECT snapshots under max_plan_versions=1 trimming (P1-2, live PostgreSQL)', async () => {
+      await resetState();
+      await setMaxPlanVersions(20);
+      const app = await buildApp({
+        env,
+        pool: appPool,
+        logger: false,
+        packingRunner: createWorkerPackingRunner(),
+      });
+      const headers = { authorization: `Bearer ${plannerToken}` };
+
+      try {
+        const solvePlanWithTwoContainers = async () => {
+          const solveRes = await app.inject({
+            method: 'POST',
+            url: '/api/v1/plans/solve',
+            headers,
+            payload: { orderIds: [order1Id, order2Id], strategy: DEFAULT_STRATEGY },
+          });
+          expect(solveRes.statusCode).toBe(201);
+          const candidates = solveRes.json().plans as LoadingPlanCandidate[];
+          const candidate =
+            candidates.find((p) => p.unplacedCount === 0 && p.containers.length === 2) ??
+            candidates.find((p) => p.unplacedCount === 0 && p.containers.length >= 2);
+          expect(candidate).toBeDefined();
+          const selectRes = await app.inject({
+            method: 'POST',
+            url: `/api/v1/plans/${candidate!.id}/select`,
+            headers,
+            payload: { expectedVersion: candidate!.version },
+          });
+          expect(selectRes.statusCode).toBe(200);
+          const selected = selectRes.json().plan as LoadingPlanCandidate;
+          expect(selected.planStatus).toBe('SELECTED');
+          return selected;
+        };
+
+        // 1) Repeated and mixed voids of already-VOIDED containers must not write
+        //    a VOID snapshot, audit log, ESB outbound log or bump the persisted version.
+        const selected1 = await solvePlanWithTwoContainers();
+        expect(
+          (await fetchPlanVersionRows(selected1.id)).map((v) => `${v.version_no}:${v.change_type}`),
+        ).toEqual(['1:INITIAL_SOLVE', '2:SELECT']);
+
+        const [firstCtn, secondCtn] = selected1.containers;
+        expect(secondCtn).toBeDefined();
+        const logsBeforeFirstVoid = await countVoidLogs();
+
+        const voidFirstRes = await app.inject({
+          method: 'POST',
+          url: `/api/v1/plans/${selected1.id}/void-containers`,
+          headers,
+          payload: { containerIds: [firstCtn.id], expectedVersion: selected1.version! },
+        });
+        expect(voidFirstRes.statusCode).toBe(200);
+        const afterFirstVoid = voidFirstRes.json().plan as LoadingPlanCandidate;
+        expect(afterFirstVoid.planStatus).toBe('PARTIAL_VOID');
+        expect(afterFirstVoid.version).toBe(selected1.version! + 1);
+
+        const rowsAfterFirstVoid = await fetchPlanVersionRows(selected1.id);
+        expect(rowsAfterFirstVoid.map((v) => `${v.version_no}:${v.change_type}`)).toEqual([
+          '1:INITIAL_SOLVE',
+          '2:SELECT',
+          '3:VOID',
+        ]);
+        expect(rowsAfterFirstVoid[2].change_summary).toContain('作废 1 个集装箱');
+        expect(rowsAfterFirstVoid[2].change_summary).toContain(
+          `释放 ${firstCtn.placements.length} 托`,
+        );
+        expect(
+          rowsAfterFirstVoid[2].containers_json.find((c) => c.id === firstCtn.id)?.status,
+        ).toBe('VOIDED');
+        expect(
+          rowsAfterFirstVoid[2].containers_json.find((c) => c.id === secondCtn.id)?.status,
+        ).not.toBe('VOIDED');
+        expect(await countVoidLogs()).toEqual({
+          audit: logsBeforeFirstVoid.audit + 1,
+          esb: logsBeforeFirstVoid.esb + 1,
+        });
+
+        // Repeating the same container void is a persistent no-op.
+        const repeatFirstRes = await app.inject({
+          method: 'POST',
+          url: `/api/v1/plans/${selected1.id}/void-containers`,
+          headers,
+          payload: { containerIds: [firstCtn.id], expectedVersion: afterFirstVoid.version },
+        });
+        expect(repeatFirstRes.statusCode).toBe(200);
+        const repeatFirstPlan = repeatFirstRes.json().plan as LoadingPlanCandidate;
+        expect(repeatFirstPlan.version).toBe(afterFirstVoid.version);
+        expect(repeatFirstPlan.currentVersionNo).toBe(afterFirstVoid.currentVersionNo);
+        expect(repeatFirstPlan.planStatus).toBe('PARTIAL_VOID');
+        expect(
+          (await fetchPlanVersionRows(selected1.id)).map((v) => `${v.version_no}:${v.change_type}`),
+        ).toEqual(['1:INITIAL_SOLVE', '2:SELECT', '3:VOID']);
+        expect(await countVoidLogs()).toEqual({
+          audit: logsBeforeFirstVoid.audit + 1,
+          esb: logsBeforeFirstVoid.esb + 1,
+        });
+        const persistedAfterRepeat = await fetchPlanPersistedState(selected1.id);
+        expect(persistedAfterRepeat.version).toBe(afterFirstVoid.version);
+        expect(persistedAfterRepeat.current_version_no).toBe(afterFirstVoid.currentVersionNo);
+
+        // Mixing an already-VOIDED container with a new one writes exactly one VOID
+        // snapshot that counts only the newly voided container and its released pallets.
+        const voidMixedRes = await app.inject({
+          method: 'POST',
+          url: `/api/v1/plans/${selected1.id}/void-containers`,
+          headers,
+          payload: {
+            containerIds: [firstCtn.id, secondCtn.id],
+            expectedVersion: repeatFirstPlan.version,
+          },
+        });
+        expect(voidMixedRes.statusCode).toBe(200);
+        const afterMixedVoid = voidMixedRes.json().plan as LoadingPlanCandidate;
+        expect(afterMixedVoid.version).toBe(repeatFirstPlan.version! + 1);
+
+        const rowsAfterMixedVoid = await fetchPlanVersionRows(selected1.id);
+        expect(rowsAfterMixedVoid.map((v) => `${v.version_no}:${v.change_type}`)).toEqual([
+          '1:INITIAL_SOLVE',
+          '2:SELECT',
+          '3:VOID',
+          '4:VOID',
+        ]);
+        expect(rowsAfterMixedVoid[3].change_summary).toContain('作废 1 个集装箱');
+        expect(rowsAfterMixedVoid[3].change_summary).toContain(
+          `释放 ${secondCtn.placements.length} 托`,
+        );
+        expect(rowsAfterMixedVoid[3].containers_json.filter((c) => c.status === 'VOIDED')).toHaveLength(
+          2,
+        );
+        expect(await countVoidLogs()).toEqual({
+          audit: logsBeforeFirstVoid.audit + 2,
+          esb: logsBeforeFirstVoid.esb + 2,
+        });
+
+        const repeatMixedRes = await app.inject({
+          method: 'POST',
+          url: `/api/v1/plans/${selected1.id}/void-containers`,
+          headers,
+          payload: {
+            containerIds: [firstCtn.id, secondCtn.id],
+            expectedVersion: afterMixedVoid.version,
+          },
+        });
+        expect(repeatMixedRes.statusCode).toBe(200);
+        expect((repeatMixedRes.json().plan as LoadingPlanCandidate).version).toBe(
+          afterMixedVoid.version,
+        );
+        expect(
+          (await fetchPlanVersionRows(selected1.id)).map((v) => `${v.version_no}:${v.change_type}`),
+        ).toEqual(['1:INITIAL_SOLVE', '2:SELECT', '3:VOID', '4:VOID']);
+        expect(await countVoidLogs()).toEqual({
+          audit: logsBeforeFirstVoid.audit + 2,
+          esb: logsBeforeFirstVoid.esb + 2,
+        });
+
+        // 2) Low retention (max_plan_versions = 1) exercises real SQL trimming:
+        //    the INITIAL_SOLVE row is dropped, the SELECT snapshot survives, and the
+        //    latest VOID row is retained across repeated trims.
+        await resetState();
+        await setMaxPlanVersions(20);
+        const selected2 = await solvePlanWithTwoContainers();
+        expect(
+          (await fetchPlanVersionRows(selected2.id)).map((v) => `${v.version_no}:${v.change_type}`),
+        ).toEqual(['1:INITIAL_SOLVE', '2:SELECT']);
+
+        await setMaxPlanVersions(1);
+        const activeContainers = selected2.containers.filter((c) => c.status !== 'VOIDED');
+        expect(activeContainers.length).toBeGreaterThanOrEqual(2);
+        const lastCtn = activeContainers[activeContainers.length - 1];
+        const earlierCtns = activeContainers.slice(0, -1);
+        const logsBeforePrefix = await countVoidLogs();
+
+        const voidPrefixRes = await app.inject({
+          method: 'POST',
+          url: `/api/v1/plans/${selected2.id}/void-containers`,
+          headers,
+          payload: {
+            containerIds: earlierCtns.map((c) => c.id),
+            expectedVersion: selected2.version!,
+          },
+        });
+        expect(voidPrefixRes.statusCode).toBe(200);
+        const prefixPlan = voidPrefixRes.json().plan as LoadingPlanCandidate;
+        expect(prefixPlan.planStatus).toBe('PARTIAL_VOID');
+        expect(prefixPlan.version).toBe(selected2.version! + 1);
+
+        const rowsAfterPrefix = await fetchPlanVersionRows(selected2.id);
+        expect(rowsAfterPrefix.map((v) => `${v.version_no}:${v.change_type}`)).toEqual([
+          '2:SELECT',
+          '3:VOID',
+        ]);
+        // The SELECT snapshot row still carries its full layout payload.
+        expect(rowsAfterPrefix[0].containers_json).toHaveLength(selected2.containers.length);
+        expect(
+          rowsAfterPrefix[0].containers_json.flatMap((c) => c.placements).length,
+        ).toBe(selected2.containers.flatMap((c) => c.placements).length);
+        expect(await countVoidLogs()).toEqual({
+          audit: logsBeforePrefix.audit + 1,
+          esb: logsBeforePrefix.esb + 1,
+        });
+
+        const voidLastRes = await app.inject({
+          method: 'POST',
+          url: `/api/v1/plans/${selected2.id}/void-containers`,
+          headers,
+          payload: { containerIds: [lastCtn.id], expectedVersion: prefixPlan.version! },
+        });
+        expect(voidLastRes.statusCode).toBe(200);
+        const voidedPlan = voidLastRes.json().plan as LoadingPlanCandidate;
+        expect(voidedPlan.planStatus).toBe('VOIDED');
+        expect(voidedPlan.version).toBe(prefixPlan.version! + 1);
+
+        // Second trim drops the older VOID row (v3) while keeping SELECT (v2) and the
+        // latest VOID (v4).
+        const rowsAfterLast = await fetchPlanVersionRows(selected2.id);
+        expect(rowsAfterLast.map((v) => `${v.version_no}:${v.change_type}`)).toEqual([
+          '2:SELECT',
+          '4:VOID',
+        ]);
+        expect(rowsAfterLast[0].containers_json).toHaveLength(selected2.containers.length);
+        expect(await countVoidLogs()).toEqual({
+          audit: logsBeforePrefix.audit + 2,
+          esb: logsBeforePrefix.esb + 2,
+        });
+
+        const repeatLastRes = await app.inject({
+          method: 'POST',
+          url: `/api/v1/plans/${selected2.id}/void-containers`,
+          headers,
+          payload: { containerIds: [lastCtn.id], expectedVersion: voidedPlan.version! },
+        });
+        expect(repeatLastRes.statusCode).toBe(200);
+        expect((repeatLastRes.json().plan as LoadingPlanCandidate).version).toBe(voidedPlan.version);
+        expect(
+          (await fetchPlanVersionRows(selected2.id)).map(
+            (v) => `${v.version_no}:${v.change_type}`,
+          ),
+        ).toEqual(['2:SELECT', '4:VOID']);
+        expect(await countVoidLogs()).toEqual({
+          audit: logsBeforePrefix.audit + 2,
+          esb: logsBeforePrefix.esb + 2,
+        });
+
+        const persistedVoided = await fetchPlanPersistedState(selected2.id);
+        expect(persistedVoided.plan_status).toBe('VOIDED');
+        expect(persistedVoided.version).toBe(voidedPlan.version);
+        expect(persistedVoided.current_version_no).toBe(voidedPlan.currentVersionNo);
+
+        const releasedStates = await fetchOrderStates();
+        expect(releasedStates.orders.every((o) => o.plan_status === 'VOIDED')).toBe(true);
+        expect(
+          releasedStates.units.every(
+            (u) =>
+              u.plan_status === 'UNPLANNED' &&
+              u.current_plan_id === null &&
+              u.current_container_id === null,
+          ),
+        ).toBe(true);
+      } finally {
+        await setMaxPlanVersions(20);
+        await app.close();
+      }
+    }, 360_000);
+
+    it('omits layout columns from the version summary endpoint while rollback restores the full snapshot (P1-3, live PostgreSQL)', async () => {
+      await resetState();
+      await setMaxPlanVersions(20);
+      const capturedQueries: string[] = [];
+      const basePool = appPool as unknown as DbPool;
+      const instrumentedPool: DbPool = {
+        query: <T = Record<string, unknown>>(text: string, values?: unknown[]) => {
+          capturedQueries.push(text.replace(/\s+/g, ' ').trim());
+          return basePool.query<T>(text, values);
+        },
+        async connect(): Promise<DbClient> {
+          const client = await basePool.connect();
+          return {
+            async query<T = Record<string, unknown>>(text: string, values?: unknown[]) {
+              capturedQueries.push(text.replace(/\s+/g, ' ').trim());
+              return client.query<T>(text, values);
+            },
+            release() {
+              client.release();
+            },
+          };
+        },
+        end: () => basePool.end?.() ?? Promise.resolve(),
+      };
+      const app = await buildApp({
+        env,
+        pool: instrumentedPool,
+        logger: false,
+        packingRunner: createWorkerPackingRunner(),
+      });
+      const headers = { authorization: `Bearer ${plannerToken}` };
+
+      try {
+        const solveRes = await app.inject({
+          method: 'POST',
+          url: '/api/v1/plans/solve',
+          headers,
+          payload: { orderIds: [order1Id, order2Id], strategy: DEFAULT_STRATEGY },
+        });
+        expect(solveRes.statusCode).toBe(201);
+        const candidates = solveRes.json().plans as LoadingPlanCandidate[];
+        const candidate =
+          candidates.find((p) => p.containers.length > 0 && p.unplacedCount === 0) ?? candidates[0];
+        expect(candidate).toBeDefined();
+        expect(candidate.containers.length).toBeGreaterThan(0);
+        const candidatePlacements = candidate.containers.flatMap((c) => c.placements);
+        expect(candidatePlacements.length).toBeGreaterThan(0);
+
+        // Create v2 (EDIT_3D) so the version list contains multiple metadata rows.
+        const saveDraftRes = await app.inject({
+          method: 'PUT',
+          url: `/api/v1/plans/${candidate.id}/draft`,
+          headers,
+          payload: {
+            containers: JSON.parse(JSON.stringify(candidate.containers)),
+            changeSummary: 'P1-3 实库摘要查询回归',
+            expectedVersion: candidate.version,
+          },
+        });
+        expect(saveDraftRes.statusCode).toBe(200);
+        const savedPlan = saveDraftRes.json().plan as LoadingPlanCandidate;
+        expect(savedPlan.currentVersionNo).toBe(candidate.version! + 1);
+
+        const dbRowsBefore = await fetchPlanVersionRows(candidate.id);
+        expect(dbRowsBefore.length).toBe(2);
+        expect(
+          dbRowsBefore.map((v) => `${v.version_no}:${v.change_type}`),
+        ).toEqual(['1:INITIAL_SOLVE', '2:EDIT_3D']);
+        expect(dbRowsBefore.every((v) => v.containers_json.length > 0)).toBe(true);
+
+        // Summary list: metadata only in both the SQL projection and the API response.
+        capturedQueries.length = 0;
+        const versionsRes = await app.inject({
+          method: 'GET',
+          url: `/api/v1/plans/${candidate.id}/versions`,
+          headers,
+        });
+        expect(versionsRes.statusCode).toBe(200);
+        const versions = versionsRes.json().versions as Array<Record<string, unknown>>;
+        expect(versions).toHaveLength(2);
+
+        const summaryQuery = capturedQueries.find(
+          (q) => q.includes('FROM loading_plan_versions') && q.includes('ORDER BY version_no DESC'),
+        );
+        expect(summaryQuery).toBeDefined();
+        expect(summaryQuery).not.toContain('containers_json');
+        expect(summaryQuery).not.toContain('unplaced_unit_ids');
+        for (const column of [
+          'id',
+          'plan_id',
+          'version_no',
+          'change_type',
+          'change_summary',
+          'metrics_json',
+          'created_by_name',
+          'created_at',
+        ]) {
+          expect(summaryQuery).toContain(column);
+        }
+        for (const v of versions) {
+          expect(Object.keys(v).sort()).toEqual(
+            [
+              'changeSummary',
+              'changeType',
+              'createdAt',
+              'createdByName',
+              'id',
+              'metrics',
+              'planId',
+              'versionNo',
+            ].sort(),
+          );
+          expect(v).not.toHaveProperty('containers');
+          expect(v).not.toHaveProperty('containersJson');
+          expect(v).not.toHaveProperty('containers_json');
+          expect(v).not.toHaveProperty('unplacedUnitIds');
+          expect(v).not.toHaveProperty('unplaced_unit_ids');
+        }
+
+        // Rollback must read the full snapshot columns and restore the v1 layout.
+        capturedQueries.length = 0;
+        const rollbackRes = await app.inject({
+          method: 'POST',
+          url: `/api/v1/plans/${candidate.id}/versions/1/rollback`,
+          headers,
+          payload: { expectedVersion: savedPlan.version },
+        });
+        expect(rollbackRes.statusCode).toBe(200);
+
+        const rollbackSnapshotQuery = capturedQueries.find(
+          (q) => q.includes('FROM loading_plan_versions') && q.includes('version_no = $3'),
+        );
+        expect(rollbackSnapshotQuery).toBeDefined();
+        expect(rollbackSnapshotQuery).toContain('containers_json');
+        expect(rollbackSnapshotQuery).toContain('unplaced_unit_ids');
+
+        const restoredPlan = rollbackRes.json().plan as LoadingPlanCandidate;
+        expect(restoredPlan.currentVersionNo).toBe(savedPlan.currentVersionNo! + 1);
+        expect(restoredPlan.containers.map((c) => c.id)).toEqual(
+          candidate.containers.map((c) => c.id),
+        );
+        expect(restoredPlan.containers.map((c) => c.placements.length)).toEqual(
+          candidate.containers.map((c) => c.placements.length),
+        );
+        const placementShape = (containers: LoadingPlanCandidate['containers']) =>
+          containers
+            .flatMap((c) => c.placements)
+            .map((p) => ({
+              unitId: p.unitId,
+              posXMm: p.posXMm,
+              posYMm: p.posYMm,
+              posZMm: p.posZMm,
+              rotated90: p.rotated90,
+            }));
+        expect(placementShape(restoredPlan.containers)).toEqual(
+          placementShape(candidate.containers),
+        );
+        expect(restoredPlan.unplacedUnitIds).toEqual(candidate.unplacedUnitIds);
+
+        // Persisted in PostgreSQL: new ROLLBACK snapshot and the plan row carry full layout.
+        const dbRowsAfter = await fetchPlanVersionRows(candidate.id);
+        expect(dbRowsAfter.map((v) => `${v.version_no}:${v.change_type}`)).toEqual([
+          '1:INITIAL_SOLVE',
+          '2:EDIT_3D',
+          '3:ROLLBACK',
+        ]);
+        const rollbackRow = dbRowsAfter[2];
+        expect(rollbackRow.containers_json.map((c) => c.id)).toEqual(
+          candidate.containers.map((c) => c.id),
+        );
+        expect(
+          new Set(
+            rollbackRow.containers_json.flatMap((c) => c.placements.map((p) => p.unitId)),
+          ),
+        ).toEqual(new Set(candidatePlacements.map((p) => p.unitId)));
+        expect(rollbackRow.unplaced_unit_ids).toEqual(candidate.unplacedUnitIds);
+
+        const persistedPlan = await fetchPlanPersistedState(candidate.id);
+        expect(persistedPlan.current_version_no).toBe(restoredPlan.currentVersionNo);
+        expect(persistedPlan.containers_json.map((c) => c.id)).toEqual(
+          candidate.containers.map((c) => c.id),
+        );
+        expect(persistedPlan.unplaced_unit_ids).toEqual(candidate.unplacedUnitIds);
+      } finally {
+        await app.close();
+      }
     }, 360_000);
   },
 );
