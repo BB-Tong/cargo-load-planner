@@ -1,5 +1,5 @@
 import { create } from 'zustand';
-import { t } from '../i18n';
+import { t, type MessageKey } from '../i18n';
 import { useStore } from '../state/store';
 import * as apiClient from './api/client';
 import {
@@ -109,7 +109,7 @@ export interface SmartPackState {
   thresholds: SystemThresholds | null;
   planVersions: PlanVersionSummary[];
   loadingVersions: boolean;
-  planConflictBanner: { planId: string; message: string } | null;
+  planConflictBanner: { planId: string; message: string; code?: string } | null;
   savingDraft: boolean;
   /** Same-plan edit lock held while a select or save request is in flight (R5-P0-3). */
   draftEditLock: DraftEditLock | null;
@@ -422,6 +422,23 @@ export function buildUserScopeKey(
   return `${user.organizationId}:${user.userId}:${user.role}:${[...user.allowedBrands].sort().join(',')}`;
 }
 
+/**
+ * F6 D-4: a 409 response carries distinct meanings. ORDER_ALREADY_SELECTED comes from the
+ * server's assertOrdersNotSelected guard (another selected plan already locks the order),
+ * not from a concurrent edit of this plan, so it gets its own actionable copy instead of
+ * the generic "another user updated this plan" conflict message.
+ */
+export function resolveConflictToastKey(err: ApiError, genericKey: MessageKey): MessageKey {
+  return err.code === 'ORDER_ALREADY_SELECTED' ? 'sp.toast.orderAlreadySelected' : genericKey;
+}
+
+export function buildConflictBanner(
+  planId: string,
+  err: ApiError,
+): { planId: string; message: string; code: string } {
+  return { planId, message: err.message, code: err.code };
+}
+
 const EMPTY_BUSINESS_SNAPSHOT = {
   hydrated: false,
   loadingData: false,
@@ -429,7 +446,7 @@ const EMPTY_BUSINESS_SNAPSHOT = {
   hydrateError: null as string | null,
   planVersions: [] as PlanVersionSummary[],
   loadingVersions: false,
-  planConflictBanner: null as { planId: string; message: string } | null,
+  planConflictBanner: null as { planId: string; message: string; code?: string } | null,
   savingDraft: false,
   draftEditLock: null as DraftEditLock | null,
   orders: [] as KdOrder[],
@@ -937,8 +954,8 @@ export const useSmartPackStore = create<SmartPackState>((set, get) => {
       releaseDraftEditLock(lock);
       if (!isSameSessionContext(ctx)) return;
       if (err instanceof ApiError && err.status === 409) {
-        set({ planConflictBanner: { planId, message: err.message } });
-        get().showToast(t('sp.toast.selectConflict'), 'warn');
+        set({ planConflictBanner: buildConflictBanner(planId, err) });
+        get().showToast(t(resolveConflictToastKey(err, 'sp.toast.selectConflict')), 'warn');
         return;
       }
       get().showToast(err instanceof ApiError ? err.message : t('sp.toast.selectFailed'), 'err');
@@ -1077,8 +1094,8 @@ export const useSmartPackStore = create<SmartPackState>((set, get) => {
       if (!isSameSessionContext(ctx)) return;
       set({ savingDraft: false });
       if (err instanceof ApiError && err.status === 409) {
-        set({ planConflictBanner: { planId, message: err.message } });
-        get().showToast(t('sp.toast.rollbackConflict'), 'warn');
+        set({ planConflictBanner: buildConflictBanner(planId, err) });
+        get().showToast(t(resolveConflictToastKey(err, 'sp.toast.rollbackConflict')), 'warn');
         return;
       }
       get().showToast(err instanceof ApiError ? err.message : t('sp.toast.rollbackFailed'), 'err');
@@ -1530,8 +1547,8 @@ export const useSmartPackStore = create<SmartPackState>((set, get) => {
       if (!isSameSessionContext(ctx)) return;
       set({ savingDraft: false });
       if (err instanceof ApiError && err.status === 409) {
-        set({ planConflictBanner: { planId: plan.id, message: err.message } });
-        get().showToast(t('sp.toast.repackConflict'), 'warn');
+        set({ planConflictBanner: buildConflictBanner(plan.id, err) });
+        get().showToast(t(resolveConflictToastKey(err, 'sp.toast.repackConflict')), 'warn');
         return;
       }
       get().showToast(err instanceof ApiError ? err.message : t('sp.toast.repackContainerFailed'), 'err');
@@ -1618,8 +1635,8 @@ export const useSmartPackStore = create<SmartPackState>((set, get) => {
       if (!isSameSessionContext(ctx)) return;
       set({ savingDraft: false });
       if (err instanceof ApiError && err.status === 409) {
-        set({ planConflictBanner: { planId: plan.id, message: err.message } });
-        get().showToast(t('sp.toast.repackConflict'), 'warn');
+        set({ planConflictBanner: buildConflictBanner(plan.id, err) });
+        get().showToast(t(resolveConflictToastKey(err, 'sp.toast.repackConflict')), 'warn');
         return;
       }
       get().showToast(err instanceof ApiError ? err.message : t('sp.toast.repackOrderFailed'), 'err');
@@ -1710,8 +1727,8 @@ export const useSmartPackStore = create<SmartPackState>((set, get) => {
       if (!isSameSessionContext(ctx)) return;
       set({ savingDraft: false });
       if (err instanceof ApiError && err.status === 409) {
-        set({ planConflictBanner: { planId: plan.id, message: err.message } });
-        get().showToast(t('sp.toast.saveDraftConflict'), 'warn');
+        set({ planConflictBanner: buildConflictBanner(plan.id, err) });
+        get().showToast(t(resolveConflictToastKey(err, 'sp.toast.saveDraftConflict')), 'warn');
         return;
       }
       get().showToast(

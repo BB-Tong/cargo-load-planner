@@ -49,6 +49,7 @@ import { getEffectiveOperationalContainers, isEffectiveOperationalContainer, res
 import { readOperationalSnapshot } from '../plannerBridge';
 import { isSelectBlockedByUnsavedDraft, useSmartPackStore, type Editor3DDraft } from '../store';
 import type {
+  KdOrder,
   LoadingPlanCandidate,
   LoadingUnit,
   SolvedContainer,
@@ -598,6 +599,73 @@ export function resolveWorkbenchRecommendedSelection<
   return { recommendedPlan, defaultPlan: recommendedPlan ?? plans[0] };
 }
 
+/**
+ * F6 D-4: mirrors the server's `assertOrdersNotSelected` guard (server/routes/plans.ts).
+ * When any order of a candidate plan is already locked by a selected plan, saving,
+ * repacking, rolling back or selecting that candidate fails with 409
+ * ORDER_ALREADY_SELECTED, so the workbench disables every edit entry (buttons and the 3D
+ * drag viewport) with an explicit reason instead of allowing edits that cannot be saved.
+ * Plans that are themselves SELECTED/PARTIAL_VOID/VOIDED are handled as status locks.
+ */
+export function isPlanBlockedBySelectedOrder(params: {
+  plan: Pick<LoadingPlanCandidate, 'id' | 'orderIds' | 'planStatus'>;
+  orders: ReadonlyArray<Pick<KdOrder, 'id' | 'planStatus'>>;
+  plans?: ReadonlyArray<Pick<LoadingPlanCandidate, 'id' | 'orderIds' | 'planStatus'>>;
+}): boolean {
+  const { plan, orders, plans = [] } = params;
+  if (
+    plan.planStatus === 'SELECTED' ||
+    plan.planStatus === 'PARTIAL_VOID' ||
+    plan.planStatus === 'VOIDED'
+  ) {
+    return false;
+  }
+  const orderIds = new Set(plan.orderIds);
+  if (orders.some((o) => orderIds.has(o.id) && o.planStatus === 'SELECTED')) return true;
+  return plans.some(
+    (p) =>
+      p.id !== plan.id &&
+      p.planStatus === 'SELECTED' &&
+      p.orderIds.some((id) => orderIds.has(id)),
+  );
+}
+
+export interface WorkbenchEditAccess {
+  lockedStatus: boolean;
+  lockedBySelectedOrder: boolean;
+  canEditPlan: boolean;
+  canEditDraft: boolean;
+}
+
+/**
+ * F6 D-4: single edit-access decision for the workbench. `canEditDraft` drives the 3D
+ * viewport `mode`/`readOnly` props (drag, rotate and unplace entries) and `canEditPlan`
+ * gates every edit/repack/select/rollback button, so an order already locked by a selected
+ * plan keeps both entries disabled with a reason banner.
+ */
+export function resolveWorkbenchEditAccess(params: {
+  canWriteRole: boolean;
+  plan: Pick<LoadingPlanCandidate, 'id' | 'orderIds' | 'planStatus'>;
+  orders: ReadonlyArray<Pick<KdOrder, 'id' | 'planStatus'>>;
+  plans?: ReadonlyArray<Pick<LoadingPlanCandidate, 'id' | 'orderIds' | 'planStatus'>>;
+  draftEditLocked: boolean;
+}): WorkbenchEditAccess {
+  const lockedStatus =
+    params.plan.planStatus === 'SELECTED' ||
+    params.plan.planStatus === 'PARTIAL_VOID' ||
+    params.plan.planStatus === 'VOIDED';
+  const lockedBySelectedOrder =
+    params.canWriteRole && !lockedStatus && isPlanBlockedBySelectedOrder(params);
+  const canEditPlan = params.canWriteRole && !lockedStatus && !lockedBySelectedOrder;
+  return {
+    lockedStatus,
+    lockedBySelectedOrder,
+    canEditPlan,
+    // R5-P0-3: while a select/save request is in flight for this plan, same-plan 3D edits are locked.
+    canEditDraft: canEditPlan && !params.draftEditLocked,
+  };
+}
+
 export interface PlanOutputServerBlocker {
   statusCode?: number;
   code: string;
@@ -1110,13 +1178,17 @@ export function Workbench3DPage() {
     );
   }
 
-  const isLockedStatus =
-    currentPlan.planStatus === 'SELECTED' ||
-    currentPlan.planStatus === 'PARTIAL_VOID' ||
-    currentPlan.planStatus === 'VOIDED';
-  const canEditPlan = canWriteRole && !isLockedStatus;
-  // R5-P0-3: while a select/save request is in flight for this plan, same-plan 3D edits are locked.
-  const canEditDraft = canEditPlan && !draftEditLocked;
+  const editAccess = resolveWorkbenchEditAccess({
+    canWriteRole,
+    plan: currentPlan,
+    orders,
+    plans,
+    draftEditLocked,
+  });
+  const isLockedStatus = editAccess.lockedStatus;
+  const lockedBySelectedOrder = editAccess.lockedBySelectedOrder;
+  const canEditPlan = editAccess.canEditPlan;
+  const canEditDraft = editAccess.canEditDraft;
   const effectiveContainers = getEffectiveOperationalContainers(matchedDraft.containers);
   const currentValidationContext: PlanContainerValidationContext = {
     containerSpecs: containers,
@@ -1616,7 +1688,9 @@ export function Workbench3DPage() {
           <div className="flex items-center gap-2 font-medium">
             <AlertTriangle className="h-4 w-4 shrink-0" />
             <span>
-              {t('sp.workbench.versionConflict', { message: activeConflict.message })}
+              {activeConflict.code === 'ORDER_ALREADY_SELECTED'
+                ? t('sp.workbench.orderSelectedConflict', { message: activeConflict.message })
+                : t('sp.workbench.versionConflict', { message: activeConflict.message })}
               {matchedDraft.dirty ? t('sp.workbench.versionConflictLocalBackup') : ''}
             </span>
           </div>
@@ -1731,7 +1805,11 @@ export function Workbench3DPage() {
                       ? t('sp.workbench.lockedStatusReplanHint')
                       : '',
                 })
-              : t('sp.workbench.readOnlyRoleBanner')}
+              : lockedBySelectedOrder
+                ? t('sp.workbench.orderSelectedLockedBanner', {
+                    orderNos: currentPlan.orderNos.join(listSeparator),
+                  })
+                : t('sp.workbench.readOnlyRoleBanner')}
           </span>
         </div>
       )}
@@ -1827,7 +1905,9 @@ export function Workbench3DPage() {
                     <span>
                       {draftEditLocked
                         ? t('sp.workbench.draftEditLocked')
-                        : t('sp.workbench.readOnlyViewportHint')}
+                        : lockedBySelectedOrder
+                          ? t('sp.workbench.orderSelectedLockedHint')
+                          : t('sp.workbench.readOnlyViewportHint')}
                     </span>
                   )}
                 </div>

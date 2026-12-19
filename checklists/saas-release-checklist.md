@@ -23,7 +23,7 @@
   3. 认证刷新原子轮换、改密后旧会话立即失效、`RBAC` + 品牌隔离 + PostgreSQL RLS 跨租户拦截；
   4. 多窗口 `409` 乐观锁保护与 `BIZ_ADMIN` 系统阈值配置即时生效；
   5. 非法 CSV、并发重复算柜/选定/部分作废、断网或会话过期下 3D 未保存草稿保留不白屏。
-- [ ] 切换公制 / 英制（Metric / Imperial）后，表单输入、KPI 卡片与报表展示换算正确。
+- [ ] **（待产品决定，暂不适用）切换公制 / 英制（Metric / Imperial）**：当前统一入口 `src/main.tsx` 仅挂载 `SmartPackApp`，界面中不存在单位制切换入口（`src/smartpack/` 无 `unitSystem` / `imperial` 引用；旧版 `App.tsx` / `SettingsDialog` / `TopBar` 的 `unitSystem` 切换器未挂载），因此本项无法实测、**不按通过计**。是否保留该能力需**产品决定**，工程侧不自行判定：① 若确认随 A2/B1 统一入口正式移除该能力，则将本条标记为「不适用/已移除」并删除验收要求；② 若确认仍需支持，则需在 SmartPack 界面补回切换器并明确表单输入、KPI 卡片与报表的换算验收口径后再纳入验收。决策记录后请同步更新本条与 `docs/changes/20261207-smartpack-saas-backend/merge-acceptance.md` §7。
 
 ## 3. 中英双语与 3D 视口稳定性
 - [ ] 中英文切换（`src/i18n/zh.ts` ↔ `src/i18n/en.ts`）完整检查，无未翻译硬编码业务文案，`src/i18n/i18n.test.ts` 通过；英文会话下 `ORDER_ALREADY_SELECTED` 与 `HARD_CONSTRAINT_FAILED` 错误提示仍保留订单/方案号、柜号与限值数值明细。
