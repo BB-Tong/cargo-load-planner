@@ -1762,6 +1762,7 @@ export const zh: Record<MessageKey, string> = {
   'sp.auth.loginFailed': '登录失败，请稍后重试',
   'sp.auth.changePasswordFailed': '修改密码失败',
   'sp.auth.sessionExpiredNotice': '登录态已过期，请重新登录（未保存的 3D 草稿已自动保留）',
+  'sp.auth.sessionExpiredDraftPreservedSuffix': '（未保存的 3D 草稿已自动保留）',
   'sp.auth.sessionIdentityMismatchNotice': '账号或权限已在其他标签页发生变化，页面已清空本地业务数据并将重新加载',
   'sp.api.err.INVALID_CREDENTIALS': '账号或密码错误，或账号已被禁用',
   'sp.api.err.UNAUTHORIZED': '请先登录系统',

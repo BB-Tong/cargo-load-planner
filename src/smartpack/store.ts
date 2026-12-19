@@ -1193,7 +1193,7 @@ export const useSmartPackStore = create<SmartPackState>((set, get) => {
         nextDirty && contentChanged
           ? getDraftRevision(s.editorDraft) + 1
           : getDraftRevision(s.editorDraft);
-      if (nextDirty) {
+      if (nextDirty && contentChanged) {
         persistDraftSnapshot(
           s.currentUserId,
           s.editorDraft.planId,

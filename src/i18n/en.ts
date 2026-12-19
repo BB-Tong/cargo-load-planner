@@ -1760,6 +1760,7 @@ export const en = {
   'sp.auth.loginFailed': 'Sign in failed. Please try again later',
   'sp.auth.changePasswordFailed': 'Failed to change password',
   'sp.auth.sessionExpiredNotice': 'Session expired. Please sign in again (unsaved 3D drafts have been preserved)',
+  'sp.auth.sessionExpiredDraftPreservedSuffix': ' (unsaved 3D drafts have been preserved)',
   'sp.auth.sessionIdentityMismatchNotice': 'The account or permissions changed in another tab. Local workspace data has been cleared and the page will reload',
   'sp.api.err.INVALID_CREDENTIALS': 'Invalid username, password, or account is disabled',
   'sp.api.err.UNAUTHORIZED': 'Please sign in to continue',

@@ -2,6 +2,7 @@ import { create } from 'zustand';
 import { t } from '../i18n';
 import * as apiClient from './api/client';
 import { ApiError, authApi, setSessionExpiredHandler } from './api/client';
+import { hasSavedDraftInSession } from './draftRecovery';
 import { useSmartPackStore } from './store';
 import type { AuthUser } from './types';
 
@@ -104,11 +105,23 @@ export const useAuthStore = create<AuthState>((set) => ({
   markSessionExpired: (message) => {
     authEpoch += 1;
     notifyApiSessionChanged();
+    // D-7: a 401 expiry passes the specific API error text (e.g. TOKEN_INVALID); when a
+    // session draft backup was preserved, append the dedicated i18n suffix so the login page
+    // tells the planner the unsaved 3D draft is safe. Identity-mismatch notices stay exact.
+    const identityMismatchNotice = t('sp.auth.sessionIdentityMismatchNotice');
+    const draftPreserved = hasSavedDraftInSession();
     useSmartPackStore.getState().clearAuthScope();
+    const baseNotice = message || t('sp.auth.sessionExpiredNotice');
+    const sessionExpiredNotice =
+      draftPreserved &&
+      message !== identityMismatchNotice &&
+      baseNotice !== t('sp.auth.sessionExpiredNotice')
+        ? `${baseNotice}${t('sp.auth.sessionExpiredDraftPreservedSuffix')}`
+        : baseNotice;
     set({
       status: 'unauthenticated',
       user: null,
-      sessionExpiredNotice: message || t('sp.auth.sessionExpiredNotice'),
+      sessionExpiredNotice,
     });
   },
 

@@ -8,8 +8,28 @@ export interface RecoveredDraftRecord {
   containers: SolvedContainer[];
 }
 
+const DRAFT_STORAGE_KEY_PREFIX = 'smartpack:draft:';
+
 export function getDraftStorageKey(userId: string, planId: string): string {
-  return `smartpack:draft:${userId}:${planId}`;
+  return `${DRAFT_STORAGE_KEY_PREFIX}${userId}:${planId}`;
+}
+
+/**
+ * True when any per-user/per-plan draft backup is still present in sessionStorage
+ * (e.g. the unsaved 3D draft preserved when the session expires).
+ */
+export function hasSavedDraftInSession(storage?: Storage | null): boolean {
+  const target = resolveStorage(storage);
+  if (!target) return false;
+  try {
+    for (let i = 0; i < target.length; i += 1) {
+      const key = target.key(i);
+      if (key && key.startsWith(DRAFT_STORAGE_KEY_PREFIX)) return true;
+    }
+  } catch {
+    // ignore storage access errors
+  }
+  return false;
 }
 
 function resolveStorage(storage?: Storage | null): Storage | null {

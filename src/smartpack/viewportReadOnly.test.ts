@@ -1,7 +1,9 @@
-import { beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { clearNativeDragGhost, resolveNativeDragGate } from '../scene/DragController';
 import { useStore } from '../state/store';
+import { integrationApi, masterApi, ordersApi, plansApi } from './api/client';
 import {
+  applyNativeStoreChangeToSmartPackDraft,
   buildSmartPackSourceSignature,
   formatSmartPackSourceSignature,
   pushSmartPackPlanToNativeIfNeeded,
@@ -9,7 +11,9 @@ import {
   resolveSmartPackViewportReadOnly,
   shouldPushSmartPackPlanToNative,
   syncSmartPackPlanToNativeStore,
+  type NativeStoreSyncCursor,
 } from './components/SmartPackViewport';
+import { loadDraftFromSession } from './draftRecovery';
 import { getEffectiveOperationalContainers } from './operationalContainers';
 import {
   OPERATIONAL_SNAPSHOT_KEY,
@@ -22,6 +26,7 @@ import {
   SEED_OCEAN_RULES,
   SEED_REPACK_CONFIG,
 } from './seedData';
+import { getDraftRevision, useSmartPackStore } from './store';
 import type { LoadingPlanCandidate, LoadingUnit, SolvedContainer } from './types';
 
 function makeUnit(id: string, orderId: string, orderNo: string): LoadingUnit {
@@ -640,6 +645,397 @@ describe('native edit write-back signature parity (review-13 P1 #13-1)', () => {
       expect(useStore.getState().past).toHaveLength(1);
     } finally {
       replace.restore();
+    }
+  });
+});
+
+function createMemoryStorage(): Storage {
+  const map = new Map<string, string>();
+  return {
+    get length() {
+      return map.size;
+    },
+    clear() {
+      map.clear();
+    },
+    getItem(key: string) {
+      return map.get(key) ?? null;
+    },
+    key(index: number) {
+      return Array.from(map.keys())[index] ?? null;
+    },
+    removeItem(key: string) {
+      map.delete(key);
+    },
+    setItem(key: string, value: string) {
+      map.set(key, value);
+    },
+  };
+}
+
+function addSecondUnit(
+  plan: LoadingPlanCandidate,
+  unit: LoadingUnit,
+  posXMm: number,
+  posYMm: number,
+): LoadingPlanCandidate {
+  const [ctn] = plan.containers;
+  const template = ctn.placements[0];
+  return {
+    ...plan,
+    containers: [
+      {
+        ...ctn,
+        unitCount: 2,
+        cargoWeightKg: ctn.cargoWeightKg + unit.grossWeightKg,
+        placements: [
+          ...ctn.placements,
+          {
+            ...template,
+            unitId: unit.id,
+            unitCode: unit.unitCode,
+            unitName: unit.unitName,
+            posXMm,
+            posYMm,
+          },
+        ],
+      },
+    ],
+  };
+}
+
+const D1_SCOPE_KEY = 'org-d1:user-d1:LOAD_PLANNER:GAC_AION';
+
+function setupDraftSession(plan: LoadingPlanCandidate, units: LoadingUnit[]): void {
+  useStore.getState().resetSession();
+  useSmartPackStore.getState().resetBusinessData();
+  useSmartPackStore.setState({
+    hydrated: true,
+    currentUserId: 'user-d1',
+    activeScopeKey: D1_SCOPE_KEY,
+    hydratedScopeKey: D1_SCOPE_KEY,
+    containers: SEED_CONTAINERS,
+    units,
+    loadingRule: SEED_LOADING_RULE,
+    repackConfig: SEED_REPACK_CONFIG,
+    oceanRules: SEED_OCEAN_RULES,
+    orders: [],
+    plans: [plan],
+    activePlanId: plan.id,
+    activeTaskNo: plan.taskNo,
+  });
+  useSmartPackStore.getState().openEditorForPlan(plan.id);
+}
+
+function pushPlanWithDraft(plan: LoadingPlanCandidate, units: LoadingUnit[]) {
+  const draft = useSmartPackStore.getState().editorDraft;
+  if (!draft) throw new Error('draft missing');
+  return pushSmartPackPlanToNativeIfNeeded({
+    draftMatchesPlan: true,
+    isReadOnly: false,
+    mode: 'edit',
+    plan,
+    containers: draft.containers,
+    containerSpecs: SEED_CONTAINERS,
+    allUnits: units,
+    loadingRule: SEED_LOADING_RULE,
+    repackConfig: SEED_REPACK_CONFIG,
+    lastPushedSignature: '',
+    activeContainerId: plan.containers[0].id,
+    draftPlanId: plan.id,
+  });
+}
+
+/**
+ * Registers the same native-store subscription the SmartPackViewport effect builds, driving
+ * the exported handler with the real native and SmartPack stores.
+ */
+function subscribeNativeEditSync(plan: LoadingPlanCandidate, units: LoadingUnit[]) {
+  let cursor: NativeStoreSyncCursor = {
+    placements: useStore.getState().plan.placements,
+    selection: useStore.getState().ui.selection,
+  };
+  const writeBackSignatures: string[] = [];
+  const unsub = useStore.subscribe((state) => {
+    cursor = applyNativeStoreChangeToSmartPackDraft({
+      state,
+      cursor,
+      isPushingFromSmartPack: false,
+      plan,
+      containerSpecs: SEED_CONTAINERS,
+      allUnits: units,
+      loadingRule: SEED_LOADING_RULE,
+      repackConfig: SEED_REPACK_CONFIG,
+      orders: [],
+      oceanRules: SEED_OCEAN_RULES,
+      onWriteBackSignature: (signature) => {
+        writeBackSignatures.push(signature);
+      },
+    });
+  });
+  return { unsub, writeBackSignatures, getCursor: () => cursor };
+}
+
+describe('native 3D drag write-back into the SmartPack draft (D-1)', () => {
+  const origWindow = (globalThis as { window?: unknown }).window;
+  let memoryStorage: Storage;
+
+  beforeEach(() => {
+    memoryStorage = createMemoryStorage();
+    (globalThis as { window?: unknown }).window = { sessionStorage: memoryStorage };
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    useStore.getState().resetSession();
+    useSmartPackStore.getState().resetBusinessData();
+    if (origWindow === undefined) {
+      delete (globalThis as { window?: unknown }).window;
+    } else {
+      (globalThis as { window?: unknown }).window = origWindow;
+    }
+  });
+
+  it('keeps the moved geometry when DragController fires moveUnit and select in the same event', () => {
+    const orderId = 'ord-d1-drag';
+    const unit = makeUnit('unit-d1-drag', orderId, 'ORD-D1-DRAG');
+    const plan = makePlan('plan-d1-drag', orderId, unit.id, 1000);
+    const nativeId = `${unit.id}#0`;
+    setupDraftSession(plan, [unit]);
+    pushPlanWithDraft(plan, [unit]);
+
+    // The viewport's render closure still holds the pre-drag containers: React has not
+    // re-rendered between moveUnit and select (both run synchronously in DragController.onUp).
+    const staleRenderClosureContainers = useSmartPackStore.getState().editorDraft!.containers;
+    expect(staleRenderClosureContainers[0].placements[0].posXMm).toBe(1000);
+    expect(useStore.getState().plan.placements[nativeId]?.pos.x).toBeCloseTo(1, 3);
+
+    const sync = subscribeNativeEditSync(plan, [unit]);
+    const replace = spyOnReplacePlan();
+    try {
+      // DragController.onUp: store.moveUnit(...) then store.select([unitId], 'replace').
+      useStore.getState().moveUnit(nativeId, { x: 1.5, y: 0.676, z: 0 });
+      useStore.getState().select([nativeId], 'replace');
+
+      const draft = useSmartPackStore.getState().editorDraft!;
+      // Core invariant: the selection follow-up must not clobber the moved geometry.
+      expect(draft.containers[0].placements[0].posXMm).toBe(1500);
+      expect(draft.containers[0].placements[0].posYMm).toBe(676);
+      expect(draft.containers).not.toBe(staleRenderClosureContainers);
+      expect(staleRenderClosureContainers[0].placements[0].posXMm).toBe(1000);
+      expect(draft.dirty).toBe(true);
+      expect(draft.selectedUnitId).toBe(unit.id);
+      expect(getDraftRevision(draft)).toBe(1);
+      expect(loadDraftFromSession('user-d1', plan.id, memoryStorage)?.containers[0].placements[0].posXMm).toBe(1500);
+
+      // One real native edit -> one undo step; selection does not add history.
+      expect(useStore.getState().past).toHaveLength(1);
+      expect(useStore.getState().future).toHaveLength(0);
+      expect(useStore.getState().plan.placements[nativeId]?.pos.x).toBeCloseTo(1.5, 3);
+
+      // The write-back produced the canonical render signature; the push effect is a no-op,
+      // so no redundant replacePlan clears the undo/redo stacks.
+      expect(sync.writeBackSignatures).toHaveLength(1);
+      const editRender = nextRenderSignature({ plan, containers: draft.containers, unit });
+      expect(sync.writeBackSignatures[0]).toBe(editRender.sourceSignature);
+      const followUpPush = pushSmartPackPlanToNativeIfNeeded({
+        draftMatchesPlan: true,
+        isReadOnly: false,
+        mode: 'edit',
+        plan,
+        containers: draft.containers,
+        containerSpecs: SEED_CONTAINERS,
+        allUnits: [unit],
+        loadingRule: SEED_LOADING_RULE,
+        repackConfig: SEED_REPACK_CONFIG,
+        resolvedInputs: editRender.resolvedInputs,
+        sourceSignature: editRender.sourceSignature,
+        lastPushedSignature: sync.writeBackSignatures[0],
+        activeContainerId: plan.containers[0].id,
+        draftPlanId: plan.id,
+      });
+      expect(followUpPush.pushed).toBe(false);
+      expect(replace.calls).toHaveLength(0);
+      expect(useStore.getState().past).toHaveLength(1);
+      expect(useStore.getState().future).toHaveLength(0);
+    } finally {
+      sync.unsub();
+      replace.restore();
+    }
+  });
+
+  it('saves a v2 whose layout differs from v1 after a native drag and preserves undo/redo', async () => {
+    const orderId = 'ord-d1-save';
+    const unit = makeUnit('unit-d1-save', orderId, 'ORD-D1-SAVE');
+    const plan = makePlan('plan-d1-save', orderId, unit.id, 1000);
+    const nativeId = `${unit.id}#0`;
+    const unitIdOnly = unit.id;
+    setupDraftSession(plan, [unit]);
+    pushPlanWithDraft(plan, [unit]);
+
+    const sync = subscribeNativeEditSync(plan, [unit]);
+    try {
+      useStore.getState().moveUnit(nativeId, { x: 1.5, y: 0.676, z: 0 });
+      useStore.getState().select([nativeId], 'replace');
+      expect(useSmartPackStore.getState().editorDraft!.dirty).toBe(true);
+
+      const saveSpy = vi.spyOn(plansApi, 'saveDraft').mockImplementation(async (_planId, payload) => ({
+        plan: {
+          ...plan,
+          version: 2,
+          currentVersionNo: 2,
+          containers: payload.containers,
+        },
+      }));
+      vi.spyOn(masterApi, 'getAll').mockResolvedValue({
+        containers: SEED_CONTAINERS,
+        parts: [],
+        oceanRules: SEED_OCEAN_RULES,
+        loadingRule: SEED_LOADING_RULE,
+        repackConfig: SEED_REPACK_CONFIG,
+        ruleConfigVersion: 1,
+        thresholds: {
+          maxPalletsPerSolve: 300,
+          solveTimeoutSec: 30,
+          maxCsvFileMb: 5,
+          maxCsvRows: 1000,
+          maxPlanVersions: 20,
+          version: 1,
+          updatedAt: '2026-12-19T00:00:00Z',
+        },
+      });
+      vi.spyOn(ordersApi, 'list').mockResolvedValue({ orders: [], items: [], units: [] });
+      vi.spyOn(plansApi, 'list').mockImplementation(async () => ({
+        plans: [
+          {
+            ...plan,
+            version: 2,
+            currentVersionNo: 2,
+            containers: useSmartPackStore.getState().editorDraft?.containers ?? plan.containers,
+          },
+        ],
+      }));
+      vi.spyOn(integrationApi, 'overview').mockResolvedValue({
+        inboundLogs: [],
+        outboundLogs: [],
+        actualRecords: [],
+      });
+
+      await useSmartPackStore.getState().saveEditorDraft();
+
+      expect(saveSpy).toHaveBeenCalledTimes(1);
+      const [savedPlanId, payload] = saveSpy.mock.calls[0];
+      expect(savedPlanId).toBe(plan.id);
+      expect(payload.expectedVersion).toBe(1);
+      // The saved payload carries the dragged layout, not the stale pre-drag containers.
+      expect(payload.containers[0].placements[0].posXMm).toBe(1500);
+      const v1Layout = plan.containers.map((c) =>
+        c.placements.map((p) => [p.unitId, p.posXMm, p.posYMm, p.posZMm, p.rotated90]),
+      );
+      const v2Layout = payload.containers.map((c) =>
+        c.placements.map((p) => [p.unitId, p.posXMm, p.posYMm, p.posZMm, p.rotated90]),
+      );
+      expect(v2Layout).toEqual([[[unitIdOnly, 1500, 676, 0, false]]]);
+      expect(v2Layout).not.toEqual(v1Layout);
+      expect(JSON.stringify(payload.containers)).not.toBe(JSON.stringify(plan.containers));
+
+      const afterSave = useSmartPackStore.getState();
+      expect(afterSave.editorDraft?.dirty).toBe(false);
+      expect(afterSave.editorDraft?.baseVersion).toBe(2);
+      expect(afterSave.editorDraft?.containers[0].placements[0].posXMm).toBe(1500);
+      expect(afterSave.plans[0]?.version).toBe(2);
+      expect(afterSave.plans[0]?.currentVersionNo).toBe(2);
+      expect(loadDraftFromSession('user-d1', plan.id, memoryStorage)).toBeNull();
+
+      // Native history stays intact: one edit -> past=1, future=0.
+      expect(useStore.getState().past).toHaveLength(1);
+      expect(useStore.getState().future).toHaveLength(0);
+
+      // Undo restores the original position and keeps redo; the write-back does not push a
+      // redundant replacePlan (which would clear the redo stack).
+      const replace = spyOnReplacePlan();
+      try {
+        useStore.getState().undo();
+        expect(useStore.getState().past).toHaveLength(0);
+        expect(useStore.getState().future).toHaveLength(1);
+        expect(useStore.getState().plan.placements[nativeId]?.pos.x).toBeCloseTo(1, 3);
+        expect(useSmartPackStore.getState().editorDraft?.containers[0].placements[0].posXMm).toBe(1000);
+
+        const undoneRender = nextRenderSignature({
+          plan,
+          containers: useSmartPackStore.getState().editorDraft!.containers,
+          unit,
+        });
+        const latestSignature =
+          sync.writeBackSignatures[sync.writeBackSignatures.length - 1];
+        expect(latestSignature).toBe(undoneRender.sourceSignature);
+        const afterUndoPush = pushSmartPackPlanToNativeIfNeeded({
+          draftMatchesPlan: true,
+          isReadOnly: false,
+          mode: 'edit',
+          plan,
+          containers: useSmartPackStore.getState().editorDraft!.containers,
+          containerSpecs: SEED_CONTAINERS,
+          allUnits: [unit],
+          loadingRule: SEED_LOADING_RULE,
+          repackConfig: SEED_REPACK_CONFIG,
+          resolvedInputs: undoneRender.resolvedInputs,
+          sourceSignature: undoneRender.sourceSignature,
+          lastPushedSignature: latestSignature,
+          activeContainerId: plan.containers[0].id,
+          draftPlanId: plan.id,
+        });
+        expect(afterUndoPush.pushed).toBe(false);
+        expect(replace.calls).toHaveLength(0);
+        expect(useStore.getState().future).toHaveLength(1);
+
+        // Redo still replays the dragged position.
+        useStore.getState().redo();
+        expect(useStore.getState().plan.placements[nativeId]?.pos.x).toBeCloseTo(1.5, 3);
+        expect(useStore.getState().past).toHaveLength(1);
+        expect(useStore.getState().future).toHaveLength(0);
+        expect(useSmartPackStore.getState().editorDraft?.containers[0].placements[0].posXMm).toBe(1500);
+      } finally {
+        replace.restore();
+      }
+    } finally {
+      sync.unsub();
+    }
+  });
+
+  it('selection-only changes never rewrite draft containers, dirty state or revision', () => {
+    const orderId = 'ord-d1-select';
+    const unit1 = makeUnit('unit-d1-sel-1', orderId, 'ORD-D1-SEL');
+    const unit2 = makeUnit('unit-d1-sel-2', orderId, 'ORD-D1-SEL');
+    const plan = addSecondUnit(makePlan('plan-d1-select', orderId, unit1.id, 1000), unit2, 2000, 676);
+    setupDraftSession(plan, [unit1, unit2]);
+    pushPlanWithDraft(plan, [unit1, unit2]);
+
+    const draftBefore = useSmartPackStore.getState().editorDraft!;
+    const containersBefore = draftBefore.containers;
+    const snapshotBefore = JSON.stringify(containersBefore);
+    expect(draftBefore.dirty).toBe(false);
+    expect(getDraftRevision(draftBefore)).toBe(0);
+    expect(draftBefore.selectedUnitId).toBe(unit1.id);
+
+    const sync = subscribeNativeEditSync(plan, [unit1, unit2]);
+    try {
+      useStore.getState().select([`${unit2.id}#0`], 'replace');
+
+      const draftAfter = useSmartPackStore.getState().editorDraft!;
+      // Same container reference and bytes: selection must not touch geometry.
+      expect(draftAfter.containers).toBe(containersBefore);
+      expect(JSON.stringify(draftAfter.containers)).toBe(snapshotBefore);
+      expect(draftAfter.containers[0].placements.map((p) => p.posXMm)).toEqual([1000, 2000]);
+      expect(draftAfter.dirty).toBe(false);
+      expect(getDraftRevision(draftAfter)).toBe(0);
+      expect(draftAfter.selectedUnitId).toBe(unit2.id);
+      expect(useStore.getState().past).toHaveLength(0);
+      expect(useStore.getState().future).toHaveLength(0);
+      expect(sync.writeBackSignatures).toHaveLength(0);
+      expect(loadDraftFromSession('user-d1', plan.id, memoryStorage)).toBeNull();
+    } finally {
+      sync.unsub();
     }
   });
 });

@@ -2,6 +2,7 @@ import { Box, ClipboardList, Database, KeyRound, LogOut, Network, Plus, Shield }
 import { useEffect, useState } from 'react';
 import { useI18n } from '../i18n';
 import { Button } from '../ui/common/Button';
+import { Toasts } from '../ui/common/Toasts';
 import { ShellDialogs } from '../ui/shell/ShellDialogs';
 import { useAuthStore, type AuthState } from './authStore';
 import { ChangePasswordModal } from './components/ChangePasswordModal';
@@ -233,6 +234,11 @@ export function SmartPackApp() {
       </main>
 
       <ShellDialogs />
+
+      {/* D-5: native store toasts (e.g. 3D drag rejection reasons from DragController) are only
+          rendered here in the real entry (src/main.tsx mounts SmartPackApp; App.tsx is not
+          reachable from it), so it is mounted exactly once here without duplicating toast stacks. */}
+      <Toasts />
 
       <ChangePasswordModal
         open={user.mustChangePassword || changePwOpen}

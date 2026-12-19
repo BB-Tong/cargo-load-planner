@@ -357,6 +357,90 @@ export function resolveNativeEditWriteBack(params: {
   return { containers, removedUnits: extracted.removedUnits, sourceSignature };
 }
 
+export interface NativeStoreSyncCursor {
+  placements: Plan['placements'];
+  selection: string[];
+}
+
+export interface NativeStoreSyncParams {
+  state: { plan: Plan; ui: { selection: string[] } };
+  cursor: NativeStoreSyncCursor;
+  isPushingFromSmartPack: boolean;
+  plan: LoadingPlanCandidate;
+  containerSpecs: ContainerTypeSpec[];
+  allUnits: LoadingUnit[];
+  loadingRule: LoadingRuleConfig;
+  repackConfig: RepackConfig;
+  orders: Array<Pick<KdOrder, 'id' | 'destCountry' | 'shippingLine'>>;
+  oceanRules: OceanDestRule[];
+  onWriteBackSignature: (signature: string) => void;
+}
+
+/**
+ * Applies a native store notification (3D drag, dock drop, rotate, Delete, Undo/Redo and
+ * selection changes) onto the SmartPack draft (D-1).
+ *
+ * Two invariants:
+ * - The write-back always starts from the latest `editorDraft.containers` rather than the
+ *   viewport's render-closure containers: `DragController.onUp` calls `moveUnit` and then
+ *   `select` synchronously in the same event, so a notification can run before React has
+ *   re-rendered and handed the new containers to the effect. A stale closure used to clobber
+ *   the freshly written-back geometry on the follow-up selection notification.
+ * - A selection-only change never rewrites container geometry; it passes the current draft
+ *   containers by reference so only `selectedUnitId` changes (dirty/revision untouched).
+ */
+export function applyNativeStoreChangeToSmartPackDraft(
+  params: NativeStoreSyncParams,
+): NativeStoreSyncCursor {
+  const { state, cursor } = params;
+  const nextCursor: NativeStoreSyncCursor = {
+    placements: state.plan.placements,
+    selection: state.ui.selection,
+  };
+  if (params.isPushingFromSmartPack || state.plan.id !== params.plan.id) {
+    return nextCursor;
+  }
+  const sp = useSmartPackStore.getState();
+  if (
+    !sp.hydrated ||
+    !sp.activeScopeKey ||
+    sp.hydratedScopeKey !== sp.activeScopeKey ||
+    sp.editorDraft?.planId !== params.plan.id
+  ) {
+    return nextCursor;
+  }
+
+  const selChanged = state.ui.selection !== cursor.selection;
+  const placementsChanged = state.plan.placements !== cursor.placements;
+  if (!selChanged && !placementsChanged) return nextCursor;
+
+  const selectedId = state.ui.selection[0] ? lineIdOfUnit(state.ui.selection[0]) : null;
+  const latestContainers = sp.editorDraft.containers;
+
+  if (placementsChanged) {
+    const writeBack = resolveNativeEditWriteBack({
+      plan: params.plan,
+      plannerPlan: state.plan,
+      prevContainers: latestContainers,
+      containerSpecs: params.containerSpecs,
+      allUnits: params.allUnits,
+      loadingRule: params.loadingRule,
+      repackConfig: params.repackConfig,
+      orders: params.orders,
+      oceanRules: params.oceanRules,
+    });
+    // Update signature with the same canonical formatter the render memo uses so our
+    // own write doesn't trigger a redundant replacePlan loop.
+    params.onWriteBackSignature(writeBack.sourceSignature);
+    useSmartPackStore
+      .getState()
+      .syncDraftFromPlanner(writeBack.containers, writeBack.removedUnits, selectedId, params.plan.id);
+  } else if (selChanged) {
+    useSmartPackStore.getState().syncDraftFromPlanner(latestContainers, null, selectedId, params.plan.id);
+  }
+  return nextCursor;
+}
+
 /**
  * Reuses the native cargo-load-planner 3D Viewport (realistic trucks/containers, warehouse dock,
  * procedural cargo archetypes, drag-and-drop ghosting, forklift loading animation & 2D PlanView).
@@ -392,7 +476,6 @@ export function SmartPackViewport({
     loadingRule,
     repackConfig,
     oceanRules,
-    syncDraftFromPlanner,
   } = useSmartPackStore();
 
   const nativePlanId = useStore((s) => s.plan.id);
@@ -518,57 +601,31 @@ export function SmartPackViewport({
   // Subscribe to native store edits (3D drag, dock drop, R rotate, Delete, Undo/Redo) -> push back to SmartPack
   useEffect(() => {
     if (isReadOnly || !draftMatchesPlan) return;
-    let prevPlacements = useStore.getState().plan.placements;
-    let prevSel = useStore.getState().ui.selection;
+    let cursor: NativeStoreSyncCursor = {
+      placements: useStore.getState().plan.placements,
+      selection: useStore.getState().ui.selection,
+    };
 
     const unsub = useStore.subscribe((state) => {
-      if (pushingFromSmartPack.current || state.plan.id !== plan.id) {
-        prevPlacements = state.plan.placements;
-        prevSel = state.ui.selection;
-        return;
-      }
-      const sp = useSmartPackStore.getState();
-      if (
-        !sp.hydrated ||
-        !sp.activeScopeKey ||
-        sp.hydratedScopeKey !== sp.activeScopeKey ||
-        sp.editorDraft?.planId !== plan.id
-      ) {
-        prevPlacements = state.plan.placements;
-        prevSel = state.ui.selection;
-        return;
-      }
-
-      const selChanged = state.ui.selection !== prevSel;
-      const placementsChanged = state.plan.placements !== prevPlacements;
-      prevSel = state.ui.selection;
-      prevPlacements = state.plan.placements;
-
-      const selectedId = state.ui.selection[0] ? lineIdOfUnit(state.ui.selection[0]) : null;
-
-      if (placementsChanged) {
-        const writeBack = resolveNativeEditWriteBack({
-          plan: latestPlanRef.current,
-          plannerPlan: state.plan,
-          prevContainers: effectiveContainers,
-          containerSpecs,
-          allUnits: units,
-          loadingRule,
-          repackConfig,
-          orders,
-          oceanRules,
-        });
-        // Update signature with the same canonical formatter the render memo uses so our
-        // own write doesn't trigger a redundant replacePlan loop.
-        lastPushedSignature.current = writeBack.sourceSignature;
-        syncDraftFromPlanner(writeBack.containers, writeBack.removedUnits, selectedId, plan.id);
-      } else if (selChanged) {
-        syncDraftFromPlanner(effectiveContainers, null, selectedId, plan.id);
-      }
+      cursor = applyNativeStoreChangeToSmartPackDraft({
+        state,
+        cursor,
+        isPushingFromSmartPack: pushingFromSmartPack.current,
+        plan: latestPlanRef.current,
+        containerSpecs,
+        allUnits: units,
+        loadingRule,
+        repackConfig,
+        orders,
+        oceanRules,
+        onWriteBackSignature: (signature) => {
+          lastPushedSignature.current = signature;
+        },
+      });
     });
 
     return unsub;
-  }, [isReadOnly, draftMatchesPlan, plan.id, plan.destCountry, effectiveContainers, containerSpecs, orders, units, loadingRule, repackConfig, oceanRules, syncDraftFromPlanner]);
+  }, [isReadOnly, draftMatchesPlan, plan.id, plan.destCountry, containerSpecs, orders, units, loadingRule, repackConfig, oceanRules]);
 
   const viewOptions: { value: ViewMode; label: string }[] = [
     { value: '3d', label: '3D 视图' },
