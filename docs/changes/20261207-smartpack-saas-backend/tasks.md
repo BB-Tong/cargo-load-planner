@@ -153,10 +153,10 @@
 - [x] **第 9 轮对抗性复审**。已输出 `review-09.md`（第八轮六项 P0 收敛至仅余 2 项 P0，仍余 13 项 P1 与 2 项 P2，第 9 轮结论为不允许进入合并与上线检查）。 [第 9 轮报告](review-09.md)
 - [x] **第 10 轮对抗性复审**。已输出 `review-10.md`（第九轮 P0 收敛至仅余 1 项地板集中载荷假设问题，另有 13 项 P1 与 2 项 P2，第 10 轮结论为不允许进入合并与上线检查）。 [第 10 轮报告](review-10.md)
 - [x] **第 11 轮对抗性复审**。已输出 `review-11.md`（已核查路径首次实现 P0 清零，第 10 轮 8 个切片代码路径均已落地，余 6 项 P1 与 2 项 P2，待补动态实库与 Compose/TLS 验收后放行）。 [第 11 轮报告](review-11.md)
-- [ ] **实库门禁**。从全新 PG 16 库跑五个实库套件及完整测试，应用角色为非超级用户且无 `BYPASSRLS`。记录结果及关键路由持久化断言。
-- [ ] **容器冷启动与 TLS**。在隔离空数据卷使用非默认数据库角色和含 URI 保留字符的合成密码启动生产 Compose。核对迁移、种子、健康探针、可信 HTTPS 登录和刷新、两类 `Secure`/`HttpOnly` Cookie、明文 API 拒绝、业务读写及重启留存。验收记录使用脱敏输出。 [发布清单部署项](../../../checklists/saas-release-checklist.md#L33)
+- [x] **实库门禁**。从全新 PG 16 库跑五个实库套件及完整测试，应用角色为非超级用户且无 `BYPASSRLS`。记录结果及关键路由持久化断言。（证据：[pg16-gate.md](pg16-gate.md)：全新 PG16 空库 + 全新 `NOINHERIT/NOBYPASSRLS` 角色，7/7 实库套件 44 passed / 0 skipped，完整 `npm test` 628 passed / 0 skipped，`42501`/`409`/`422` 持久化断言与 `forged_rows=0` 探针通过。）
+- [x] **容器冷启动与 TLS**。在隔离空数据卷使用非默认数据库角色和含 URI 保留字符的合成密码启动生产 Compose。核对迁移、种子、健康探针、可信 HTTPS 登录和刷新、两类 `Secure`/`HttpOnly` Cookie、明文 API 拒绝、业务读写及重启留存。验收记录使用脱敏输出。 [发布清单部署项](../../../checklists/saas-release-checklist.md#L33)（证据：[compose-tls-acceptance.md](compose-tls-acceptance.md) 在 `73d8ba8` 上 8 项全过；F-6 合并验收又在隔离项目 `smartpack-f6-acceptance` 全新卷复跑 `deploy.sh` exit 0、重启留存与 HTTPS/明文/RLS 检查，见 [merge-acceptance.md](merge-acceptance.md)。）
 - [x] **第 12 轮对抗性复审**。开干净会话核对 `d3629e0...HEAD` 和 `origin/feat/smartpack-kd...HEAD`，逐项核销第 11 轮 6 项 P1 发现，记录实库、浏览器和 Compose 证据及 P2 处置结果至 `review-12.md`。P0 清零且实库和 Compose 验证通过后，进入发布自检阶段。 [复审流程](../../../prompts/04-adversarial-review.md)（review-12.md 2026-12-18 22:45 生成；tasks.md 上次提交 227bf0a 于 22:43:53，属时间差漏更新；实库/Compose/TLS 证据仍缺） [第 12 轮报告](review-12.md)
-- [ ] **合并验收**。执行发布清单与提案五组端到端场景，记录浏览器视口稳定性、权限、业务持久化和容器重启证据。发布清单的阻断项全部通过后方可合并。 [发布自检](../../../checklists/saas-release-checklist.md) · [提案验收](proposal.md#L123)
+- [ ] **合并验收**。执行发布清单与提案五组端到端场景，记录浏览器视口稳定性、权限、业务持久化和容器重启证据。发布清单的阻断项全部通过后方可合并。 [发布自检](../../../checklists/saas-release-checklist.md) · [提案验收](proposal.md#L123)（**已执行，结论：不可合并（暂缓合并）**。证据与逐项结论见 [merge-acceptance.md](merge-acceptance.md)：真实 Chromium 161 / WebGL2(SwiftShader) 跑完五组场景，场景 1/3/4 与场景 5 中文主流程通过，打印宿主+打印媒体 PDF、步骤表 CSV、重启留存、并发 409、RBAC/RLS/刷新轮换、离线与过期草稿恢复均通过；阻断项未全通过——场景 2"拖拽精调保存 v2"因原生拖拽位移被选择回写覆盖（D-1，v2≡v1）失败，另 D-2/D-3 策略与候选推荐缺陷、§3 英文硬编码与上限错误回落中文（D-6）、§5 `docs/specs/`/`docs/learnings/` 未归档（D-9）、清单 Metric/Imperial 项无对应入口。修复并复验后再勾选。）
 
 ## 明确延后项与已拍板决策
 

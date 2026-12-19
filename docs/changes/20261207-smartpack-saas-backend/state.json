@@ -2,7 +2,7 @@
   "epic": "20261207-smartpack-saas-backend",
   "branch": "feat/smartpack-kd",
   "currentMilestone": "R11-P1",
-  "phase": "fix",
+  "phase": "acceptance",
   "reviewRound": 12,
   "maxReviewRounds": 12,
   "currentSlice": null,
@@ -61,9 +61,16 @@
     {
       "id": "R11-P1",
       "title": "第 11 轮剩余 5 项 P1 收口",
-      "status": "in_progress",
+      "status": "done",
       "humanGateApproved": true,
       "humanGateDecision": "owner 于 2026-12-18 拍板：走「拆 Fix Slice 继续」路线（prompts/06-long-run-handoff.md Prompt B），P1-1~P1-4 与实库/容器门禁由 Orca 侧 Task 依次执行"
+    },
+    {
+      "id": "F-6-MERGE",
+      "title": "合并验收（发布清单 + 提案五组端到端场景）",
+      "status": "blocked",
+      "humanGateApproved": false,
+      "note": "验收已执行并产出 merge-acceptance.md；阻断项未全通过，合并放行建议：不可合并（暂缓合并）"
     }
   ],
   "slices": [
@@ -542,8 +549,41 @@
       "status": "done",
       "commit": null,
       "lastError": null
+    },
+    {
+      "id": "F-6",
+      "milestone": "F-6-MERGE",
+      "status": "done",
+      "commit": null,
+      "lastError": null
     }
   ],
   "blockedReason": null,
-  "updatedAt": "2026-12-19T09:52:00+08:00"
+  "updatedAt": "2026-12-19T11:12:00+08:00",
+  "mergeAcceptance": {
+    "record": "docs/changes/20261207-smartpack-saas-backend/merge-acceptance.md",
+    "executedAt": "2026-12-19T11:10:00+08:00",
+    "head": "b15aae44f736ac4e376c9ba6c235b2a46dec85ab",
+    "checklist": {
+      "total": 19,
+      "passed": 13,
+      "failed": 5,
+      "uncovered": 1
+    },
+    "scenarios": {
+      "s1": "pass",
+      "s2": "fail (D-1 native 3D drag edit clobbered; v2 == v1)",
+      "s3": "pass",
+      "s4": "pass",
+      "s5": "pass-zh-main-flow; en i18n gaps (D-6/D-7)"
+    },
+    "recommendation": "do-not-merge",
+    "blockingFindings": [
+      "D-1",
+      "D-2",
+      "D-3",
+      "D-9"
+    ],
+    "environment": "Chromium (Chrome for Testing 161.0.8219.4) headless, WebGL2 via ANGLE SwiftShader, Playwright 1.66.1 outside repo"
+  }
 }
