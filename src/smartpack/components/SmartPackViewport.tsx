@@ -1,6 +1,7 @@
 import { Forklift, Redo2, RotateCw, Trash2, Undo2 } from 'lucide-react';
 import { useEffect, useMemo, useRef } from 'react';
 import { lineIdOfUnit } from '../../domain/geometry';
+import type { Plan } from '../../domain/types';
 import { t } from '../../i18n';
 import { Viewport } from '../../scene/Viewport';
 import { useStore, type ViewMode } from '../../state/store';
@@ -11,13 +12,20 @@ import { SimulationPanel } from '../../ui/shell/SimulationPanel';
 import { useLoadSimulation } from '../../ui/shell/navigation';
 import { reevaluateContainersWithOceanRules, validateUnitMove } from '../engine';
 import { getEffectiveOperationalContainers } from '../operationalContainers';
-import { extractDraftFromPlannerPlan, resolvePlanPlanningInputs, smartpackToPlannerPlan } from '../plannerBridge';
+import {
+  extractDraftFromPlannerPlan,
+  resolvePlanPlanningInputs,
+  smartpackToPlannerPlan,
+  type ResolvedPlanPlanningInputs,
+} from '../plannerBridge';
 import { useSmartPackStore } from '../store';
 import type {
   ContainerTypeSpec,
+  KdOrder,
   LoadingPlanCandidate,
   LoadingRuleConfig,
   LoadingUnit,
+  OceanDestRule,
   RepackConfig,
   SolvedContainer,
 } from '../types';
@@ -59,6 +67,151 @@ export function shouldPushSmartPackPlanToNative(params: {
   if (!params.draftMatchesPlan) return false;
   if (params.isReadOnly) return true;
   return params.sourceSignature !== params.lastPushedSignature || params.nativePlanId !== params.planId;
+}
+
+export type SmartPackSignaturePlan = Pick<
+  LoadingPlanCandidate,
+  'id' | 'planStatus' | 'version' | 'strategySnapshot'
+>;
+
+export interface SmartPackSourceSignatureParams {
+  plan: SmartPackSignaturePlan;
+  containers: SolvedContainer[];
+  containerSpecs: ContainerTypeSpec[];
+  allUnits: LoadingUnit[];
+  loadingRule: LoadingRuleConfig;
+  repackConfig: RepackConfig;
+}
+
+/**
+ * Single formatter for the SmartPack -> native signature. Both the render-side
+ * `sourceSignature` and the native-edit write-back in the subscription callback must build
+ * their signature through this helper (directly or via `buildSmartPackSourceSignature`);
+ * hand-rolling a second shape makes the two sides never compare equal and triggers a
+ * redundant `replacePlan` after every native 3D edit (review-13 P1 #13-1).
+ */
+export function formatSmartPackSourceSignature(params: {
+  plan: SmartPackSignaturePlan;
+  resolvedInputs: ResolvedPlanPlanningInputs;
+  containers: SolvedContainer[];
+}): string {
+  const effectiveContainers = getEffectiveOperationalContainers(params.containers);
+  return JSON.stringify({
+    planId: params.plan.id,
+    planStatus: params.plan.planStatus,
+    planVersion: params.plan.version ?? null,
+    frozenInput: params.resolvedInputs.frozen
+      ? params.resolvedInputs.operationalSnapshot
+        ? 'snapshot'
+        : 'legacy-synthesized'
+      : 'live',
+    specs: params.resolvedInputs.containerSpecs.map((s) => [
+      s.code,
+      s.innerLengthMm,
+      s.innerWidthMm,
+      s.innerHeightMm,
+      s.doorWidthMm,
+      s.doorHeightMm,
+    ]),
+    units: params.resolvedInputs.allUnits.map((u) => [
+      u.id,
+      u.lengthMm,
+      u.widthMm,
+      u.heightMm,
+      u.grossWeightKg,
+    ]),
+    ctns: effectiveContainers.map((c) => ({
+      id: c.id,
+      code: c.containerCode,
+      pls: c.placements.map((p) => [p.unitId, p.posXMm, p.posYMm, p.posZMm, p.rotated90]),
+    })),
+  });
+}
+
+/**
+ * Computes the canonical SmartPack -> native signature from raw plan inputs. Used by both
+ * the render memo and the native-edit write-back so the two sides cannot drift apart.
+ */
+export function buildSmartPackSourceSignature(params: SmartPackSourceSignatureParams): string {
+  const effectiveContainers = getEffectiveOperationalContainers(params.containers);
+  const resolvedInputs = resolvePlanPlanningInputs({
+    plan: params.plan,
+    containers: effectiveContainers,
+    containerSpecs: params.containerSpecs,
+    allUnits: params.allUnits,
+    loadingRule: params.loadingRule,
+    repackConfig: params.repackConfig,
+  });
+  return formatSmartPackSourceSignature({
+    plan: params.plan,
+    resolvedInputs,
+    containers: effectiveContainers,
+  });
+}
+
+/**
+ * Pushes the SmartPack layout into the native store only when the canonical signature (or
+ * the native plan id, or the read-only lock) requires it. Returns the updated
+ * `lastPushedSignature` so the caller can persist it without recomputing the signature.
+ */
+export function pushSmartPackPlanToNativeIfNeeded(params: {
+  draftMatchesPlan: boolean;
+  isReadOnly: boolean;
+  mode: 'preview' | 'edit';
+  plan: LoadingPlanCandidate;
+  containers: SolvedContainer[];
+  containerSpecs: ContainerTypeSpec[];
+  allUnits: LoadingUnit[];
+  loadingRule: LoadingRuleConfig;
+  repackConfig: RepackConfig;
+  resolvedInputs?: ResolvedPlanPlanningInputs;
+  sourceSignature?: string;
+  lastPushedSignature: string;
+  activeContainerId?: string;
+  draftPlanId?: string | null;
+}): { pushed: boolean; lastPushedSignature: string; sourceSignature: string } {
+  const effectiveContainers = getEffectiveOperationalContainers(params.containers);
+  const resolvedInputs =
+    params.resolvedInputs ??
+    resolvePlanPlanningInputs({
+      plan: params.plan,
+      containers: effectiveContainers,
+      containerSpecs: params.containerSpecs,
+      allUnits: params.allUnits,
+      loadingRule: params.loadingRule,
+      repackConfig: params.repackConfig,
+    });
+  const sourceSignature =
+    params.sourceSignature ??
+    formatSmartPackSourceSignature({
+      plan: params.plan,
+      resolvedInputs,
+      containers: effectiveContainers,
+    });
+  if (
+    !shouldPushSmartPackPlanToNative({
+      draftMatchesPlan: params.draftMatchesPlan,
+      isReadOnly: params.isReadOnly,
+      sourceSignature,
+      lastPushedSignature: params.lastPushedSignature,
+      nativePlanId: useStore.getState().plan.id,
+      planId: params.plan.id,
+    })
+  ) {
+    return { pushed: false, lastPushedSignature: params.lastPushedSignature, sourceSignature };
+  }
+  const pushed = syncSmartPackPlanToNativeStore({
+    mode: params.isReadOnly ? 'preview' : params.mode,
+    plan: params.plan,
+    containers: effectiveContainers,
+    containerSpecs: resolvedInputs.containerSpecs,
+    allUnits: resolvedInputs.allUnits,
+    loadingRule: resolvedInputs.loadingRule,
+    repackConfig: resolvedInputs.repackConfig,
+    activeContainerId: params.activeContainerId,
+    draftPlanId: params.draftPlanId ?? null,
+  });
+  return { pushed, lastPushedSignature: sourceSignature, sourceSignature };
 }
 
 export function syncSmartPackPlanToNativeStore(params: {
@@ -147,6 +300,64 @@ export function annotatePhysicalValidation(
 }
 
 /**
+ * Applies a native 3D edit (drag, dock drop, rotate, Delete, Undo/Redo) back onto the
+ * SmartPack draft and returns the canonical source signature of that write-back. The
+ * signature is built with the same `buildSmartPackSourceSignature` the render memo uses,
+ * so the follow-up push effect sees `sourceSignature === lastPushedSignature` and does not
+ * issue a redundant `replacePlan` (which would duplicate an undo step and clear redo).
+ */
+export function resolveNativeEditWriteBack(params: {
+  plan: LoadingPlanCandidate;
+  plannerPlan: Plan;
+  prevContainers: SolvedContainer[];
+  containerSpecs: ContainerTypeSpec[];
+  allUnits: LoadingUnit[];
+  loadingRule: LoadingRuleConfig;
+  repackConfig: RepackConfig;
+  orders: Array<Pick<KdOrder, 'id' | 'destCountry' | 'shippingLine'>>;
+  oceanRules: OceanDestRule[];
+}): {
+  containers: SolvedContainer[];
+  removedUnits: LoadingUnit[];
+  sourceSignature: string;
+} {
+  const extracted = extractDraftFromPlannerPlan({
+    plannerPlan: params.plannerPlan,
+    prevContainers: getEffectiveOperationalContainers(params.prevContainers),
+    containerSpecs: params.containerSpecs,
+    allUnits: params.allUnits,
+    loadingRule: params.loadingRule,
+    repackConfig: params.repackConfig,
+    strategySnapshot: params.plan.strategySnapshot,
+  });
+  const containers = annotatePhysicalValidation(
+    reevaluateContainersWithOceanRules({
+      containers: extracted.containers,
+      containerSpecs: params.containerSpecs,
+      orders: params.orders,
+      oceanRules: params.oceanRules,
+      loadingRule: params.loadingRule,
+      repackConfig: params.repackConfig,
+      fallbackDestCountry: params.plan.destCountry,
+      strategySnapshot: params.plan.strategySnapshot,
+    }),
+    params.containerSpecs,
+    params.loadingRule,
+    params.repackConfig,
+    params.plan.strategySnapshot,
+  );
+  const sourceSignature = buildSmartPackSourceSignature({
+    plan: params.plan,
+    containers,
+    containerSpecs: params.containerSpecs,
+    allUnits: params.allUnits,
+    loadingRule: params.loadingRule,
+    repackConfig: params.repackConfig,
+  });
+  return { containers, removedUnits: extracted.removedUnits, sourceSignature };
+}
+
+/**
  * Reuses the native cargo-load-planner 3D Viewport (realistic trucks/containers, warehouse dock,
  * procedural cargo archetypes, drag-and-drop ghosting, forklift loading animation & 2D PlanView).
  */
@@ -207,6 +418,11 @@ export function SmartPackViewport({
 
   const pushingFromSmartPack = useRef(false);
   const lastPushedSignature = useRef('');
+  // The native subscription effect is keyed on plan.id/plan.destCountry only; keep the
+  // latest plan so the write-back signature always describes the same plan the render memo
+  // will hash on the next render (including planStatus/version/frozen snapshot inputs).
+  const latestPlanRef = useRef(plan);
+  latestPlanRef.current = plan;
 
   const draftMatchesPlan =
     Boolean(hydrated && activeScopeKey && hydratedScopeKey === activeScopeKey) &&
@@ -227,38 +443,14 @@ export function SmartPackViewport({
     [plan, effectiveContainers, containerSpecs, units, loadingRule, repackConfig],
   );
 
-  // Signature of SmartPack state pushed into native store
+  // Signature of SmartPack state pushed into native store. The native-edit write-back
+  // builds its signature through the same formatter (review-13 P1 #13-1).
   const sourceSignature = useMemo(
     () =>
-      JSON.stringify({
-        planId: plan.id,
-        planStatus: plan.planStatus,
-        planVersion: plan.version ?? null,
-        frozenInput: resolvedInputs.frozen
-          ? resolvedInputs.operationalSnapshot
-            ? 'snapshot'
-            : 'legacy-synthesized'
-          : 'live',
-        specs: resolvedInputs.containerSpecs.map((s) => [
-          s.code,
-          s.innerLengthMm,
-          s.innerWidthMm,
-          s.innerHeightMm,
-          s.doorWidthMm,
-          s.doorHeightMm,
-        ]),
-        units: resolvedInputs.allUnits.map((u) => [
-          u.id,
-          u.lengthMm,
-          u.widthMm,
-          u.heightMm,
-          u.grossWeightKg,
-        ]),
-        ctns: effectiveContainers.map((c) => ({
-          id: c.id,
-          code: c.containerCode,
-          pls: c.placements.map((p) => [p.unitId, p.posXMm, p.posYMm, p.posZMm, p.rotated90]),
-        })),
+      formatSmartPackSourceSignature({
+        plan,
+        resolvedInputs,
+        containers: effectiveContainers,
       }),
     [plan.id, plan.planStatus, plan.version, resolvedInputs, effectiveContainers],
   );
@@ -269,33 +461,25 @@ export function SmartPackViewport({
       lastPushedSignature.current = '';
       return;
     }
-    if (
-      !shouldPushSmartPackPlanToNative({
-        draftMatchesPlan,
-        isReadOnly,
-        sourceSignature,
-        lastPushedSignature: lastPushedSignature.current,
-        nativePlanId: useStore.getState().plan.id,
-        planId: plan.id,
-      })
-    ) {
-      return;
-    }
-    lastPushedSignature.current = sourceSignature;
-    pushingFromSmartPack.current = true;
-
-    syncSmartPackPlanToNativeStore({
-      mode: isReadOnly ? 'preview' : mode,
+    const outcome = pushSmartPackPlanToNativeIfNeeded({
+      draftMatchesPlan,
+      isReadOnly,
+      mode,
       plan,
       containers: effectiveContainers,
-      containerSpecs: resolvedInputs.containerSpecs,
-      allUnits: resolvedInputs.allUnits,
-      loadingRule: resolvedInputs.loadingRule,
-      repackConfig: resolvedInputs.repackConfig,
+      containerSpecs,
+      allUnits: units,
+      loadingRule,
+      repackConfig,
+      resolvedInputs,
+      sourceSignature,
+      lastPushedSignature: lastPushedSignature.current,
       activeContainerId,
       draftPlanId: editorDraft?.planId ?? null,
     });
-
+    lastPushedSignature.current = outcome.lastPushedSignature;
+    if (!outcome.pushed) return;
+    pushingFromSmartPack.current = true;
     queueMicrotask(() => {
       pushingFromSmartPack.current = false;
     });
@@ -305,6 +489,10 @@ export function SmartPackViewport({
     plan,
     effectiveContainers,
     resolvedInputs,
+    containerSpecs,
+    units,
+    loadingRule,
+    repackConfig,
     mode,
     isReadOnly,
     activeContainerId,
@@ -359,41 +547,21 @@ export function SmartPackViewport({
       const selectedId = state.ui.selection[0] ? lineIdOfUnit(state.ui.selection[0]) : null;
 
       if (placementsChanged) {
-        const extracted = extractDraftFromPlannerPlan({
+        const writeBack = resolveNativeEditWriteBack({
+          plan: latestPlanRef.current,
           plannerPlan: state.plan,
           prevContainers: effectiveContainers,
           containerSpecs,
           allUnits: units,
           loadingRule,
           repackConfig,
-          strategySnapshot: plan.strategySnapshot,
+          orders,
+          oceanRules,
         });
-        const reevaluatedContainers = annotatePhysicalValidation(
-          reevaluateContainersWithOceanRules({
-            containers: extracted.containers,
-            containerSpecs,
-            orders,
-            oceanRules,
-            loadingRule,
-            repackConfig,
-            fallbackDestCountry: plan.destCountry,
-            strategySnapshot: plan.strategySnapshot,
-          }),
-          containerSpecs,
-          loadingRule,
-          repackConfig,
-          plan.strategySnapshot,
-        );
-        // Update signature so our own write doesn't trigger a redundant replacePlan loop
-        lastPushedSignature.current = JSON.stringify({
-          planId: plan.id,
-          ctns: reevaluatedContainers.map((c) => ({
-            id: c.id,
-            code: c.containerCode,
-            pls: c.placements.map((p) => [p.unitId, p.posXMm, p.posYMm, p.posZMm, p.rotated90]),
-          })),
-        });
-        syncDraftFromPlanner(reevaluatedContainers, extracted.removedUnits, selectedId, plan.id);
+        // Update signature with the same canonical formatter the render memo uses so our
+        // own write doesn't trigger a redundant replacePlan loop.
+        lastPushedSignature.current = writeBack.sourceSignature;
+        syncDraftFromPlanner(writeBack.containers, writeBack.removedUnits, selectedId, plan.id);
       } else if (selChanged) {
         syncDraftFromPlanner(effectiveContainers, null, selectedId, plan.id);
       }
