@@ -1,3 +1,5 @@
+import livePgTestFiles from './livePgTestFiles.json';
+
 export interface LivePgEnv {
   adminUrl: string;
   appUrl: string;
@@ -16,18 +18,10 @@ export interface LivePgFullConfig {
 
 /**
  * Canonical list of all test files that execute against a live PostgreSQL instance.
- * Keep in sync with `scripts/verify-live-pg-report.mjs`.
+ * Shared single source of truth (`server/db/livePgTestFiles.json`) used by both
+ * tests and `scripts/verify-live-pg-report.mjs`.
  */
-export const LIVE_PG_TEST_FILES = [
-  'server/db/migrate.test.ts',
-  'server/db/rls.integration.test.ts',
-  'server/routes/auth.concurrency.integration.test.ts',
-  'server/routes/orders.active-plan-lock.integration.test.ts',
-  'server/routes/orders.concurrency.integration.test.ts',
-  'server/routes/plans.occupancy.integration.test.ts',
-  'server/routes/plans.solve.integration.test.ts',
-  'server/routes/units.safety.integration.test.ts',
-] as const;
+export const LIVE_PG_TEST_FILES: readonly string[] = livePgTestFiles;
 
 export function isLivePgRequired(env: Record<string, string | undefined> = process.env): boolean {
   const raw = env.REQUIRE_LIVE_PG?.trim().toLowerCase();

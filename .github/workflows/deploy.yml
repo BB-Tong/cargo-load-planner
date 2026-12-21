@@ -20,6 +20,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@v7
         with:
           node-version: 24
@@ -58,6 +60,8 @@ jobs:
       TEST_DATABASE_URL: postgres://smartpack_app:CiApp_a553ff59c6bc2d3f852b@localhost:5432/smartpack_ci
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@v7
         with:
           node-version: 24
@@ -80,8 +84,14 @@ jobs:
           POSTGRES_ADMIN_PASSWORD: CiAdmin_a42d126a7e3de8953132
       - name: Verify CLI migration entry and idempotency
         run: |
+          set -euo pipefail
           DATABASE_URL="$TEST_DATABASE_ADMIN_URL" DATABASE_ADMIN_URL="$TEST_DATABASE_ADMIN_URL" npm run db:migrate
-          DATABASE_URL="$TEST_DATABASE_ADMIN_URL" DATABASE_ADMIN_URL="$TEST_DATABASE_ADMIN_URL" npm run db:migrate
+          second_output="$(DATABASE_URL="$TEST_DATABASE_ADMIN_URL" DATABASE_ADMIN_URL="$TEST_DATABASE_ADMIN_URL" npm run db:migrate)"
+          printf '%s\n' "$second_output"
+          if ! printf '%s\n' "$second_output" | grep -Fxq 'No pending migrations.'; then
+            echo "Expected second db:migrate run to output 'No pending migrations.' (idempotency check failed)." >&2
+            exit 1
+          fi
       - name: Run full suite against live PostgreSQL 16 (zero-skip enforced)
         env:
           REQUIRE_LIVE_PG: "1"
@@ -103,17 +113,14 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@v7
         with:
           node-version: 24
           cache: npm
-      # Pre-existing critical advisory on main: cross-spawn@7.0.6 (Windows-only,
-      # pulled transitively via @react-three/drei -> cross-env; fixable via
-      # `npm audit fix` in a dedicated dependency PR). Keep audit visible without
-      # blocking Docker validation until that lockfile update lands.
-      - name: Audit production dependencies
-        continue-on-error: true
-        run: npm audit --omit=dev --audit-level=high
+      - name: Audit production dependencies (targeted temporary allowlist only)
+        run: node scripts/verify-prod-audit.mjs
       - name: Validate Docker Compose configuration
         env:
           POSTGRES_ADMIN_PASSWORD: ci-compose-validate-admin-pass
