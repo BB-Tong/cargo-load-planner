@@ -4,21 +4,6 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-export const TEMPORARY_AUDIT_ALLOWLIST = Object.freeze({
-  packageName: 'cross-spawn',
-  lockedVersion: '7.0.6',
-  advisoryIds: Object.freeze([
-    'GHSA-ghv9-86vm-4v8m',
-    'GHSA-m6qr-m48x-3xhh',
-    'GHSA-w3gc-668g-rf8f',
-  ]),
-  reason:
-    'Pre-existing Windows-only advisory on main pulled transitively via @react-three/drei -> cross-env -> cross-spawn@7.0.6.',
-  removalCondition:
-    'Upgrade cross-spawn beyond 7.0.6 in package-lock.json via a dedicated `npm audit fix` / Dependabot PR, then remove TEMPORARY_AUDIT_ALLOWLIST from scripts/verify-prod-audit.mjs.',
-});
-
-const ALLOWED_GHSA_SET = new Set(TEMPORARY_AUDIT_ALLOWLIST.advisoryIds);
 const BLOCKING_SEVERITIES = new Set(['high', 'critical']);
 const KNOWN_SEVERITIES = new Set(['info', 'low', 'moderate', 'high', 'critical']);
 const GHSA_URL_RE = /^https:\/\/github\.com\/advisories\/(GHSA-[a-z0-9]{4}-[a-z0-9]{4}-[a-z0-9]{4})$/i;
@@ -84,15 +69,14 @@ function getLockedVersionsForNodes(nodes, lockPackages) {
 
 export function evaluateAuditReport(report, lockPackages) {
   const errors = [];
-  const unallowlisted = [];
-  const allowlistedMap = new Map();
+  const blocked = [];
 
   if (!isPlainObject(report)) {
     return {
       ok: false,
       errors: ['Invalid audit report: root value must be a JSON object.'],
-      unallowlisted: [],
-      allowlisted: [],
+      blocked: [],
+
       metadata: null,
     };
   }
@@ -104,8 +88,8 @@ export function evaluateAuditReport(report, lockPackages) {
     return {
       ok: false,
       errors: [`npm audit reported an execution error: ${summary}`],
-      unallowlisted: [],
-      allowlisted: [],
+      blocked: [],
+
       metadata: null,
     };
   }
@@ -126,8 +110,8 @@ export function evaluateAuditReport(report, lockPackages) {
     return {
       ok: false,
       errors,
-      unallowlisted,
-      allowlisted: [],
+      blocked,
+
       metadata: metaVulns,
     };
   }
@@ -181,44 +165,18 @@ export function evaluateAuditReport(report, lockPackages) {
       const title = typeof viaItem.title === 'string' ? viaItem.title : '(no title)';
       const url = typeof viaItem.url === 'string' ? viaItem.url : '(no url)';
 
-      const allNodesMatchLockedVersion =
-        nodeInfo.ok &&
-        nodeInfo.versions.length > 0 &&
-        nodeInfo.versions.every((n) => n.version === TEMPORARY_AUDIT_ALLOWLIST.lockedVersion);
-
-      const isAllowlisted =
-        entryName === TEMPORARY_AUDIT_ALLOWLIST.packageName &&
-        advisoryPkg === TEMPORARY_AUDIT_ALLOWLIST.packageName &&
-        allNodesMatchLockedVersion &&
-        ghsaId !== null &&
-        ALLOWED_GHSA_SET.has(ghsaId);
-
-      if (isAllowlisted) {
-        if (!allowlistedMap.has(ghsaId)) {
-          allowlistedMap.set(ghsaId, {
-            packageName: entryName,
-            version: TEMPORARY_AUDIT_ALLOWLIST.lockedVersion,
-            ghsaId,
-            severity: viaItem.severity,
-            title,
-            url,
-            nodes: nodeInfo.versions.map((n) => n.nodePath),
-          });
-        }
-      } else {
-        const versionSummary = nodeInfo.ok
-          ? nodeInfo.versions.map((n) => `${n.nodePath}@${n.version}`).join(', ')
-          : `unresolved nodes (${nodeInfo.missingNodes.join(', ')})`;
-        unallowlisted.push({
-          packageName: advisoryPkg,
-          entryName,
-          ghsaId: ghsaId || 'UNKNOWN_GHSA',
-          severity: viaItem.severity,
-          title,
-          url,
-          versionSummary,
-        });
-      }
+      const versionSummary = nodeInfo.ok
+        ? nodeInfo.versions.map((n) => `${n.nodePath}@${n.version}`).join(', ')
+        : `unresolved nodes (${nodeInfo.missingNodes.join(', ')})`;
+      blocked.push({
+        packageName: advisoryPkg,
+        entryName,
+        ghsaId: ghsaId || 'UNKNOWN_GHSA',
+        severity: viaItem.severity,
+        title,
+        url,
+        versionSummary,
+      });
     }
   }
 
@@ -292,12 +250,10 @@ export function evaluateAuditReport(report, lockPackages) {
     );
   }
 
-  const allowlisted = Array.from(allowlistedMap.values());
   return {
-    ok: errors.length === 0 && unallowlisted.length === 0,
+    ok: errors.length === 0 && blocked.length === 0,
     errors,
-    unallowlisted,
-    allowlisted,
+    blocked,
     metadata: metaVulns,
   };
 }
@@ -329,8 +285,8 @@ export function runProdAuditCheck(options = {}) {
     return {
       ok: false,
       errors: [err instanceof Error ? err.message : String(err)],
-      unallowlisted: [],
-      allowlisted: [],
+      blocked: [],
+
       metadata: null,
       exitCode: null,
     };
@@ -341,8 +297,8 @@ export function runProdAuditCheck(options = {}) {
     return {
       ok: false,
       errors: [`Failed to execute npm audit: ${execRes.error.message || String(execRes.error)}`],
-      unallowlisted: [],
-      allowlisted: [],
+      blocked: [],
+
       metadata: null,
       exitCode: execRes.status,
     };
@@ -351,8 +307,8 @@ export function runProdAuditCheck(options = {}) {
     return {
       ok: false,
       errors: [`npm audit terminated unexpectedly by signal: ${execRes.signal}`],
-      unallowlisted: [],
-      allowlisted: [],
+      blocked: [],
+
       metadata: null,
       exitCode: execRes.status,
     };
@@ -365,8 +321,8 @@ export function runProdAuditCheck(options = {}) {
           execRes.stderr?.trim() ? `: ${execRes.stderr.trim()}` : ''
         }`,
       ],
-      unallowlisted: [],
-      allowlisted: [],
+      blocked: [],
+
       metadata: null,
       exitCode: execRes.status,
     };
@@ -381,8 +337,8 @@ export function runProdAuditCheck(options = {}) {
           execRes.stderr?.trim() ? `: ${execRes.stderr.trim()}` : ''
         }`,
       ],
-      unallowlisted: [],
-      allowlisted: [],
+      blocked: [],
+
       metadata: null,
       exitCode: execRes.status,
     };
@@ -399,8 +355,8 @@ export function runProdAuditCheck(options = {}) {
           err instanceof Error ? err.message : String(err)
         }`,
       ],
-      unallowlisted: [],
-      allowlisted: [],
+      blocked: [],
+
       metadata: null,
       exitCode: execRes.status,
     };
@@ -432,16 +388,9 @@ export function formatAuditResult(result) {
     for (const err of result.errors) {
       lines.push(`  [error] ${err}`);
     }
-    for (const item of result.unallowlisted) {
+    for (const item of result.blocked) {
       lines.push(
         `  [blocked] ${item.packageName} (${item.versionSummary}) | ${item.severity.toUpperCase()} | ${item.ghsaId} | ${item.title} | ${item.url}`,
-      );
-    }
-    if (result.allowlisted.length > 0) {
-      lines.push(
-        `  [note] ${result.allowlisted.length} temporary allowlisted advisory(ies) also present (${result.allowlisted
-          .map((a) => `${a.packageName}@${a.version}:${a.ghsaId}`)
-          .join(', ')}).`,
       );
     }
     return lines.join('\n');
@@ -452,28 +401,7 @@ export function formatAuditResult(result) {
     ? `critical=${meta.critical}, high=${meta.high}, moderate=${meta.moderate}, low=${meta.low}, info=${meta.info}`
     : 'unknown counts';
 
-  if (result.allowlisted.length > 0) {
-    lines.push(
-      `[verify-prod-audit] PASSED with temporary targeted allowlist (${countsSummary}; 0 unallowlisted high/critical).`,
-    );
-    lines.push(
-      `[verify-prod-audit] Temporary allowlist scope: ${TEMPORARY_AUDIT_ALLOWLIST.packageName}@${TEMPORARY_AUDIT_ALLOWLIST.lockedVersion} (${TEMPORARY_AUDIT_ALLOWLIST.advisoryIds.join(', ')})`,
-    );
-    for (const item of result.allowlisted) {
-      lines.push(
-        `  - ALLOWLISTED ${item.packageName}@${item.version} [${item.nodes.join(', ')}] | ${item.severity.toUpperCase()} | ${item.ghsaId} | ${item.title} | ${item.url}`,
-      );
-    }
-    lines.push(`[verify-prod-audit] Reason: ${TEMPORARY_AUDIT_ALLOWLIST.reason}`);
-    lines.push(`[verify-prod-audit] Removal condition: ${TEMPORARY_AUDIT_ALLOWLIST.removalCondition}`);
-  } else {
-    lines.push(
-      `[verify-prod-audit] PASSED: 0 high/critical production vulnerabilities (${countsSummary}).`,
-    );
-    lines.push(
-      `[verify-prod-audit] Note: no temporary allowlisted advisories were matched; TEMPORARY_AUDIT_ALLOWLIST in scripts/verify-prod-audit.mjs can now be removed.`,
-    );
-  }
+  lines.push(`[verify-prod-audit] PASSED: 0 high/critical production vulnerabilities (${countsSummary}).`);
   return lines.join('\n');
 }
 

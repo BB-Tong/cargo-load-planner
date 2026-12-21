@@ -1,11 +1,3 @@
-export interface TemporaryAuditAllowlist {
-  readonly packageName: string;
-  readonly lockedVersion: string;
-  readonly advisoryIds: readonly string[];
-  readonly reason: string;
-  readonly removalCondition: string;
-}
-
 export interface AuditMetadataCounts {
   info: number;
   low: number;
@@ -13,16 +5,6 @@ export interface AuditMetadataCounts {
   high: number;
   critical: number;
   total: number;
-}
-
-export interface AllowlistedAdvisory {
-  packageName: string;
-  version: string;
-  ghsaId: string;
-  severity: string;
-  title: string;
-  url: string;
-  nodes: string[];
 }
 
 export interface BlockedAdvisory {
@@ -38,8 +20,7 @@ export interface BlockedAdvisory {
 export interface AuditEvaluationResult {
   ok: boolean;
   errors: string[];
-  unallowlisted: BlockedAdvisory[];
-  allowlisted: AllowlistedAdvisory[];
+  blocked: BlockedAdvisory[];
   metadata: AuditMetadataCounts | null;
 }
 
@@ -62,7 +43,6 @@ export interface ProdAuditRunResult extends AuditEvaluationResult {
   exitCode: number | null;
 }
 
-export const TEMPORARY_AUDIT_ALLOWLIST: TemporaryAuditAllowlist;
 
 export function extractGhsaId(url: unknown): string | null;
 
