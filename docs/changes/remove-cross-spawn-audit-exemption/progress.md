@@ -1,0 +1,11 @@
+# Progress
+
+PR https://github.com/BB-Tong/cargo-load-planner/pull/2 implements the approved final choice cross-spawn@7.1.1. The production path is @react-three/drei@10.7.9 -> cross-env@7.0.3 -> cross-spawn@7.1.1. Only the cross-spawn lockfile entry's version, resolved URL and integrity changed; package.json is unchanged. npm ci verifies registry tarball integrity, and npm ls confirmed the installed version.
+
+Raw production audit for 7.1.1 reports high=0, critical=0, total=0; audit-7.1.1.json retains the report. 7.1.0 is only a failed counterexample: high=1, critical=0, GHSA-w3gc-668g-rf8f affects versions <7.1.1; audit-7.1.0-counterexample.json retains that report. The three exemptions and associated types/output were removed. Existing report structure, dependency-chain and execution-error checks remain; regression tests cover clean/moderate reports, former exemptions, unknown high advisories and selected malformed/abnormal reports. These checks do not establish validity of every conceivable report.
+
+Local Node 24 validation passed npm ci, typecheck, production build and audit gate. Vitest: 56 files / 644 tests passed, 6 files / 41 database tests skipped locally. Actions supplies PG16 and Docker verification. Run https://github.com/BB-Tong/cargo-load-planner/actions/runs/50763085767 covers implementation head 84847d5; ci and security-and-docker passed, live-pg was still running when this final documentation update was prepared. Latest-head checks and exact results will be provided in the PR description and final handoff without further commits solely to update CI tense.
+
+Correction rounds: 2/2. Round 1 restricted the lockfile to cross-spawn and revalidated the approved patch. Round 2 incorporates independent review by correcting stale task/progress statements, recording 7.1.1 as final and 7.1.0 as the failure case, removing internal coordination/temporary-runtime details, and clarifying the limits of existing report validation. No validator expansion or further automatic repair is authorized.
+
+Residual risk: registry audit is a snapshot and upstream Windows fixes are relied on; undisclosed vulnerabilities remain possible. Revert the dedicated implementation commit to roll back, recognizing this restores the vulnerable dependency. Owner retains independent review, required-check configuration and merge responsibility.
