@@ -1,0 +1,10 @@
+[
+  "server/db/migrate.test.ts",
+  "server/db/rls.integration.test.ts",
+  "server/routes/auth.concurrency.integration.test.ts",
+  "server/routes/orders.active-plan-lock.integration.test.ts",
+  "server/routes/orders.concurrency.integration.test.ts",
+  "server/routes/plans.occupancy.integration.test.ts",
+  "server/routes/plans.solve.integration.test.ts",
+  "server/routes/units.safety.integration.test.ts"
+]

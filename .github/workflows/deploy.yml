@@ -13,32 +13,37 @@ permissions:
 
 concurrency:
   group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
   ci:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@v7
         with:
           node-version: 24
           cache: npm
       - run: npm ci
       - run: npm run typecheck
-      - run: npm test
       - run: npm run build
       - run: npm run build:server
+      - name: Verify server bundle syntax
+        run: |
+          node --check dist-server/index.mjs
+          node --check dist-server/packingWorkerEntry.mjs
 
-  # Live PostgreSQL gate (R3-P1-4). Runs on a brand-new, empty database so the
-  # migration entry, the five live-PG suites and their RLS/persistence
-  # assertions are exercised without skips. `npm test`'s globalSetup applies the
-  # schema once before any worker starts.
+  # Live PostgreSQL 16 gate (aligned with deploy/docker-compose.yml & deploy/postgres-init.sql).
+  # Runs on a brand-new, empty postgres:16-alpine database so the CLI migration entry,
+  # all 8 live-PG test files, and the full Vitest suite run with REQUIRE_LIVE_PG=1
+  # and structured JSON zero-skip verification.
   live-pg:
     runs-on: ubuntu-latest
     services:
       postgres:
-        image: postgres:16
+        image: postgres:16-alpine
         env:
           POSTGRES_USER: smartpack_admin
           POSTGRES_PASSWORD: CiAdmin_a42d126a7e3de8953132
@@ -55,30 +60,44 @@ jobs:
       TEST_DATABASE_URL: postgres://smartpack_app:CiApp_a553ff59c6bc2d3f852b@localhost:5432/smartpack_ci
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@v7
         with:
           node-version: 24
           cache: npm
       - run: npm ci
-      # Non-superuser, NOBYPASSRLS runtime role so RLS is actually enforced.
+      # Non-superuser, NOBYPASSRLS runtime role aligned with deploy/postgres-init.sql
+      # so RLS is actually enforced and default privileges cover tables & sequences.
       - name: Provision non-privileged application role
         run: |
           PGPASSWORD="$POSTGRES_ADMIN_PASSWORD" psql -h localhost -U smartpack_admin -d smartpack_ci \
             -v ON_ERROR_STOP=1 \
             -c "CREATE ROLE smartpack_app WITH LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS PASSWORD 'CiApp_a553ff59c6bc2d3f852b';" \
             -c "GRANT CONNECT ON DATABASE smartpack_ci TO smartpack_app;" \
-            -c "GRANT USAGE ON SCHEMA public TO smartpack_app;"
+            -c "GRANT USAGE ON SCHEMA public TO smartpack_app;" \
+            -c "GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO smartpack_app;" \
+            -c "GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO smartpack_app;" \
+            -c "ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO smartpack_app;" \
+            -c "ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT USAGE, SELECT ON SEQUENCES TO smartpack_app;"
         env:
           POSTGRES_ADMIN_PASSWORD: CiAdmin_a42d126a7e3de8953132
-      - run: npm run typecheck
-      - name: Run full suite against the empty live database
+      - name: Verify CLI migration entry and idempotency
         run: |
-          set -o pipefail
-          npm test 2>&1 | tee /tmp/vitest-live.log
-          if grep -qE "Tests +[0-9]+.*[0-9]+ skipped" /tmp/vitest-live.log; then
-            echo "Live-PG suites were skipped; TEST_DATABASE_* wiring is broken." >&2
+          set -euo pipefail
+          DATABASE_URL="$TEST_DATABASE_ADMIN_URL" DATABASE_ADMIN_URL="$TEST_DATABASE_ADMIN_URL" npm run db:migrate
+          second_output="$(DATABASE_URL="$TEST_DATABASE_ADMIN_URL" DATABASE_ADMIN_URL="$TEST_DATABASE_ADMIN_URL" npm run db:migrate)"
+          printf '%s\n' "$second_output"
+          if ! printf '%s\n' "$second_output" | grep -Fxq 'No pending migrations.'; then
+            echo "Expected second db:migrate run to output 'No pending migrations.' (idempotency check failed)." >&2
             exit 1
           fi
+      - name: Run full suite against live PostgreSQL 16 (zero-skip enforced)
+        env:
+          REQUIRE_LIVE_PG: "1"
+        run: |
+          npx vitest run --reporter=default --reporter=json --outputFile=/tmp/vitest-live.json
+          node scripts/verify-live-pg-report.mjs /tmp/vitest-live.json
       - name: Assert migrations applied and RLS role is non-privileged
         run: |
           PGPASSWORD="$POSTGRES_ADMIN_PASSWORD" psql -h localhost -U smartpack_admin -d smartpack_ci \
@@ -89,3 +108,27 @@ jobs:
             | grep -qx t
         env:
           POSTGRES_ADMIN_PASSWORD: CiAdmin_a42d126a7e3de8953132
+
+  security-and-docker:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+      - name: Audit production dependencies (targeted temporary allowlist only)
+        run: node scripts/verify-prod-audit.mjs
+      - name: Validate Docker Compose configuration
+        env:
+          POSTGRES_ADMIN_PASSWORD: ci-compose-validate-admin-pass
+          POSTGRES_APP_PASSWORD: ci-compose-validate-app-pass
+          JWT_SECRET: ci-compose-validate-jwt-secret-32-chars-min
+          DEFAULT_ADMIN_PASSWORD: ci-compose-validate-initial-admin
+        run: docker compose -f deploy/docker-compose.yml config -q
+      - name: Build API production Docker image
+        run: docker build -f deploy/Dockerfile.api -t smartpack-api:ci .
+      - name: Build Web production Docker image
+        run: docker build -f deploy/Dockerfile.web -t smartpack-web:ci .

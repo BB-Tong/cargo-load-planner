@@ -3,12 +3,11 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { buildApp } from '../app';
 import { signAccessToken } from '../auth/jwt';
 import { loadEnv } from '../config/env';
+import { resolveLivePgFull } from '../db/livePgGuard';
 import { runMigrations } from '../db/migrate';
 import { createPool, withTenantTx, withTx, type DbClient, type DbPool, type QueryResultLike } from '../db/pool';
 
-const hasLivePg = Boolean(
-  process.env.TEST_DATABASE_ADMIN_URL && process.env.TEST_DATABASE_URL,
-);
+const livePg = resolveLivePgFull();
 
 interface Deferred<T = void> {
   promise: Promise<T>;
@@ -112,11 +111,10 @@ async function waitForPgLockOrGate(
   return 'gate';
 }
 
-describe.skipIf(!hasLivePg)(
+describe.skipIf(!livePg.enabled)(
   'Live PostgreSQL two-connection concurrency: order brand change vs child writes (P0 #3)',
   () => {
-    const adminUrl = process.env.TEST_DATABASE_ADMIN_URL ?? '';
-    const appUrl = process.env.TEST_DATABASE_URL ?? '';
+    const { adminUrl, appUrl } = livePg;
     const adminPool = createPool(adminUrl);
     const appPool = createPool(appUrl);
     const hooks: PgPoolHooks = {};

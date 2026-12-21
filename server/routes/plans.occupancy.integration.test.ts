@@ -11,13 +11,12 @@ import type { LoadingPlanCandidate } from '../../src/smartpack/types';
 import { buildApp } from '../app';
 import { signAccessToken } from '../auth/jwt';
 import { loadEnv } from '../config/env';
+import { resolveLivePgFull } from '../db/livePgGuard';
 import { runMigrations } from '../db/migrate';
 import { createPool, withTenantTx, withTx, type DbClient, type DbPool } from '../db/pool';
 import { createWorkerPackingRunner } from '../services/packingWorker';
 
-const hasLivePg = Boolean(
-  process.env.TEST_DATABASE_ADMIN_URL && process.env.TEST_DATABASE_URL,
-);
+const livePg = resolveLivePgFull();
 
 function createDeferred<T = void>() {
   let resolve!: (value: T) => void;
@@ -29,11 +28,10 @@ function createDeferred<T = void>() {
   return { promise, resolve, reject };
 }
 
-describe.skipIf(!hasLivePg)(
+describe.skipIf(!livePg.enabled)(
   'Live PostgreSQL order/plan/unit occupancy after select and void (R2-P0-7)',
   () => {
-    const adminUrl = process.env.TEST_DATABASE_ADMIN_URL ?? '';
-    const appUrl = process.env.TEST_DATABASE_URL ?? '';
+    const { adminUrl, appUrl } = livePg;
     const adminPool = createPool(adminUrl);
     const appPool = createPool(appUrl);
     const env = loadEnv({

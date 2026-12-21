@@ -4,12 +4,11 @@ import { buildApp } from '../app';
 import { signAccessToken } from '../auth/jwt';
 import { hashPassword } from '../auth/password';
 import { loadEnv } from '../config/env';
+import { resolveLivePgFull } from '../db/livePgGuard';
 import { runMigrations } from '../db/migrate';
 import { createPool, withTenantTx, withTx, type DbClient } from '../db/pool';
 
-const hasLivePg = Boolean(
-  process.env.TEST_DATABASE_ADMIN_URL && process.env.TEST_DATABASE_URL,
-);
+const livePg = resolveLivePgFull();
 
 function serializeCookies(cookies: Array<{ name: string; value: string }>): string {
   return cookies.map((c) => `${c.name}=${c.value}`).join('; ');
@@ -28,11 +27,10 @@ function applySetCookiesToJar(
   }
 }
 
-describe.skipIf(!hasLivePg)(
+describe.skipIf(!livePg.enabled)(
   'Live PostgreSQL atomic refresh rotation & password-change token revocation (R2-P1-4)',
   () => {
-    const adminUrl = process.env.TEST_DATABASE_ADMIN_URL ?? '';
-    const appUrl = process.env.TEST_DATABASE_URL ?? '';
+    const { adminUrl, appUrl } = livePg;
     const adminPool = createPool(adminUrl);
     const appPool = createPool(appUrl);
     const env = loadEnv({

@@ -12,6 +12,7 @@ import {
   rollbackMigration,
   runMigrations,
 } from './migrate';
+import { resolveLivePgAdmin } from './livePgGuard';
 import { isSeedCliEntry } from './seed';
 import { createPool, type DbClient, type DbPool, type QueryResultLike } from './pool';
 
@@ -187,12 +188,11 @@ describe('runMigrations serializes the whole entry point (R3-P1-4)', () => {
   });
 });
 
-const hasLivePg = Boolean(process.env.TEST_DATABASE_ADMIN_URL);
+const livePg = resolveLivePgAdmin();
 
-describe.skipIf(!hasLivePg)('Live PostgreSQL migration entry serialization (R3-P1-4)', () => {
+describe.skipIf(!livePg.enabled)('Live PostgreSQL migration entry serialization (R3-P1-4)', () => {
   it('concurrent runMigrations calls from separate pools all succeed without unique-key races', async () => {
-    const adminUrl = process.env.TEST_DATABASE_ADMIN_URL ?? '';
-    const pools = Array.from({ length: 5 }, () => createPool(adminUrl));
+    const pools = Array.from({ length: 5 }, () => createPool(livePg.adminUrl));
     try {
       const results = await Promise.all(pools.map((pool) => runMigrations(pool)));
       // Exactly one caller may observe pending migrations on a fresh database;
