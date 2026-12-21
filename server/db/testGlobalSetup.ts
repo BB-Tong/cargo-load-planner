@@ -1,26 +1,28 @@
+import { resolveLivePgAdmin } from './livePgGuard';
 import { runMigrations } from './migrate';
 import { createPool } from './pool';
 
 /**
  * Single live-PG initialization step for the whole Vitest run (R3-P1-4).
  *
- * The five live-PostgreSQL suites each call `runMigrations` in their own
+ * The eight live-PostgreSQL test files each call `runMigrations` in their own
  * `beforeAll`; on a brand-new database those calls raced on the bootstrap
  * `CREATE TABLE IF NOT EXISTS schema_migrations` and failed with a
  * `pg_type_typname_nsp_index` unique violation. `runMigrations` now serializes
  * itself with a database-level advisory lock, and this global setup applies
  * the schema once before any worker starts so the suites only verify.
  *
- * When `TEST_DATABASE_ADMIN_URL` is absent the live suites skip, so this hook
- * is a no-op. When it is present but the database is unreachable or the
- * migration fails, the run fails loudly instead of silently skipping the
- * real-database coverage.
+ * When `TEST_DATABASE_ADMIN_URL` is absent (and `REQUIRE_LIVE_PG` is not
+ * enabled) the live suites skip, so this hook is a no-op. When
+ * `REQUIRE_LIVE_PG` is enabled or the URL is present but the database is
+ * unreachable / migration fails, the run fails loudly instead of silently
+ * skipping the real-database coverage.
  */
 export default async function setup(): Promise<void> {
-  const adminUrl = process.env.TEST_DATABASE_ADMIN_URL?.trim();
-  if (!adminUrl) return;
+  const livePg = resolveLivePgAdmin();
+  if (!livePg.enabled) return;
 
-  const pool = createPool(adminUrl);
+  const pool = createPool(livePg.adminUrl);
   try {
     await pool.query('SELECT 1');
     const applied = await runMigrations(pool);

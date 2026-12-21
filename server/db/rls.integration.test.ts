@@ -13,6 +13,7 @@ import { buildApp } from '../app';
 import { signAccessToken } from '../auth/jwt';
 import { loadEnv } from '../config/env';
 import { createWorkerPackingRunner } from '../services/packingWorker';
+import { resolveLivePgFull } from './livePgGuard';
 import { runMigrations } from './migrate';
 import { createPool, withTenantTx, withTx, type DbClient, type DbPool } from './pool';
 import { runInitialSeed } from './seed';
@@ -256,13 +257,10 @@ describe('PostgreSQL RLS schema, deployment suite & tenant tx guards', () => {
   });
 });
 
-const hasLivePg = Boolean(
-  process.env.TEST_DATABASE_ADMIN_URL && process.env.TEST_DATABASE_URL,
-);
+const livePg = resolveLivePgFull();
 
-describe.skipIf(!hasLivePg)('Live PostgreSQL RLS cross-tenant isolation e2e', () => {
-  const adminUrl = process.env.TEST_DATABASE_ADMIN_URL ?? '';
-  const appUrl = process.env.TEST_DATABASE_URL ?? '';
+describe.skipIf(!livePg.enabled)('Live PostgreSQL RLS cross-tenant isolation e2e', () => {
+  const { adminUrl, appUrl } = livePg;
   const adminPool = createPool(adminUrl);
   const appPool = createPool(appUrl);
   const createdOrgIds: string[] = [];
