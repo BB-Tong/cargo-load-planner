@@ -1,0 +1,6 @@
+- [x] Confirm baseline/clean workspace, read design/spec/learnings, offline install.
+- [x] Red regression for raw producer text rendering.
+- [x] Add optional contract and read-only legacy/new adapters; connect trace, veto, banner.
+- [x] Expand template and compatibility tests.
+- [x] Final browser evidence and full local gates.
+- [x] Local commit prepared for coordinator handoff; independent review remains external.

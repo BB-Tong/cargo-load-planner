@@ -1,3 +1,4 @@
+import { displayRuleTrace, displayVetoReason, isNoFeasibleTrace } from '../ruleTraceDisplay';
 import {
   AlertTriangle,
   Award,
@@ -1258,7 +1259,7 @@ export function Workbench3DPage() {
               locale === 'en'
                 ? localizeCheckLabel(f, locale)
                 : t(HARD_CHECK_LABEL_KEYS[f.code] ?? 'sp.check.UNKNOWN');
-            return `${label}(${localizeCheckActualText(f, locale)} / ${localizeCheckThresholdText(f, locale)})`;
+            return `${f.code} ${label}(${localizeCheckActualText(f, locale)} / ${localizeCheckThresholdText(f, locale)})`;
           })
           .join(listSeparator),
       }),
@@ -1271,8 +1272,8 @@ export function Workbench3DPage() {
   // Domain rule-hit text is emitted by the pure engine layer in zh; this prefix is a
   // machine-matched token used to pick the no-feasible-plan diagnostics, not UI copy.
   const noFeasibleDiagnostics = currentPlan.ruleHits
-    .filter((h) => h.stepNo === 10 && h.action.startsWith('无可行方案：'))
-    .map((h) => h.action);
+    .filter(isNoFeasibleTrace)
+    .map((h) => displayRuleTrace(h, locale).action);
   const currentVersionNo = currentPlan.currentVersionNo ?? 1;
   const plannedVersion = currentPlan.version ?? currentVersionNo;
   const activeConflict =
@@ -1783,9 +1784,7 @@ export function Workbench3DPage() {
             {!hasRecommendedCandidate && (blockerReasons || noFeasibleDiagnostics[0]) && (
               <div>
                 {blockerReasons ||
-                  (locale === 'zh'
-                    ? noFeasibleDiagnostics[0]
-                    : t('sp.workbench.noFeasiblePlanDetail'))}
+                  (noFeasibleDiagnostics[0] || t('sp.workbench.noFeasiblePlanDetail'))}
               </div>
             )}
           </div>
@@ -2258,7 +2257,7 @@ export function Workbench3DPage() {
                     <div className="flex justify-between"><span>{t('sp.workbench.compareTotalCargoWeight')}</span><b>{p.totalCargoKg.toLocaleString()} kg</b></div>
                     <div className="flex justify-between"><span>{t('sp.workbench.compareContainerMix')}</span><b>{p.containers.map((c) => c.containerCode).join('+')}</b></div>
                   </div>
-                  {p.vetoReason && <div className="mt-2 rounded bg-bad-soft p-2 text-[11px] text-bad">{p.vetoReason}</div>}
+                  {p.vetoReason && <div className="mt-2 rounded bg-bad-soft p-2 text-[11px] text-bad">{displayVetoReason(p.vetoReason, locale)}</div>}
                   <div className="mt-3 flex justify-end gap-2">
                     <Button
                       size="sm"
@@ -2311,7 +2310,7 @@ export function Workbench3DPage() {
                 <div key={r.seq} className="rounded-lg border border-line bg-canvas/50 p-2.5">
                   <div className="flex items-center justify-between">
                     <span className="font-semibold text-ink">
-                      {t('sp.workbench.ruleStepLine', { step: r.stepNo, ruleName: r.ruleName })}
+                      {t('sp.workbench.ruleStepLine', { step: r.stepNo, ruleName: displayRuleTrace(r, locale).name })}
                     </span>
                     <span
                       className={`rounded px-1.5 py-0.5 text-[10px] font-semibold ${
@@ -2321,7 +2320,7 @@ export function Workbench3DPage() {
                       {r.result}
                     </span>
                   </div>
-                  <div className="mt-1 text-ink-soft">{r.action}</div>
+                  <div className="mt-1 text-ink-soft">{displayRuleTrace(r, locale).action}</div>
                 </div>
               ))}
             </div>

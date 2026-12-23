@@ -22,7 +22,7 @@
   - 不实现第二套装箱/物理算法；浏览器实时评估与服务端复验均调用 `src/smartpack/engine.ts`（`validateUnitMove`、`evaluateContainer`、`repackSingleContainer`）。
   - 不做坐标轴转换：所有 Z-up（货舱）↔ Y-up（Three.js）转换必须经 `src/scene/coords.ts`，SmartPack 通过 `plannerBridge.ts` 复用原生场景数据结构。
   - 不直接写库；`store.ts` 只通过 `plansApi`/`ordersApi`/`masterApi` 调用后端。
-  - 不在组件中散落业务文案；所有界面文案走 `src/i18n/`（`Workbench3DPage.tsx` 仅保留 1 行引擎匹配 token `无可行方案：`，非 UI 文案）。
+  - 不在组件中散落业务文案；所有界面文案走 `src/i18n/`（旧轨迹模板匹配收口在 `ruleTraceDisplay.ts`）。
 
 ---
 
@@ -152,7 +152,7 @@ SmartPack 草稿 ──smartpackToPlannerPlan/resolvePlanPlanningInputs──▶
 
 ## 7. 已知边界与未决项（当前真相）
 
-- 规则轨迹弹窗仍直接显示引擎 `ruleHits.ruleName/action` 中文（纯引擎规则轨迹未 i18n；`无可行方案：` 前缀同时是页面匹配 token）。
+- 规则轨迹经 `ruleTraceDisplay.ts` 只读适配：优先可选 `traceCode/params`，兼容旧模板；未知旧记录以规则/步骤与事件序号定位并保留原文数据。中文原样显示，英文不写回方案。契约见 `docs/changes/smartpack-closure-g/design.md`。
 - `engine.ts` 的检查文本参与 `containerChecksFreshnessSignature`，不得按 locale 修改引擎输出；英文仅在展示层由 `src/i18n/smartpack.ts` 重建。
 - `CSV_VALIDATION_ERROR.details.rowErrors` 仍原样显示服务端中文（`CSV_*` 通用文案已英文）。
 - 租户/业务数据（订单/托盘/零件名称、用户显示名、`oceanRules.ippcWoodNotice`）按库内原文显示，不属硬编码界面文案。
