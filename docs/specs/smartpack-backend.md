@@ -2,7 +2,7 @@
 
 > **定位**：本文件记录 **SmartPack KD 独立闭环全栈版后端**（`server/` + `deploy/` + `src/smartpack/api/client.ts`）当前已上线/已确认的真实系统状态（Single Source of Truth）。每次变更归档时同步更新，保持精简准确。
 
-- **最后更新**：`2026-12-19`
+- **最后更新**：`2026-12-23`
 - **关联代码目录**：
   - 服务端核心：`server/`（`app.ts`、`index.ts`、`config/`、`db/`、`auth/`、`middleware/`、`routes/`、`services/`）
   - 数据库迁移：`server/db/migrations/0001_init.sql`、`0001_init.down.sql`
@@ -40,7 +40,7 @@
 10. **服务端权威复验**：`PUT /plans/:id/draft`、单柜/整单重排、版本回滚在写入前用同一 `engine.ts`（`evaluateContainer` / `validateUnitMove` / `repackSingleContainer`）重算体检；非法布局/硬约束失败返回 `422`（如 `HARD_CONSTRAINT_FAILED` / `PHYSICAL_VALIDATION_FAILED`）且不写库。
 11. **主数据与策略同源**：`masterInputsFingerprint` / `canonicalJson` 用码元序（`compareCodeUnits`）而非宿主 `localeCompare`；保存草稿与重排会校验主数据输入未变（变更可触发 `STALE_PLAN_INPUTS` 阻断）。
 12. **阈值硬上限**：`system_thresholds` 由 `BIZ_ADMIN` 配置并经边界校验：`maxPalletsPerSolve` 10–1000、`solveTimeoutSec` 5–120、`maxCsvFileMb` 1–20、`maxCsvRows` 10–5000、`maxPlanVersions` 1–100。
-13. **部署安全**：`deploy/postgres-init.sql` 创建非超级用户应用角色（默认 `smartpack_app`，可由 `POSTGRES_APP_USER` 覆盖）并授予表/序列/DEFAULT PRIVILEGES；`deploy.sh` **fail-closed**——三容器须 `healthy` 且 HTTPS 探针（`--cacert`，禁止 `-k/--insecure`）成功才 `exit 0`，否则打印诊断、保留现场（不 `down`）并 `exit 1`；`nginx.conf` 强制 HTTPS/HSTS（`/healthz` 与探针端点按语义处理），明文 API 拒绝/跳转。
+13. **部署安全**：`deploy/postgres-init.sql` 与 `db:migrate -- --initialize-role` 共用显式专用受限角色初始化 SQL；既有角色校验用途、属性及凭据，不改密或接管；迁移根据显式同库不同身份配置协调18张表的46项操作，不预授未来对象；`deploy.sh` **fail-closed**——三容器须 `healthy` 且 HTTPS 探针（`--cacert`，禁止 `-k/--insecure`）成功才 `exit 0`，否则打印诊断、保留现场（不 `down`）并 `exit 1`；`nginx.conf` 强制 HTTPS/HSTS（`/healthz` 与探针端点按语义处理），明文 API 拒绝/跳转。
 14. **日志脱敏**：结构化日志对 Cookie/Authorization/`x-sp-page-session`/口令/Token 字段统一 `[REDACTED]`；查询串中的敏感键脱敏；CSV 公式注入（`= + - @ \t \r`）在步骤表导出中和。
 15. **迁移与备份**：`migrate.ts` 持会话级 advisory lock 串行执行 `server/db/migrations/*.sql`，记录 `schema_migrations`；每步事务化；生产禁止 `--down`；发版前执行 `pg_dump` 并验证可恢复（见 `merge-acceptance.md` §4）。
 
@@ -153,7 +153,7 @@ SELECTED 方案只读（允许打印/步骤表 CSV/查看）；PARTIAL_VOID / VO
 ## 6. 已知边界与未决项（当前真相）
 
 - 依赖审计：`npm audit` 全量 2 critical / `--omit=dev` 1 critical（`vite@8.3.5`、`cross-spawn@7.0.6`）；当前运行时镜像不可达，升级须另开依赖切片并经人工确认（详见 `review-13.md` §d 与 `docs/learnings/smartpack-backend-and-deploy.md`）。
-- `0001_init.sql` 授权块写死 `smartpack_app`；使用非默认 `POSTGRES_APP_USER` 时，生产容器新库由 `deploy/postgres-init.sql` 参数化授权，独立执行迁移须按 `pg16-gate.md` 手工补齐授权。
+- `0001_init.sql` 保持原字节。正式迁移事务内抵消旧 SQL 本次新增的过宽授权，再按明确矩阵授权；无待办亦协调。已有宽 DML/default ACL 仅报告保留，需 Owner 定向批准维护；危险身份、转授权、所有权及迁移表访问会阻断。新身份用显式双 URL 执行 `npm run db:migrate -- --initialize-role`，禁止手工补权。详见 `docs/changes/smartpack-closure-a/`。
 - 刷新轮换后旧 Access JWT 在 15 分钟内仍有效（无状态 JWT 设计，`merge-acceptance.md` D-8 观察）；改密/重置/禁用路径已立即失效。
 - `pg` 在 `Promise.all` 同 client 查询的弃用告警与 `THREE.Clock` 弃用警告为已知非阻断观察。
-- 实库集成套件需在具备 `TEST_DATABASE_*` 的 Pg16 环境运行；默认 `npm test` 跳过 41 例。
+- 实库集成套件需在具备 `TEST_DATABASE_*` 的 Pg16 环境运行；当前普通环境 `npm test` 为648通过、43跳过；本片隔离PG16全套结果与八文件校验见 `docs/changes/smartpack-closure-a/evidence.md`。

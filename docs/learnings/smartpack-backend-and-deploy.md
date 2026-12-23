@@ -17,9 +17,10 @@
 - **触发场景**：用非默认 `POSTGRES_APP_USER`（例如验收用的 `sp_app_f6`）或全新数据库角色直接执行 `server/db/migrate.ts` / `0001_init.sql`，而不是经生产 Compose 首次初始化。
 - **现象与根因**：`server/db/migrations/0001_init.sql:415-423` 的授权块只检查并向 `smartpack_app` 授权（`GRANT USAGE ON SCHEMA`、`GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES`、`ALTER DEFAULT PRIVILEGES ... TABLES`），且不含 `CONNECT` 与序列权限。P0-1 用全新非默认角色跑实库门禁时，必须先手工补齐 `GRANT CONNECT`、`USAGE`、表/序列 `SELECT/INSERT/UPDATE/DELETE` 与 `ALTER DEFAULT PRIVILEGES`（生产容器新库则由 `deploy/postgres-init.sql:38-43` 按 `POSTGRES_APP_USER` 参数化授权，因此不受影响）。
 - **明确规则（以后必须怎么做）**：
-  - 用非默认角色执行独立迁移时，先确认角色存在且通过 `deploy/postgres-init.sql` 或等价 SQL 授予 `CONNECT`、`USAGE`、表/序列 DML 及 `ALTER DEFAULT PRIVILEGES`；验收记录要写明实际授权语句。
-  - 新增迁移若创建新表/序列，需确认默认权限覆盖当前应用角色（或显式授权），并在实库套件断言 19 张表对应用角色均具备所需权限。
-  - 生产绝不把应用角色设为超级用户或 `BYPASSRLS`；迁移拥有者与应用角色必须分离。
+  - 新库必须使用正式初始化入口创建全新专用受限角色，再由显式同库不同身份配置执行迁移；不得用测试或部署手工补 GRANT 换绿灯。
+  - 权限按实际 SQL 逐表逐操作维护；当前18表46项允许，26项拒绝，不授迁移表或未来对象。旧0001保持原文，仅事务内精确抵消本次新增权限；既有漂移另行只读报告与审批。
+  - 测试制造历史损坏等管理夹具使用管理连接；业务请求始终使用运行连接。运行角色没有 DELETE solve_tasks，负例应为42501。
+  - 迁移拥有者与运行身份分离；已有身份无法证明用途、属性和凭据时选新专用身份，不自动接管或改密。
 - **影响范围**：`server/db/migrations/`、`deploy/postgres-init.sql`、实库门禁/部署
 - **证据**：`docs/changes/20261207-smartpack-saas-backend/pg16-gate.md` §3（手工授权语句）与 §续「0001_init.sql 授权块仅写死 smartpack_app」；`server/db/migrations/0001_init.sql:415-423`；`deploy/postgres-init.sql:38-43`；`merge-acceptance.md` §2/§4（`sp_app_f6` 属性实测）。
 

@@ -48,7 +48,7 @@ describe.skipIf(!livePg.enabled)(
     let adminUsername = '';
 
     beforeAll(async () => {
-      await runMigrations(adminPool);
+      await runMigrations(adminPool, { adminUrl, appUrl });
       const suffix = `${Date.now()}-${crypto.randomBytes(3).toString('hex')}`;
       orgCode = `AUTH_ORG_${suffix}`;
       username = `auth_user_${suffix}`;

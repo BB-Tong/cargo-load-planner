@@ -1,7 +1,8 @@
+import * as roleInitialization from './initializeRole';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   extractDroppedTables,
   isEphemeralDatabaseName,
@@ -64,7 +65,11 @@ function createMockMigratePool(
 }
 
 describe('runMigrations serializes the whole entry point (R3-P1-4)', () => {
+  afterEach(() => vi.restoreAllMocks());
   function createMockSerializedPool() {
+    vi.spyOn(roleInitialization, 'verifyRuntimeConnection').mockResolvedValue('runtime');
+    vi.spyOn(roleInitialization, 'coordinatePermissions').mockResolvedValue();
+    vi.spyOn(roleInitialization, 'readLegacyAcl').mockResolvedValue([]);
     const events: string[] = [];
     const applied = new Set<string>();
     let lockHeld = false;
@@ -124,7 +129,7 @@ describe('runMigrations serializes the whole entry point (R3-P1-4)', () => {
   it('takes the advisory lock on a dedicated connection before bootstrap DDL and holds it through every migration', async () => {
     const dir = createTempMigrationsDir();
     const { pool, events } = createMockSerializedPool();
-    const applied = await runMigrations(pool, dir);
+    const applied = await runMigrations(pool, { adminUrl: 'postgres://admin:synthetic@localhost/test', appUrl: 'postgres://runtime:synthetic@localhost/test' }, dir);
     expect(applied).toEqual(['0001_init.sql', '0002_next.sql']);
 
     const lockIdx = events.findIndex((q) => q.startsWith('SELECT pg_advisory_lock'));
@@ -149,13 +154,14 @@ describe('runMigrations serializes the whole entry point (R3-P1-4)', () => {
   it('reads the applied set under the lock and skips already-applied migrations', async () => {
     const dir = createTempMigrationsDir();
     const { pool, events } = createMockSerializedPool();
-    await runMigrations(pool, dir);
+    await runMigrations(pool, { adminUrl: 'postgres://admin:synthetic@localhost/test', appUrl: 'postgres://runtime:synthetic@localhost/test' }, dir);
     events.length = 0;
-    const secondRun = await runMigrations(pool, dir);
+    const secondRun = await runMigrations(pool, { adminUrl: 'postgres://admin:synthetic@localhost/test', appUrl: 'postgres://runtime:synthetic@localhost/test' }, dir);
     expect(secondRun).toEqual([]);
     expect(events.findIndex((q) => q.startsWith('SELECT pg_advisory_lock'))).toBe(0);
     expect(events.some((q) => q.startsWith('INSERT INTO schema_migrations'))).toBe(false);
-    expect(events.some((q) => q === 'BEGIN')).toBe(false);
+    expect(events.filter((q) => q === 'BEGIN')).toHaveLength(1);
+    expect(roleInitialization.coordinatePermissions).toHaveBeenCalled();
   });
 
   it('rolls back a failed migration and still releases the advisory lock', async () => {
@@ -179,7 +185,7 @@ describe('runMigrations serializes the whole entry point (R3-P1-4)', () => {
       },
     };
 
-    await expect(runMigrations(failingPool, dir)).rejects.toThrow(/syntax error/);
+    await expect(runMigrations(failingPool, { adminUrl: 'postgres://admin:synthetic@localhost/test', appUrl: 'postgres://runtime:synthetic@localhost/test' }, dir)).rejects.toThrow(/syntax error/);
     expect(events).toContain('FAILED_DDL');
     expect(events.indexOf('FAILED_DDL')).toBeGreaterThan(events.indexOf('BEGIN'));
     expect(events.indexOf('ROLLBACK')).toBeGreaterThan(events.indexOf('FAILED_DDL'));
@@ -194,7 +200,7 @@ describe.skipIf(!livePg.enabled)('Live PostgreSQL migration entry serialization 
   it('concurrent runMigrations calls from separate pools all succeed without unique-key races', async () => {
     const pools = Array.from({ length: 5 }, () => createPool(livePg.adminUrl));
     try {
-      const results = await Promise.all(pools.map((pool) => runMigrations(pool)));
+      const results = await Promise.all(pools.map((pool) => runMigrations(pool, { adminUrl: livePg.adminUrl, appUrl: process.env.TEST_DATABASE_URL ?? '' })));
       // Exactly one caller may observe pending migrations on a fresh database;
       // every caller must resolve and report only migrations it applied itself.
       for (const applied of results) {

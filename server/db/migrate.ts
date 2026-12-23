@@ -4,6 +4,8 @@ import { fileURLToPath } from 'node:url';
 import { loadEnv, type AppEnv } from '../config/env';
 import { createPool, withTx, type DbPool } from './pool';
 
+import { parseRuntimeIdentity, verifyRuntimeConnection, initializeRole, coordinatePermissions, readLegacyAcl, compensateLegacyAcl, type RuntimeIdentity } from './initializeRole';
+
 export const MIGRATIONS_DIR = path.resolve(process.cwd(), 'server/db/migrations');
 
 export function listUpMigrations(dir: string = MIGRATIONS_DIR): string[] {
@@ -25,9 +27,11 @@ export function listUpMigrations(dir: string = MIGRATIONS_DIR): string[] {
 export const MIGRATION_LOCK_NAMESPACE = 20261207;
 export const MIGRATION_LOCK_ID = 1;
 
-export async function runMigrations(pool: DbPool, dir: string = MIGRATIONS_DIR): Promise<string[]> {
+export async function runMigrations(pool: DbPool, identity: RuntimeIdentity, dir: string = MIGRATIONS_DIR): Promise<string[]> {
+  parseRuntimeIdentity(identity);
   const client = await pool.connect();
   try {
+    const runtimeUser = await verifyRuntimeConnection(client, identity);
     await client.query('SELECT pg_advisory_lock($1, $2)', [
       MIGRATION_LOCK_NAMESPACE,
       MIGRATION_LOCK_ID,
@@ -53,7 +57,10 @@ export async function runMigrations(pool: DbPool, dir: string = MIGRATIONS_DIR):
         const sql = fs.readFileSync(path.join(dir, file), 'utf8');
         await client.query('BEGIN');
         try {
+          const legacyAcl = file === '0001_init.sql' ? await readLegacyAcl(client) : null;
           await client.query(sql);
+          if (legacyAcl) await compensateLegacyAcl(client, legacyAcl);
+          await coordinatePermissions(client, runtimeUser);
           await client.query('INSERT INTO schema_migrations (version) VALUES ($1)', [file]);
           await client.query('COMMIT');
         } catch (err) {
@@ -64,6 +71,14 @@ export async function runMigrations(pool: DbPool, dir: string = MIGRATIONS_DIR):
         newlyApplied.push(file);
       }
 
+      await client.query('BEGIN');
+      try {
+        await coordinatePermissions(client, runtimeUser);
+        await client.query('COMMIT');
+      } catch (err) {
+        await client.query('ROLLBACK');
+        throw err;
+      }
       return newlyApplied;
     } finally {
       await client
@@ -226,6 +241,8 @@ export async function rollbackMigration(
 
 async function main() {
   const env = loadEnv();
+  const identity = { adminUrl: env.DATABASE_ADMIN_URL, appUrl: env.DATABASE_URL };
+  parseRuntimeIdentity(identity);
   const pool = createPool(env.DATABASE_ADMIN_URL);
   try {
     const downIdx = process.argv.indexOf('--down');
@@ -237,6 +254,8 @@ async function main() {
       const ephemeralFlagIdx = process.argv.indexOf('--ephemeral-db');
       const ephemeralDbName =
         ephemeralFlagIdx !== -1 ? process.argv[ephemeralFlagIdx + 1] : process.env.EPHEMERAL_DB_NAME;
+      const validationClient = await pool.connect();
+      try { await verifyRuntimeConnection(validationClient, identity); } finally { validationClient.release(); }
       await rollbackMigration(pool, target, MIGRATIONS_DIR, {
         nodeEnv: env.NODE_ENV,
         allowDestructive:
@@ -247,7 +266,8 @@ async function main() {
       });
       console.log(`Rolled back migration: ${target}`);
     } else {
-      const applied = await runMigrations(pool);
+      if (process.argv.includes('--initialize-role')) await initializeRole(pool, identity);
+      const applied = await runMigrations(pool, identity);
       console.log(applied.length > 0 ? `Applied migrations: ${applied.join(', ')}` : 'No pending migrations.');
     }
   } finally {

@@ -266,7 +266,7 @@ describe.skipIf(!livePg.enabled)('Live PostgreSQL RLS cross-tenant isolation e2e
   const createdOrgIds: string[] = [];
 
   beforeAll(async () => {
-    await runMigrations(adminPool);
+    await runMigrations(adminPool, { adminUrl, appUrl });
     const env = loadEnv({
       ...process.env,
       NODE_ENV: 'test',
