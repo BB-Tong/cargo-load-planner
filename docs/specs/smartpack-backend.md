@@ -146,8 +146,8 @@ SELECTED 方案只读（允许打印/步骤表 CSV/查看）；PARTIAL_VOID / VO
   - `server/auth/pageSession.test.ts`；`src/i18n/i18n.test.ts`（键集/参数一致、错误码文案、源码无硬编码 CJK）。
 - **实库集成套件（需 `TEST_DATABASE_*`；未设置时本地 `npm test` 自动跳过 57 例，属正常）**：
   - 原八文件：`server/db/migrate.test.ts`、`server/db/rls.integration.test.ts`、`server/routes/orders.concurrency.integration.test.ts`、`server/routes/orders.active-plan-lock.integration.test.ts`、`server/routes/plans.occupancy.integration.test.ts`、`server/routes/plans.solve.integration.test.ts`、`server/routes/auth.concurrency.integration.test.ts`、`server/routes/units.safety.integration.test.ts`；名单 `server/db/livePgTestFiles.json` 与 `scripts/verify-live-pg-report.mjs` 保持不变。
-  - 新增权限测试 `server/db/rolePermissions.test.ts`（23 条：SAVEPOINT/并发屏障/不同 owner/危险漂移/默认与非默认矩阵/阶段失败/共享 psql 边界等）按 JSON 文件与断言独立核验；不改变八文件强制名单。
-  - 实库门禁证据见 `docs/changes/20261207-smartpack-saas-backend/pg16-gate.md`（历史 7/7 套件 44 passed）与 `docs/changes/smartpack-closure-a/evidence.md`（当前隔离 PG16 63 文件 711/711、零跳过）。
+  - 新增权限测试 `server/db/rolePermissions.test.ts`（24 条：SAVEPOINT/并发屏障/不同 owner/危险漂移/默认与非默认矩阵/阶段失败/共享 psql 边界/原型链表与列权限负例等；管理员名动态解析）按 JSON 文件与断言独立核验；不改变八文件强制名单。
+  - 实库门禁证据见 `docs/changes/20261207-smartpack-saas-backend/pg16-gate.md`（历史 7/7 套件 44 passed）与 `docs/changes/smartpack-closure-a/evidence.md`（当前隔离 PG16 双全新实例 63 文件 712/712、零跳过）。
 - **容器/TLS 验收证据**：`docs/changes/20261207-smartpack-saas-backend/compose-tls-acceptance.md`、`merge-acceptance.md`。
 
 ---
@@ -158,4 +158,4 @@ SELECTED 方案只读（允许打印/步骤表 CSV/查看）；PARTIAL_VOID / VO
 - `0001_init.sql` 保持原字节（SHA256 `bfbc1f95cca0362e39ac2fc5d1426d3a44f252df7aed3d8568fa51f3c7c57b45`）。正式迁移对字节核实的原版 0001 按原文执行 DDL，并用 SAVEPOINT 隔离尾授权块后 `ROLLBACK TO`/`RELEASE` 只抵消本事务该块效果，再按明确矩阵授权与有效权限核验；无待办仍独立事务协调。写入前只读漂移拒绝目标危险权限（DB CREATE、grant option、未列 DML、默认 ACL/未来转授权、迁移表、无关对象/序列、危险属性/成员/所有权）；旧 `smartpack_app` 既有宽表/序列授权、默认 ACL 与所有权仅报告保留，需 Owner 定向批准维护，不自动撤权。初始化分事务前/回滚/COMMIT 后阶段报告，不虚称未修改；详见 `docs/changes/smartpack-closure-a/`。
 - 刷新轮换后旧 Access JWT 在 15 分钟内仍有效（无状态 JWT 设计，`merge-acceptance.md` D-8 观察）；改密/重置/禁用路径已立即失效。
 - `pg` 在 `Promise.all` 同 client 查询的弃用告警与 `THREE.Clock` 弃用警告为已知非阻断观察。
-- 实库集成套件需在具备 `TEST_DATABASE_*` 的 Pg16 环境运行；当前普通环境 `npm test` 为 654 通过、57 跳过；本轮隔离 PG16（正式 CLI 新建非默认角色、零手工补权）全套 63 文件 711/711 通过（0 失败/跳过/todo），原八文件校验退出 0，`rolePermissions.test.ts` 23 条独立断言通过，详见 `docs/changes/smartpack-closure-a/evidence.md`。本轮未运行真实 Docker/CI，不代表 G3/G4 放行。
+- 实库集成套件需在具备 `TEST_DATABASE_*` 的 Pg16 环境运行；当前普通环境 `npm test` 为 654 通过、58 跳过；本轮隔离 PG16（smartpack_admin 与随机管理员两套全新实例，正式 CLI 新建非默认角色、零手工补权）各为全套 63 文件 712/712 通过（0 失败/跳过/todo），原八文件校验退出 0，`rolePermissions.test.ts` 24 条独立断言通过，详见 `docs/changes/smartpack-closure-a/evidence.md`。本轮未运行真实 Docker/CI，不代表 G3/G4 放行。

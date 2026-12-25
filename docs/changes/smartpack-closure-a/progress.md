@@ -1,10 +1,11 @@
 # A 交接
 
-第二轮整改已完成并通过本机验证，尚未独立复核/G3/Owner 验收。基线 d4ebe8cd5c4778c7188eb4cda91b38949469e167，分支 BB-Tong/closure-a，本地提交 SHA 见 worker_done。
+第二轮第 2/2 轮（N-01 至 N-04）修正已完成并通过本机双全新实例验证，尚未独立复核/G3/Owner 验收。基线 d4ebe8cd5c4778c7188eb4cda91b38949469e167，分支 BB-Tong/closure-a，本地提交 SHA 见 worker_done。
 
-- 核心变化：放弃目录锁与跨会话差集 REVOKE；按批准的 SAVEPOINT 方向在字节核实的原版 `0001_init.sql` 唯一尾块上执行原文、记录脱敏差异、`ROLLBACK TO`/`RELEASE` 并证明精确恢复；写入前只读漂移拒绝危险权限、保留旧角色历史宽权、按 C10 精确认证与复核有效权限；`initializeRole` 核对实际管理连接/同库、分阶段报告并记录脱敏差异；共享 psql 路径补真实 `-f` 首次建角/拒绝存量验证；更新规范与经验库并修正夸大表述。
-- 0001 字节未改（SHA256 `bfbc1f95cca0362e39ac2fc5d1426d3a44f252df7aed3d8568fa51f3c7c57b45`）。未改 `server/db/livePgTestFiles.json` 与报告校验脚本，不降级 CI 门禁。
-- 最终门禁（Node 直接执行等价 package 脚本；node 分发 npm CLI 缺失）：typecheck 0、普通测试 654 通过/57 跳过（0 退出）、双构建与 `node --check` 0、`REQUIRE_LIVE_PG=1` 全套 JSON 63 文件 711/711 通过（0 跳过/失败）、原八文件校验退出 0、新增 `rolePermissions.test.ts` 23/23 独立断言通过、`git diff --check` 0。
-- 新私有实例 `closure-a-final.W1giUU`：正式 CLI 新非默认角色零手工补权，角色属性/无默认 ACL/46 权限项、空残留重入、共享 psql 真实路径、`AUTO_MIGRATE_ON_BOOT=false` 健康 200/错误配置拒绝及真实验证均已记录；证据与日志保留于该目录（凭据/口令文件已移除）。
-- 原证据 `/private/tmp/closure-a-pg16.Vg4ZXa/`、锁探针与 SAVEPOINT 红证保留；自建实例均已停止，明文凭据清理，密文扫描通过。
-- 限制：无真实 Docker/Compose/CI/G3/Owner 操作；未做存量宽 ACL 专项维护；并发未穷举全部外部 DDL 竞争；详见 evidence.md。仅本地提交，无 push/PR/远程库/网络操作。
+- N-01：测试管理员名改为由 isolated.adminUrl 动态解析并在正则转义，消除硬编码 smartpack_admin；随机管理员实例红 22/23 失败于 owner 断言，修复后 23/23 转绿，全文件无硬编码。
+- N-02：`row.name in TABLE_PERMISSIONS` 改为 `Object.hasOwn`；实库负例 `public."constructor"` 与 `public."__proto__"` 由 TypeError 转为结构化 `[dangerous] unrelated-object` 报告，原授权保留。
+- N-04：旧 smartpack_app 列权限仅 SELECT/INSERT/UPDATE 且非 grantable 保留为 retained，其余（含 REFERENCES）统一 dangerous；实库负例与 SELECT 列保留双断言通过。
+- N-03：仅在诊断/差异展示格式化层过滤 pg_catalog/information_schema/pg_toast 的 owned 展示项；ROLE_DIAGNOSTICS_SQL/checkRuntimeRole/漂移判定未改，保存点精确比较显式使用未过滤快照。单文件日志 1,752,386→415,357 字节、最大行 253,256→13,226 字符、系统模式命中 7/6→0。
+- 最终门禁（Node 直跑等价 package 脚本；npm 不可用）：typecheck 两项 0、普通测试 654 通过/58 跳过退出 0、双构建与 node --check 0、两套全新私有 PG16（smartpack_admin 与随机管理员 hrev_adm_c7ac13a9）REQUIRE_LIVE_PG=1 各 63 文件 712/712 通过 0 跳过/失败、原八文件校验均 0、rolePermissions 24/24 独立通过、git diff --check 0。
+- 新证据目录 `/private/tmp/closure-a-final2.8RK9rA`（pg-admin、pg-random）、红证目录 `/private/tmp/closure-a-red-rnd.g55co4` 保留日志；自建实例均已停止、明文凭据移除、日志口令扫描零命中；原 `/private/tmp/closure-a-pg16.Vg4ZXa/` 与上一轮证据保留。
+- 0001 字节未改，未改 livePgTestFiles.json、verify-live-pg-report.mjs、CI、依赖，仅本地提交，无 push/合并/联网/远程库；限制见 evidence.md。

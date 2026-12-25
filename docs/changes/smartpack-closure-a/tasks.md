@@ -9,5 +9,7 @@
 - [x] 共享 psql 真实路径验证与边界说明；`AUTO_MIGRATE_ON_BOOT=false` 最小身份与边界；API 镜像入口文档化
 - [x] 规范、经验库、证据/进度的夸大表述修正与本地提交
 - [x] 最终门禁：typecheck、普通测试、双构建、REQUIRE_LIVE_PG 全套 JSON 与八文件校验、独立权限断言核验、diff 检查、实例关闭与凭据清理
+- [x] 第 2/2 轮 N-01 动态管理员名（随机管理员红转绿）；N-02 Object.hasOwn 与原型链表名负例；N-04 旧角色列级 REFERENCES 统一 dangerous 负例；N-03 仅展示层系统模式过滤与日志瘦身
+- [x] 第 2/2 轮双全新私有 PG16（smartpack_admin 与随机管理员）各 712/712、原八文件校验、typecheck/普通测试/双构建/diff 检查与实例凭据清理
 
 等待 G3 独立专项复核及协调人/Owner 验收；本轮不宣告 G3/G4 通过。

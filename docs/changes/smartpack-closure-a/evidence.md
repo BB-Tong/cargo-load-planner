@@ -37,6 +37,19 @@
   - 初始化阶段：错误 pool 指向 dbA 而配置 dbB 在事务前失败且无新角色/无 DDL；既有角色错密码不改密、旧密码可连；事务内写入后失败回滚（探针表消失、快照/属性/默认 ACL 不变）并重入成功；ROLLBACK 失败报不确定；COMMIT 后真实改密导致连通失败报“可能已提交+Recovery”，不称未修改；脱敏快照/差异覆盖 database/schema/PUBLIC/owner/default ACL/角色属性并验证日志无口令。
   - 共享 psql SQL 执行（经数据库连接执行同一共享 DO 块）：既有角色重跑不改旧密码；无注释、他库用途、危险属性存量角色均拒绝且不改密。
 
+## 第二轮第 2/2 轮（N-01 至 N-04）修正证据
+
+- N-01（红→绿）：随机管理员 `hrev_adm_d9e4c9e3` 私有 PG16 实例 `/private/tmp/closure-a-red-rnd.g55co4` 上，修正前执行 `REQUIRE_LIVE_PG=1 rolePermissions.test.ts` 退出 1（22 通过/1 失败，失败于 `records redacted authorization snapshots...` 的 `owner=smartpack_admin` 断言，日志 `red-n01.log`）。改为由 `isolated.adminUrl` 动态解析 `adminRoleName`，正则使用 `escapeRegExp`，快照监控角色与 owner/ACL 断言强度不变；同实例转绿 23/23（`green-n01.log`），全文件已无硬编码 `smartpack_admin`。
+- N-02（红→绿）：新增实库负例表 `public."constructor"` 与 `public."__proto__"` 授予目标 `SELECT`；修正前断言得到 `allowed.includes is not a function`（`red-n02-n03-n04.log`）。`authorization.ts` 改为 `Object.hasOwn(TABLE_PERMISSIONS, row.name)`；修复后两表均输出结构化 `[dangerous] unrelated-object relation:public.constructor SELECT` / `relation:public.__proto__ SELECT` 报告并拒绝，原授权保留、快照不变（`green-n02-n03-n04-v2.log`）。
+- N-04（红→绿）：旧 `smartpack_app` 列级 `REFERENCES` 修正前被归 retained 且迁移解析成功（`red-n02-n03-n04.log` 中 `promise resolved "[]" instead of rejecting`）。改为旧角色列权限仅 `SELECT/INSERT/UPDATE` 且非 grantable 才 retained，其余（含 `REFERENCES` 等非三类权限）统一 dangerous；实库负例先拒绝 `[dangerous] legacy-role column:public.organizations.id REFERENCES`、快照不变且列权限保留，再验证 `SELECT (code)` 列权限仍 retained、迁移成功（`green-n02-n03-n04-v2.log`）。
+- N-03（可修，仅展示层）：`captureAuthorizationSnapshot` 默认仅在诊断/差异行格式化时过滤系统模式（`pg_catalog`/`information_schema`/`pg_toast`）的 owned relations/namespaces/procedures/types 展示项；`ROLE_DIAGNOSTICS_SQL`、`checkRuntimeRole` 与漂移判定采集口径完全未改。保存点迁移的精确恢复证明显式使用 `filterSystemForDisplay: false` 的原始快照比较，日志差异使用过滤后的展示快照。日志对比：修正前 `red-n02-n03-n04.log` 1,752,386 字节、最大行 253,256 字符、含 7 行 `pg_catalog` 与 6 行 `information_schema`；修正后 `green-n02-n03-n04-v2.log` 415,357 字节、最大行 13,226 字符、两系统模式 0 命中（最终 `pg-random` 全套日志 457,935 字节、0 命中）。
+- 两套全新私有 PG16 最终实库门禁（工具 `/private/tmp/closure-a-pg16.Vg4ZXa/install/bin`；`env -i`；PATH `/private/tmp/node-v24.24.0-darwin-arm64/bin:/usr/bin:/bin:/usr/sbin:/sbin`；两实例均经正式 CLI `--initialize-role` 新建非默认角色、零手工补权）：
+  - `/private/tmp/closure-a-final2.8RK9rA/pg-admin`（管理员 `smartpack_admin`）：CLI 首次 0、重复 0（`No pending migrations.`）；`REQUIRE_LIVE_PG=1` 全套 JSON 退出 0，63 文件 712/712 通过、0 失败/跳过/todo；原八文件校验退出 0（migrate 13、rls 6、auth 4、orders-lock 2、orders-concurrency 4、occupancy 5、solve 19、units 4）；`rolePermissions.test.ts` 独立核验 passed 24/24；日志 `pg-admin/`。
+  - `/private/tmp/closure-a-final2.8RK9rA/pg-random`（随机管理员 `hrev_adm_c7ac13a9`）：CLI 首次 0、重复 0；全套 JSON 退出 0，63 文件 712/712 通过、0 失败/跳过/todo；原八文件校验退出 0（同上 8 文件）；`rolePermissions.test.ts` 独立 passed 24/24；日志 `pg-random/`。
+  - 门禁退出码：typecheck `tsc --noEmit` 0、`tsc -p tsconfig.server.json --noEmit` 0；普通测试退出 0（654 通过/58 跳过）；构建 `tsc` 0、`vite build` 0、esbuild 两产物 0、`node --check` 两产物 0；`git diff --check` 0。`npm` 不可用，沿用 Node 直跑仓内 CLI；原证据、`0001_init.sql` 字节、`livePgTestFiles.json`、`verify-live-pg-report.mjs`、CI 与依赖未改。
+- 清理：`pg-admin`、`pg-random` 与红证实例均已停库并删除明文凭据文件；证据日志经口令扫描零命中；原 `/private/tmp/closure-a-pg16.Vg4ZXa/` 与上一轮 `/private/tmp/closure-a-final.W1giUU/` 证据保留。
+- 未验边界：无真实 Docker/Compose/CI/远程运行；未做 G3/Owner 签收；N-02/N-04 覆盖原型链表名与列权限两类实库负例，未穷举全部 PostgreSQL 列权限类型（列级 `DELETE` 等非标准语法由统一白名单规则拒绝）；N-03 仅改变展示格式化，原始安全采集与拒绝口径未变。
+
 ## 验证范围与限制（不得夸大）
 
 - 未运行真实 Docker/Compose、GitHub Actions 或远程 CI，未 push/合并/联网/改其他分支；未操作已有实例、生产或真实配置。

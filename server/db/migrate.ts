@@ -60,13 +60,15 @@ async function executeLegacyMigration(
   await client.query(plan.prefix);
   await verifyLegacyTailGrantAuthority(client);
 
-  const snapshotOptions = { monitoredRoles };
-  const before = await captureAuthorizationSnapshot(client, snapshotOptions);
+  const rawSnapshotOptions = { monitoredRoles, filterSystemForDisplay: false };
+  const displaySnapshotOptions = { monitoredRoles, filterSystemForDisplay: true };
+  const before = await captureAuthorizationSnapshot(client, rawSnapshotOptions);
+  const beforeDisplay = await captureAuthorizationSnapshot(client, displaySnapshotOptions);
   await client.query('SAVEPOINT legacy_authorization');
-  let afterTail: string[];
+  let afterTailDisplay: string[];
   try {
     await client.query(plan.tail);
-    afterTail = await captureAuthorizationSnapshot(client, snapshotOptions);
+    afterTailDisplay = await captureAuthorizationSnapshot(client, displaySnapshotOptions);
   } catch (err) {
     throw new Error(
       `Legacy 0001 authorization block failed inside savepoint legacy_authorization; the whole migration transaction will be rolled back. Cause: ${
@@ -75,13 +77,13 @@ async function executeLegacyMigration(
     );
   }
 
-  const tailDiff = diffSnapshots(before, afterTail);
+  const tailDiff = diffSnapshots(beforeDisplay, afterTailDisplay);
   logAuthorizationDiff('0001_init legacy authorization block (reverted by savepoint)', tailDiff);
 
   await client.query('ROLLBACK TO SAVEPOINT legacy_authorization');
   await client.query('RELEASE SAVEPOINT legacy_authorization');
 
-  const afterRollback = await captureAuthorizationSnapshot(client, snapshotOptions);
+  const afterRollback = await captureAuthorizationSnapshot(client, rawSnapshotOptions);
   const residualDiff = diffSnapshots(before, afterRollback);
   if (residualDiff.length > 0) {
     throw new Error(

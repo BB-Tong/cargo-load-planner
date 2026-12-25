@@ -127,6 +127,14 @@ function makeRuntimeUrl(adminUrl: string, user: string, password: string): strin
   return url.toString();
 }
 
+function adminRoleName(adminUrl: string): string {
+  return decodeURIComponent(new URL(adminUrl).username);
+}
+
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
 async function ensureDefaultRoleAbsent(admin: PgPool): Promise<void> {
   const res = await admin.query<{ purpose: string | null }>(
     "SELECT shobj_description(oid, 'pg_authid') AS purpose FROM pg_roles WHERE rolname = 'smartpack_app'",
@@ -740,7 +748,7 @@ describe.skipIf(!livePg.enabled)('formal runtime effective privileges', () => {
       await isolated.owner.query('GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO smartpack_app');
       await isolated.owner.query('ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO smartpack_app');
       await isolated.owner.query('ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT USAGE, SELECT ON SEQUENCES TO smartpack_app');
-      const snapshot = async () => snapshotFor(isolated.owner, [isolated.runtimeRole, 'smartpack_app', 'smartpack_admin']);
+      const snapshot = async () => snapshotFor(isolated.owner, [isolated.runtimeRole, 'smartpack_app', adminRoleName(isolated.adminUrl)]);
       const before = await snapshot();
       await expect(runMigrations(isolated.owner, isolated.identity)).resolves.toEqual([]);
       expect(await snapshot()).toEqual(before);
@@ -805,6 +813,45 @@ describe.skipIf(!livePg.enabled)('formal runtime effective privileges', () => {
     }
   });
 
+  it('treats legacy column privileges outside SELECT/INSERT/UPDATE as dangerous and keeps SELECT/INSERT/UPDATE retained', async () => {
+    const admin = createPool(livePg.adminUrl);
+    const isolated = await createIsolatedDatabase(admin, 'closure_a_legacy_column');
+    const defaultPassword = `pw_${randomUUID().replaceAll('-', '')}`;
+    const defaultUrl = makeRuntimeUrl(isolated.adminUrl, 'smartpack_app', defaultPassword);
+    const defaultIdentity: RuntimeIdentity = { adminUrl: isolated.adminUrl, appUrl: defaultUrl };
+    try {
+      await ensureDefaultRoleAbsent(admin);
+      await initializeRole(isolated.owner, defaultIdentity);
+      await initializeRole(isolated.owner, isolated.identity);
+      await expect(runMigrations(isolated.owner, isolated.identity)).resolves.toContain('0001_init.sql');
+      const roles = [isolated.runtimeRole, 'smartpack_app', adminRoleName(isolated.adminUrl)];
+      await isolated.owner.query('GRANT REFERENCES (id) ON TABLE public.organizations TO smartpack_app');
+      const before = await snapshotFor(isolated.owner, roles);
+      await expect(runMigrations(isolated.owner, isolated.identity))
+        .rejects.toThrow(/\[dangerous\] legacy-role column:public\.organizations\.id REFERENCES/);
+      expect(await snapshotFor(isolated.owner, roles)).toEqual(before);
+      const retainedReferences = await isolated.owner.query<{ allowed: boolean }>(
+        "SELECT has_column_privilege($1, 'public.organizations', 'id', 'REFERENCES') AS allowed",
+        ['smartpack_app'],
+      );
+      expect(retainedReferences.rows[0]?.allowed).toBe(true);
+
+      await isolated.owner.query('REVOKE REFERENCES (id) ON TABLE public.organizations FROM smartpack_app');
+      await isolated.owner.query('GRANT SELECT (code) ON TABLE public.organizations TO smartpack_app');
+      const beforeSelect = await snapshotFor(isolated.owner, roles);
+      await expect(runMigrations(isolated.owner, isolated.identity)).resolves.toEqual([]);
+      expect(await snapshotFor(isolated.owner, roles)).toEqual(beforeSelect);
+      const retainedSelect = await isolated.owner.query<{ allowed: boolean }>(
+        "SELECT has_column_privilege($1, 'public.organizations', 'code', 'SELECT') AS allowed",
+        ['smartpack_app'],
+      );
+      expect(retainedSelect.rows[0]?.allowed).toBe(true);
+    } finally {
+      await cleanupIsolated(admin, isolated, [isolated.runtimeRole, 'smartpack_app']);
+      await admin.end();
+    }
+  });
+
   const dangerousCases: Array<{
     name: string;
     fixture: string;
@@ -845,6 +892,20 @@ describe.skipIf(!livePg.enabled)('formal runtime effective privileges', () => {
       expected: /unrelated object/,
       retained: async (admin, _isolated, role) => (await admin.query<{ allowed: boolean }>(
         'SELECT has_table_privilege($1, $2, $3) AS allowed', [role, 'public.closure_sentinel', 'SELECT'])).rows[0]?.allowed === true,
+    },
+    {
+      name: 'target unrelated prototype-key constructor table',
+      fixture: 'CREATE TABLE public."constructor" (id integer); GRANT SELECT ON public."constructor" TO {role}',
+      expected: /\[dangerous\] unrelated-object relation:public\.constructor SELECT/,
+      retained: async (admin, _isolated, role) => (await admin.query<{ allowed: boolean }>(
+        'SELECT has_table_privilege($1, $2, $3) AS allowed', [role, 'public."constructor"', 'SELECT'])).rows[0]?.allowed === true,
+    },
+    {
+      name: 'target unrelated prototype-key __proto__ table',
+      fixture: 'CREATE TABLE public."__proto__" (id integer); GRANT SELECT ON public."__proto__" TO {role}',
+      expected: /\[dangerous\] unrelated-object relation:public\.__proto__ SELECT/,
+      retained: async (admin, _isolated, role) => (await admin.query<{ allowed: boolean }>(
+        'SELECT has_table_privilege($1, $2, $3) AS allowed', [role, 'public."__proto__"', 'SELECT'])).rows[0]?.allowed === true,
     },
     {
       name: 'target sequence privilege',
@@ -1008,7 +1069,7 @@ describe.skipIf(!livePg.enabled)('formal runtime effective privileges', () => {
       const wrongUrl = makeRuntimeUrl(isolated.adminUrl, isolated.runtimeRole, `wrong_${randomUUID().replaceAll('-', '')}`);
       try {
         await initializeRole(isolated.owner, isolated.identity);
-        const before = await snapshotFor(isolated.owner, [isolated.runtimeRole, 'smartpack_admin']);
+        const before = await snapshotFor(isolated.owner, [isolated.runtimeRole, adminRoleName(isolated.adminUrl)]);
         const wrongPasswordError = initializeRole(isolated.owner, { adminUrl: isolated.adminUrl, appUrl: wrongUrl });
         await expect(wrongPasswordError).rejects.toThrow(/failed before transaction[\s\S]*no changes were made/);
         await expect(wrongPasswordError).rejects.toThrow(/initialization failed/);
@@ -1016,7 +1077,7 @@ describe.skipIf(!livePg.enabled)('formal runtime effective privileges', () => {
         try {
           await expect(stillWorks.query('SELECT 1')).resolves.toBeDefined();
         } finally { await stillWorks.end(); }
-        expect(await snapshotFor(isolated.owner, [isolated.runtimeRole, 'smartpack_admin'])).toEqual(before);
+        expect(await snapshotFor(isolated.owner, [isolated.runtimeRole, adminRoleName(isolated.adminUrl)])).toEqual(before);
       } finally {
         await cleanupIsolated(admin, isolated, [isolated.runtimeRole]);
       }
@@ -1043,12 +1104,12 @@ describe.skipIf(!livePg.enabled)('formal runtime effective privileges', () => {
         },
       };
       try {
-        const before = await snapshotFor(rollbackDb.owner, [rollbackDb.runtimeRole, 'smartpack_admin']);
+        const before = await snapshotFor(rollbackDb.owner, [rollbackDb.runtimeRole, adminRoleName(rollbackDb.adminUrl)]);
         await expect(initializeRole(rollbackWrapped, rollbackDb.identity))
           .rejects.toThrow(/transaction rolled back; no role or privilege changes were committed/);
         expect((await admin.query<{ count: string }>('SELECT count(*)::text AS count FROM pg_roles WHERE rolname = $1', [rollbackDb.runtimeRole])).rows[0]?.count).toBe('0');
         expect((await rollbackDb.owner.query("SELECT to_regclass('public.closure_tx_probe') AS object")).rows[0]?.object).toBeNull();
-        expect(await snapshotFor(rollbackDb.owner, [rollbackDb.runtimeRole, 'smartpack_admin'])).toEqual(before);
+        expect(await snapshotFor(rollbackDb.owner, [rollbackDb.runtimeRole, adminRoleName(rollbackDb.adminUrl)])).toEqual(before);
         await expect(initializeRole(rollbackDb.owner, rollbackDb.identity)).resolves.toBeUndefined();
         await expect(runMigrations(rollbackDb.owner, rollbackDb.identity)).resolves.toContain('0001_init.sql');
       } finally {
@@ -1149,21 +1210,28 @@ describe.skipIf(!livePg.enabled)('formal runtime effective privileges', () => {
     const logs: string[] = [];
     const infoSpy = vi.spyOn(console, 'info').mockImplementation((...args: unknown[]) => { logs.push(args.map(String).join(' ')); });
     try {
+      const adminRole = adminRoleName(isolated.adminUrl);
       await isolated.owner.query('ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT SELECT ON TABLES TO PUBLIC');
-      const before = await snapshotFor(isolated.owner, [isolated.runtimeRole, 'smartpack_admin', 'smartpack_app']);
+      const before = await snapshotFor(isolated.owner, [isolated.runtimeRole, adminRole, 'smartpack_app']);
       expect(before.some((line) => line.startsWith('database:'))).toBe(true);
       expect(before.some((line) => line.startsWith('schema:public '))).toBe(true);
       expect(before.some((line) => line.startsWith('default-acl:'))).toBe(true);
-      expect(before.some((line) => line.includes('owner=smartpack_admin'))).toBe(true);
-      expect(before.some((line) => line.startsWith('role:smartpack_admin '))).toBe(true);
+      expect(before.some((line) => line.includes(`owner=${adminRole}`))).toBe(true);
+      expect(before.some((line) => line.startsWith(`role:${adminRole} `))).toBe(true);
+      const roleLines = before.filter((line) => line.startsWith('role:'));
+      expect(roleLines.length).toBeGreaterThan(0);
+      expect(
+        roleLines.every((line) => !line.includes('pg_catalog') && !line.includes('information_schema')),
+      ).toBe(true);
       const beforeText = before.join('\n');
       expect(beforeText).toMatch(/database:.*acl=NULL acl-null=true/);
       expect(beforeText).toMatch(/schema:public owner=pg_database_owner acl=.*pg_database_owner/);
 
       await initializeRole(isolated.owner, isolated.identity);
-      const after = await snapshotFor(isolated.owner, [isolated.runtimeRole, 'smartpack_admin', 'smartpack_app']);
+      const after = await snapshotFor(isolated.owner, [isolated.runtimeRole, adminRole, 'smartpack_app']);
       const afterText = after.join('\n');
-      expect(afterText).toMatch(/database:.*acl=\{=Tc\/smartpack_admin,smartpack_admin=CTc\/smartpack_admin,[^\n]*/);
+      const adminRe = escapeRegExp(adminRole);
+      expect(afterText).toMatch(new RegExp(`database:.*acl=\\{=Tc/${adminRe},${adminRe}=CTc/${adminRe},[^\\n]*`));
       expect(afterText).toMatch(new RegExp(`schema:public .*${isolated.runtimeRole}=U/`));
       const diff = diffSnapshots(before, after);
       expect(diff.some((line) => line.includes(`role:${isolated.runtimeRole}`))).toBe(true);

@@ -211,6 +211,33 @@ export async function checkRuntimeRole(client: DbClient, user: string): Promise<
 
 export interface SnapshotOptions {
   monitoredRoles?: readonly string[];
+  /**
+   * Diagnostic display defaults to filtering system-schema ownership noise
+   * (pg_catalog/information_schema/pg_toast) from role snapshot lines. Set to
+   * false for security-critical exact-state comparisons; the underlying role
+   * diagnostics and drift checks are never filtered.
+   */
+  filterSystemForDisplay?: boolean;
+}
+
+const SYSTEM_DISPLAY_OBJECT_RE = /^"?(?:pg_catalog|information_schema|pg_toast)"?\./;
+const SYSTEM_DISPLAY_NAMESPACE_RE = /^"?(?:pg_catalog|information_schema|pg_toast)"?$/;
+
+/**
+ * Display-only filtering for the large cached diagnostic snapshot. Safety
+ * decisions (checkRuntimeRole and drift inspection) continue to consume the
+ * unfiltered role diagnostics so their collection scope is not narrowed.
+ */
+function filterSystemObjectsForDisplay(value: string | null): string | null {
+  if (!value) return value;
+  const entries = value.split(', ').filter((entry) => !SYSTEM_DISPLAY_OBJECT_RE.test(entry));
+  return entries.length > 0 ? entries.join(', ') : null;
+}
+
+function filterSystemNamespacesForDisplay(value: string | null): string | null {
+  if (!value) return value;
+  const entries = value.split(', ').filter((entry) => !SYSTEM_DISPLAY_NAMESPACE_RE.test(entry));
+  return entries.length > 0 ? entries.join(', ') : null;
 }
 
 export async function captureAuthorizationSnapshot(
@@ -274,16 +301,21 @@ export async function captureAuthorizationSnapshot(
 
   if (monitored.length > 0) {
     const roles = await readRoleDiagnostics(client, monitored);
+    const filterForDisplay = options.filterSystemForDisplay !== false;
     for (const row of roles) {
       const purposeVerified = row.purpose === `smartpack-runtime:${row.database_oid}`;
+      const displayOwnedRelations = filterForDisplay ? filterSystemObjectsForDisplay(row.owned_relations) : row.owned_relations;
+      const displayOwnedNamespaces = filterForDisplay ? filterSystemNamespacesForDisplay(row.owned_namespaces) : row.owned_namespaces;
+      const displayOwnedProcedures = filterForDisplay ? filterSystemObjectsForDisplay(row.owned_procedures) : row.owned_procedures;
+      const displayOwnedTypes = filterForDisplay ? filterSystemObjectsForDisplay(row.owned_types) : row.owned_types;
       lines.push(
         `role:${row.rolname} login=${row.rolcanlogin} super=${row.rolsuper} createdb=${row.rolcreatedb}` +
         ` createrole=${row.rolcreaterole} inherit=${row.rolinherit} replication=${row.rolreplication}` +
         ` bypassrls=${row.rolbypassrls} purpose=${purposeVerified ? 'verified' : 'unverified'}` +
         ` member_of=${row.member_of ?? 'NULL'} has_members=${row.has_members ?? 'NULL'}` +
-        ` owned_relations=${row.owned_relations ?? 'NULL'} owned_namespaces=${row.owned_namespaces ?? 'NULL'}` +
-        ` owned_databases=${row.owned_databases ?? 'NULL'} owned_procedures=${row.owned_procedures ?? 'NULL'}` +
-        ` owned_types=${row.owned_types ?? 'NULL'} owned_default_acl=${row.owned_default_acl ?? 'NULL'}` +
+        ` owned_relations=${displayOwnedRelations ?? 'NULL'} owned_namespaces=${displayOwnedNamespaces ?? 'NULL'}` +
+        ` owned_databases=${row.owned_databases ?? 'NULL'} owned_procedures=${displayOwnedProcedures ?? 'NULL'}` +
+        ` owned_types=${displayOwnedTypes ?? 'NULL'} owned_default_acl=${row.owned_default_acl ?? 'NULL'}` +
         ` grantable_relations=${row.grantable_relations ?? 'NULL'}` +
         ` grantable_namespaces=${row.grantable_namespaces ?? 'NULL'}` +
         ` grantable_databases=${row.grantable_databases ?? 'NULL'}` +
@@ -552,7 +584,7 @@ export async function inspectAuthorizationDrift(
     if (!row.grantee || row.grantee === row.owner) continue;
     const isSequence = row.kind === 'S';
     const object = `relation:${row.schema}.${row.name}`;
-    const isMatrixTable = row.schema === 'public' && !isSequence && row.name in TABLE_PERMISSIONS;
+    const isMatrixTable = row.schema === 'public' && !isSequence && Object.hasOwn(TABLE_PERMISSIONS, row.name);
     const isMigrationTable = row.schema === 'public' && !isSequence && row.name === 'schema_migrations';
     const allowed = isMatrixTable ? (TABLE_PERMISSIONS[row.name as RuntimeTable] as readonly string[]) : [];
 
@@ -651,11 +683,20 @@ export async function inspectAuthorizationDrift(
         detail: 'Explicit PUBLIC column privilege requires approved targeted maintenance',
       });
     } else if (legacyRole && row.grantee === DEFAULT_RUNTIME_ROLE) {
-      pushFinding(findings, {
-        severity: 'retained', scope: 'legacy-role', object, privilege: row.privilege,
-        source: 'direct', grantor: row.grantor, grantable: row.grantable,
-        detail: 'Existing legacy column privilege retained; approved targeted maintenance required',
-      });
+      const retainedLegacyColumn = ['SELECT', 'INSERT', 'UPDATE'].includes(row.privilege) && !row.grantable;
+      if (retainedLegacyColumn) {
+        pushFinding(findings, {
+          severity: 'retained', scope: 'legacy-role', object, privilege: row.privilege,
+          source: 'direct', grantor: row.grantor, grantable: row.grantable,
+          detail: 'Existing legacy column privilege retained; approved targeted maintenance required',
+        });
+      } else {
+        pushFinding(findings, {
+          severity: 'dangerous', scope: 'legacy-role', object, privilege: row.privilege,
+          source: 'direct', grantor: row.grantor, grantable: row.grantable,
+          detail: 'Legacy role column privilege outside the approved SELECT/INSERT/UPDATE set',
+        });
+      }
     }
   }
 
