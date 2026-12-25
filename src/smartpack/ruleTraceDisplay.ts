@@ -17,6 +17,39 @@ const templates = [
   { code: "RECOMMENDED", pattern: /^加权装载率 ([\d.]+)% · 最低柜 ([\d.]+)% · 当量 ([\d.]+) TEU，设为系统推荐$/, fields: ["weightedLoadPct", "minCtnLoadPct", "totalTeu"] },
  ] as const;
 
+const vetoTemplate = templates.find((row) => row.code === 'VETO')!;
+
+/**
+ * Locatable business-source whitelist for English BRACE display. Only exact notices
+ * frozen for the same plan container are exempt from CJK replacement; unknown text is not.
+ */
+export interface RuleTraceIppcSource {
+  containerSeq: number;
+  containerCode?: string;
+  notice: string;
+}
+
+export interface RuleTraceDisplayContext {
+  frozenIppcNotices?: readonly RuleTraceIppcSource[];
+}
+
+function countPlural(value: string | number): string {
+  return Number(value) === 1 ? '' : 's';
+}
+
+function verifiedFrozenIppcNotice(
+  event: RuleTraceEvent,
+  text: string,
+  context?: RuleTraceDisplayContext,
+): boolean {
+  if (typeof event.containerSeq !== 'number' || !context?.frozenIppcNotices?.length) return false;
+  const candidate = text.trim();
+  if (!candidate) return false;
+  return context.frozenIppcNotices.some(
+    (source) => source.containerSeq === event.containerSeq && source.notice.trim() === candidate,
+  );
+}
+
 function scalarParams(params: RuleTraceParams): Record<string, string | number> {
   return Object.fromEntries(Object.entries(params).filter((entry): entry is [string, string | number] =>
     typeof entry[1] === 'string' || typeof entry[1] === 'number'));
@@ -111,7 +144,11 @@ function legacyDiagnostics(text: string, locale: Locale): string {
 }
 
 /** Read-only presentation. No producer text, JSON, or plan signature is rewritten. */
-export function displayRuleTrace(event: RuleTraceEvent, locale: Locale = getLocale()): { name: string; action: string } {
+export function displayRuleTrace(
+  event: RuleTraceEvent,
+  locale: Locale = getLocale(),
+  context?: RuleTraceDisplayContext,
+): { name: string; action: string } {
   let code = event.traceCode;
   let params = event.params ?? {};
   let template = templates.find(row => row.code === code);
@@ -128,6 +165,9 @@ export function displayRuleTrace(event: RuleTraceEvent, locale: Locale = getLoca
   }
   if (template) {
     const values = scalarParams(params);
+    if (typeof values.count === 'string' || typeof values.count === 'number') {
+      values.plural = countPlural(values.count);
+    }
     const name = t(`sp.trace.${template.code}.name` as MessageKey, values, locale);
     const action = t(`sp.trace.${template.code}.action` as MessageKey, values, locale);
     if (locale === 'zh' || !cjk.test(action)) return { name: locale === 'zh' ? event.ruleName : name, action: locale === 'zh' ? event.action : action };
@@ -140,9 +180,9 @@ export function displayRuleTrace(event: RuleTraceEvent, locale: Locale = getLoca
     const raw = event.action.replace(/^(无可行方案：|硬约束失败，不参与推荐与作业输出：)/, '');
     const structured = Array.isArray(params.diagnostics) ? diagnosticText(params.diagnostics, locale) : "";
     let details = structured || legacyDiagnostics(raw, locale);
-    details = details.replace(/存在 (\d+) 个未装托盘/g, (_, count: string) => t('sp.trace.UNPLACED', { count }, locale))
+    details = details.replace(/存在 (\d+) 个未装托盘/g, (_, count: string) => t('sp.trace.UNPLACED', { count, plural: countPlural(count) }, locale))
       .replace('没有满足全部约束的候选方案', t('sp.workbench.noFeasiblePlanDetail', undefined, locale));
-    if (structured && typeof params.unplacedCount === 'number' && params.unplacedCount > 0) details = `${t('sp.trace.UNPLACED', {count: params.unplacedCount}, locale)}; ${details}`;
+    if (structured && typeof params.unplacedCount === 'number' && params.unplacedCount > 0) details = `${t('sp.trace.UNPLACED', {count: params.unplacedCount, plural: countPlural(params.unplacedCount)}, locale)}; ${details}`;
     if (cjk.test(details)) {
       details = `${unknown.name}: ${details.replace(/\p{Script=Han}+/gu, `[${unknown.action}]`)}`;
     }
@@ -158,13 +198,50 @@ export function displayRuleTrace(event: RuleTraceEvent, locale: Locale = getLoca
     if (!cjk.test(details)) return { name: t(noFeasible ? 'sp.trace.NO_FEASIBLE' : 'sp.trace.HARD_FAILURE', undefined, locale), action: t(noFeasible ? 'sp.trace.NO_PREFIX' : 'sp.trace.HARD_PREFIX', { details }, locale) };
   }
   if (event.ruleName === '海运防晃加固预警' || code === 'BRACE') {
-    const action = localizeBraceSuggestion(typeof params.text === 'string' ? params.text : event.action, locale);
+    const braceText = typeof params.text === 'string' ? params.text : event.action;
+    // Only exact frozen-source IPPC notices bound to this plan container may pass through verbatim.
+    if (verifiedFrozenIppcNotice(event, braceText, context)) {
+      return { name: t('sp.trace.BRACE', undefined, locale), action: braceText };
+    }
+    const action = localizeBraceSuggestion(braceText, locale);
     if (!cjk.test(action)) return { name: t('sp.trace.BRACE', undefined, locale), action };
   }
   if (!cjk.test(event.ruleName + event.action)) return { name: event.ruleName, action: event.action };
   return unknown;
 }
 
-export function displayVetoReason(action: string, locale: Locale = getLocale()): string {
-  return displayRuleTrace({ seq: 0, stepNo: 10, ruleNo: null, ruleName: '第10步否决条款', action, result: 'TRIGGERED' }, locale).action;
+/** Match the original veto rule event by exact action, preferring step-10/VETO events. */
+export function findVetoReasonEvent(
+  ruleHits: readonly RuleTraceEvent[],
+  reason: string,
+): RuleTraceEvent | undefined {
+  const matches = ruleHits.filter((event) => event.action === reason);
+  return (
+    matches.find((event) => event.traceCode === 'VETO' || event.ruleName === '第10步否决条款') ??
+    matches.find((event) => event.stepNo === 10) ??
+    matches[0]
+  );
+}
+
+export function displayVetoReason(
+  action: string,
+  locale: Locale = getLocale(),
+  sourceEvent?: RuleTraceEvent | null,
+): string {
+  const matched = sourceEvent && sourceEvent.action === action ? sourceEvent : null;
+  if (locale === 'zh') return matched ? matched.action : action;
+  if (matched) {
+    const view = displayRuleTrace(matched, locale);
+    const unavailable = t('sp.trace.UNAVAILABLE', undefined, locale);
+    return view.action === unavailable ? `${view.name}: ${view.action}` : view.action;
+  }
+  const vetoMatch = action.match(vetoTemplate.pattern);
+  if (vetoMatch) {
+    return t(
+      'sp.trace.VETO.action',
+      { totalTeu: vetoMatch[1], minTeu: vetoMatch[2] },
+      locale,
+    );
+  }
+  return t('sp.trace.VETO_UNAVAILABLE', { stepNo: 10 }, locale);
 }

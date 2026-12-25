@@ -49,6 +49,7 @@ export const zh: Record<MessageKey, string> = {
   "sp.trace.DIAGNOSTIC": "第 {containerSeq} 柜（{containerCode}）：{details}",
   "sp.trace.UNPLACED": "存在 {count} 个未装托盘",
   "sp.trace.BRACE": "海运防晃加固预警",
+  "sp.trace.VETO_UNAVAILABLE": "第 {stepNo} 步 · 旧否决原因详情无法识别；原记录已保留。",
   "sp.trace.HARD_PREFIX": "硬约束失败，不参与推荐与作业输出：{details}",
   "sp.trace.NO_PREFIX": "无可行方案：{details}",
   // App / document
