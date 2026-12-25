@@ -1,36 +1,47 @@
 # A 本机证据
 
-基线：d4ebe8cd5c4778c7188eb4cda91b38949469e167；分支 BB-Tong/closure-a。最终本地 SHA 由 worker_done 回报。
+基线：d4ebe8cd5c4778c7188eb4cda91b38949469e167；分支 BB-Tong/closure-a。最终本地提交 SHA 由 worker_done 回报。
 
-## 环境
+## 第一轮证据（历史保留，已按第二轮整改修正结论）
 
-Node24.24.0、npm11.21.3，清空继承环境，仅本机合成夹具。锁文件离线 npm ci 退出0，依赖与锁文件未改。官方 PostgreSQL16.11 校验后私有构建，OpenSSL3.5.10 SHA256 `809c73022dfbda5dc7c6c6908cb838d59cbbace61c02f4e6b5cbf0b3c456ca03` 对照官方发布信息通过。OpenSSL静态库造成PG libpq退出函数检查失败；未绕过，改同版本共享库，PG及同版本contrib/pgcrypto构建安装退出0。
+- 环境：Node24.24.0、PostgreSQL16.11 私有构建，仅 `127.0.0.1` 随机端口与私有 socket；工具 `/private/tmp/closure-a-pg16.Vg4ZXa/install/bin`；原证据目录 `/private/tmp/closure-a-pg16.Vg4ZXa/` 保留未改。
+- 原版首批红例：初始化 SQL 含 `ALTER ROLE` 与宽默认授权；首轮实库 690/691 通过，唯一失败为历史损坏夹具运行角色 DELETE solve_tasks 42501，经协调人批准仅该夹具改管理连接；普通测试与首轮实库结果已记录。
+- 第一轮提交 `91f5779` 曾采用“读取旧默认角色 ACL → 执行 0001 → 跨会话差集 REVOKE 抵消”并仅在危险项有限检查后继续；该方案已被独立复核打回，现由下述 SAVEPOINT 与只读漂移方案替代。原 `closure-a-pg16.Vg4ZXa/vitest-live-*.json`、`acl-after.json` 与 `shutdown-evidence.txt` 保持原样作为历史证据，不代表本轮结论。
+- 目录锁实验（`/private/tmp/closure-a-lock-probe-x05rpbz_/results.json`）确认普通 NOSUPERUSER 账号对 `pg_namespace` 报 permission denied，未采用目录锁、未加权限、未修改 0001。
+- 原第一轮证据中“旧有宽 DML/default ACL 仅报告保留”现精确化为：仅**非目标**旧 `smartpack_app` 的官方历史宽表/序列 DML、默认 ACL 与所有权报告保留；**目标运行角色**的未列 DML、DB CREATE、grant option、默认 ACL/未来转授权、迁移表访问、无关对象/序列、危险属性/成员/所有权会拒绝且不自动回收。原“精确抵消”已改为保存点回滚；原共享 psql 验证现补真实 `psql -f` 首次建角与拒绝存量边界。
 
-工具：`/private/tmp/closure-a-pg16.Vg4ZXa/install/bin`。仅随机端口127.0.0.1及私有socket，先确认pgcrypto可发现而未预创建扩展，随后正式初始化创建新非默认受限角色，再执行原始0001。未手工补GRANT，无真实配置、远程库、外部CI或生产操作。
+## 第二轮整改红/绿证据
 
-## 红例与修复
+- 前序 worker 的 SAVEPOINT 红证保留于 `/private/tmp/closure-a-savepoint-red.log`：`rolePermissions.test.ts` 断言 `migrate.ts` 含 `SAVEPOINT legacy_authorization` / `ROLLBACK TO SAVEPOINT legacy_authorization` 且 `initializeRole.ts` 无跨会话 `REVOKE`，当时 1 失败；本轮实现后同一断言转绿。
+- 0001 未改：实测 SHA256 `bfbc1f95cca0362e39ac2fc5d1426d3a44f252df7aed3d8568fa51f3c7c57b45`（与基线一致）；静态断言字节长度 17715、尾换行与哈希；`git diff` 无 `server/db/migrations/0001_init.sql` 变更。
+- 最终私有新实例：`/private/tmp/closure-a-final.W1giUU`（`mktemp` 新建 data 目录、随机端口 56558、私有 socket、合成新库 `smartpack_closure_a`；未触碰原实例/生产/既有数据，未联网）。正式入口 CLI 创建全新非默认角色 `closure_a_final_9d18a1b4aa62`，**零手工 GRANT**；工具与依赖仅复用 `/private/tmp/closure-a-pg16.Vg4ZXa/install/bin`、`/private/tmp/node-v24.24.0-darwin-arm64/bin` 与仓库离线 `node_modules`；命令使用 `env -i` 隔离。
+  - CLI 首次初始化：`tsx server/db/migrate.ts --initialize-role` 退出 0；输出 `Applied migrations: 0001_init.sql`。
+  - 复核重入：同配置再次执行 `tsx server/db/migrate.ts` 退出 0，输出 `No pending migrations.`。
+  - 角色与 ACL：`rolcanlogin=t, rolsuper=f, rolcreatedb=f, rolcreaterole=f, rolinherit=f, rolreplication=f, rolbypassrls=f, purpose=smartpack-runtime:16384`；`schema_migrations` 仅 `0001_init.sql`；`pg_default_acl` 空；全部业务表 owner 为 `smartpack_admin`；目标角色直接拥有 46 项表权限项与数据库 CONNECT、public USAGE（详见 `final-acl-summary.txt`）。
+  - 真实共享 psql 路径（合成库 `closure_a_psql_check`，仅测试后删除）：`psql -v ON_ERROR_STOP=1 -f deploy/postgres-init.sql` 首次建角退出 0；换密码环境重跑退出 0；旧密码连接退出 0、新密码认证失败退出 2（证明不改密）；无用途注释存量角色被拒退出 3 且提示 `Existing runtime identity requires dedicated ownership verification`、旧密码仍可连退出 0；凭据文件已删除。
+  - `AUTO_MIGRATE_ON_BOOT=false` 真实启动：有效双 URL+已正式初始化角色时 `/api/v1/health` 200，SIGTERM 退出 0；仅 runtime URL（缺 admin URL）退出 1 且输出 `Invalid database identity configuration`，无建角/DDL。
+- 门禁（Node 直接执行 package.json 对应命令；本次复用 node 分发的 npm CLI 文件在环境中缺失，故记录等价原始命令与真实退出码）：
+  - typecheck：`tsc --noEmit` 退出 0；`tsc -p tsconfig.server.json --noEmit` 退出 0（对应 `npm run typecheck`）。
+  - 普通测试：`vitest run` 退出 0；63 文件，654 通过 / 57 跳过（未配置实库环境，实库文件跳过属正常）。
+  - 双构建：`tsc --noEmit` + `vite build` 退出 0；esbuild 打包 `dist-server/index.mjs` 与 `dist-server/packingWorkerEntry.mjs` 退出 0；两产物 `node --check` 退出 0。
+  - 实库全套：`REQUIRE_LIVE_PG=1 TEST_DATABASE_ADMIN_URL=... TEST_DATABASE_URL=... vitest run --reporter=default --reporter=json --outputFile=...` 退出 0；63 文件 711/711 通过，0 失败 0 跳过 0 todo。
+  - 原八文件校验：`node scripts/verify-live-pg-report.mjs vitest-live.json` 退出 0；八个文件均通过（`migrate.test.ts` 13、`rls.integration.test.ts` 6、`auth.concurrency.integration.test.ts` 4、`orders.active-plan-lock.integration.test.ts` 2、`orders.concurrency.integration.test.ts` 4、`plans.occupancy.integration.test.ts` 5、`plans.solve.integration.test.ts` 19、`units.safety.integration.test.ts` 4），名单与脚本未改、未放宽。
+  - 新增权限测试独立核验：JSON 中 `server/db/rolePermissions.test.ts` 状态 passed，23 条断言全部 passed、0 非通过；`livePgGuard.test.ts` 7 条全部 passed；`migrate.test.ts` 13 条全部 passed。
+  - `git diff --check` 退出 0；新增文件另行空白检查。
+  - 密文扫描：证据日志对管理员/runtime 明文口令零命中；自建两个 PG 实例均已停止，凭据文件已移除。
+- 关键新增实库证据（`rolePermissions.test.ts` 23 条）：
+  - 保存点并发：真实第二连接 + 双屏障；迁移事务打开时外部授权提交，尾块未提交授权对外不可见，回滚后外部授权保留、目标无 0001 宽授权；并发不可归因漂移使整步回滚并记录空 `schema_migrations` 残留，二次重入成功。
+  - `0001` 不同 owner 哨兵：superuser 授予记在对象 owner 下的场景由完整目录快照证明精确回滚（日志含 `smartpack_app=arwd/<owner>`），owner 不变、无宽权、目标拒绝哨兵；无授予权（DB owner 非 superuser）在写入前命中 `missing on public.closure_sentinel ... Existing owners were not changed`，无角色/表/版本变化，重入 superuser 成功；无待办时仅命中 `Migration identity lacks required object grant authority`，不进入 0001 边界逻辑。
+  - 漂移危险类全部拒绝且原授权保留（未 REVOKE）：目标 DB CREATE、模式 CREATE、schema_migrations、未列 DML、哨兵/序列/列/默认 ACL/grant option、直接 TEMP、TRUNCATE、PUBLIC 显式表/模式授权、危险角色属性、成员/继承；旧角色默认 ACL 未来转授权拒绝并保留。旧角色历史宽表+序列 DML/表+序列默认 ACL/所有权仅报告保留且不阻断新角色，快照不变；旧角色 grant option 拒绝。
+  - 默认/非默认两套矩阵：隔离库分别以默认名 `smartpack_app` 与非默认名建角迁移；独立期望字面量（非实现常量推导）校验 46 允许/26 拒绝、数据库 CONNECT/public USAGE 直授、无 CREATE/TEMP 直授、schema_migrations 拒绝、future table/sequence 拒绝、内建 `gen_random_uuid()` 可执行；另校验配置的 `TEST_DATABASE_URL` 主实库运行角色。
+  - 初始化阶段：错误 pool 指向 dbA 而配置 dbB 在事务前失败且无新角色/无 DDL；既有角色错密码不改密、旧密码可连；事务内写入后失败回滚（探针表消失、快照/属性/默认 ACL 不变）并重入成功；ROLLBACK 失败报不确定；COMMIT 后真实改密导致连通失败报“可能已提交+Recovery”，不称未修改；脱敏快照/差异覆盖 database/schema/PUBLIC/owner/default ACL/角色属性并验证日志无口令。
+  - 共享 psql SQL 执行（经数据库连接执行同一共享 DO 块）：既有角色重跑不改旧密码；无注释、他库用途、危险属性存量角色均拒绝且不改密。
 
-原版 `vitest run server/db/rolePermissions.test.ts`：1失败0跳过，退出1，失败于初始化SQL的ALTER ROLE；同时原SQL含所有表及未来默认授权。
+## 验证范围与限制（不得夸大）
 
-首轮实库JSON `vitest-live-first-failed.json`：690通过1失败0跳过，退出1。唯一失败是既有历史损坏夹具用运行角色DELETE solve_tasks，实际42501。经协调人明确批准，仅该夹具改管理连接，同一SQL/组织/候选范围与全部业务断言不变。选择409、CSV409、资格不可用断言在之后实库全套通过；应用角色DELETE负例仍42501。
-
-## 门禁与报告
-
-私有脱敏证据目录：`/private/tmp/closure-a-pg16.Vg4ZXa/`。
-
-- 四门禁：`npm run typecheck && npm test && npm run build && npm run build:server` 退出0；对应gate-typecheck.log、gate-ordinary.log、gate-build.log、gate-build-server.log。普通测试648通过43跳过，不能混称零跳过。
-- 正式CLI初始化与重复迁移均退出0：final-initialize.log、final-repeat.log。
-- psql运行Compose同一初始化脚本，再走正式CLI迁移均退出0：compose-init-entry.log、compose-followup-migrate.log；未启动Docker。
-- 实库全套最终报告：vitest-live-delivery.json；验证输出verify-delivery.log：63文件、691/691通过、0失败、0跳过、0todo，Vitest与八文件验证均退出0。先前完整绿例vitest-live-final.json、vitest-live-final-drift.json各691通过0跳过。
-- 真实启动开/关自动迁移均health200、SIGTERM退出0：startup-evidence.json。关闭自动迁移和CLI回退同样不能绕过显式身份验证。
-- 迁移后对象owner/ACL、角色属性及default ACL实际快照：acl-after.json。
-- 三个本人创建的实例均关闭，六个明文凭据/URL文件已移除；仓内追踪与未追踪文本凭据扫描通过：shutdown-evidence.txt。
-- `git diff --check` 退出0。0001 SHA256：`bfbc1f95cca0362e39ac2fc5d1426d3a44f252df7aed3d8568fa51f3c7c57b45`，与基线字节一致。
-
-## 验证范围与限制
-
-72组合包含46允许和26拒绝，查询有效权限后用SQL规划确认，避免以RLS零行冒充缺权。另有schema_migrations拒绝、默认名与非默认名共存、无待办协调、重复ACL无漂移、无关哨兵及未来对象无权限、既有身份错误口令不改密、危险所有权失败、不同owner由有权管理身份协调成功、无授予能力身份拒绝、真实启动与CLI错误配置在DDL前失败。合成后续迁移故意改owner导致协调失败，检查新表、ACL、owner和版本记账回滚。
-
-未操作已有部署库，未执行存量ACL定向维护；旧有宽DML/default ACL仅报告保留，需Owner另批。不能识别的旧SQL新增ACL或非当前grantor增量会安全回滚，不自动切换/接管他人身份。未模拟绕过迁移锁的外部管理员并发ACL改动；该专项仍需独立复核。无真实Docker或GitHub CI运行声明，工作流联动经本机断言检查。此记录不代替G3独立复核或Owner验收。
-
-回退须先停后继。代码可撤回本片提交；已提交身份/ACL不可假定随代码回退，必须核对精确差异并另获维护批准，不删业务数据或重放已执行迁移。
+- 未运行真实 Docker/Compose、GitHub Actions 或远程 CI，未 push/合并/联网/改其他分支；未操作已有实例、生产或真实配置。
+- 共享 psql 路径仅验证首次建角、幂等重验属性与拒绝无法验证存量；它不能校验既有角色口令，存量身份凭据验证由 `initializeRole` CLI 完成，未声称 psql 路径可接管或修改存量。
+- 未执行 Owner 定向存量宽 ACL/default ACL 专项维护；旧角色历史宽权按报告保留，未自动回收。
+- 并发屏障覆盖外部授权提交、未提交尾块隔离与不可归因回滚；未穷举所有外部并发 DDL/角色属性竞争。事务失败/ROLLBACK 失败场景用真实连接包装器注入故障（写入在真实事务内）；COMMIT 后连通失败用真实改密触发。
+- `rolePermissions.test.ts` 默认角色用例要求隔离集群不存在既有同名 `smartpack_app`，否则拒绝运行而非触碰；本机新实例与 CI 均为全新实例。
+- 未做独立 G3 复核或 Owner 五场景签收；本文件不代替闸门通过声明。回退须先停后继；代码可撤回本地提交，已提交角色/ACL 不能假定随代码回退，数据库补偿须核对精确差异并另获批准，不删业务数据或重放已执行迁移。

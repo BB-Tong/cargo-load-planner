@@ -1,5 +1,16 @@
 -- Non-superuser, NOBYPASSRLS runtime database role for SmartPack KD.
 -- Runs automatically on first PostgreSQL container initialization.
+--
+-- Boundary of this shared psql entry (also embedded by `db:migrate -- --initialize-role`):
+--   1. It creates a new dedicated role only when the name does not exist yet.
+--   2. For an existing role it never changes the password, attributes or owners;
+--      it only accepts a role carrying this exact database's purpose comment
+--      (`smartpack-runtime:<database oid>`), then re-validates restrictions and
+--      idempotently grants CONNECT/USAGE.
+--   3. Any pre-existing/legacy cluster role without that verifiable purpose
+--      comment, or with a comment bound to another database, is rejected:
+--      `Existing runtime identity requires dedicated ownership verification`.
+--      It never adopts, modifies or re-password an unverifiable existing role.
 
 \set app_user ''
 \set app_password ''
@@ -43,10 +54,15 @@ BEGIN
   IF NOT EXISTS (SELECT 1 FROM pg_roles r WHERE r.rolname = v_user
     AND r.rolcanlogin AND NOT (r.rolsuper OR r.rolcreatedb OR r.rolcreaterole
       OR r.rolinherit OR r.rolreplication OR r.rolbypassrls)
-    AND NOT EXISTS (SELECT 1 FROM pg_auth_members WHERE member = r.oid)
+    AND NOT EXISTS (SELECT 1 FROM pg_auth_members m WHERE m.member = r.oid OR m.roleid = r.oid)
     AND NOT EXISTS (SELECT 1 FROM pg_class WHERE relowner = r.oid)
     AND NOT EXISTS (SELECT 1 FROM pg_namespace WHERE nspowner = r.oid)
-    AND NOT EXISTS (SELECT 1 FROM pg_database WHERE datdba = r.oid)) THEN
+    AND NOT EXISTS (SELECT 1 FROM pg_database WHERE datdba = r.oid)
+    AND NOT EXISTS (SELECT 1 FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
+      WHERE p.proowner = r.oid AND n.nspname NOT LIKE 'pg_%' AND n.nspname <> 'information_schema')
+    AND NOT EXISTS (SELECT 1 FROM pg_type t JOIN pg_namespace n ON n.oid = t.typnamespace
+      WHERE t.typowner = r.oid AND n.nspname NOT LIKE 'pg_%' AND n.nspname <> 'information_schema')
+    AND NOT EXISTS (SELECT 1 FROM pg_default_acl WHERE defaclrole = r.oid)) THEN
     RAISE EXCEPTION 'Runtime identity is not dedicated and restricted';
   END IF;
 
