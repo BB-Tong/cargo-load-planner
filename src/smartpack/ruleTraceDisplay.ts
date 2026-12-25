@@ -2,7 +2,7 @@ import { getLocale, t, type Locale, type MessageKey } from '../i18n';
 import { localizeBraceSuggestion, localizeCheckLabel, localizeCheckActualText, localizeCheckThresholdText } from '../i18n/smartpack';
 import type { RuleTraceEvent, RuleTraceParams, RuleTraceDiagnostic } from './types';
 
-const cjk = /[\u3400-\u9fff\uf900-\ufaff]/;
+const cjk = /\p{Script=Han}/u;
 const templates = [
   { code: "PRECHECK", pattern: /^校验 (\d+) 个装柜单元齐套与门框通过性$/, fields: ["count"] },
   { code: "FRAME_SKIP", pattern: /^P1 阶段无车架对象，直通跳过$/, fields: [] },
@@ -26,17 +26,57 @@ export function isNoFeasibleTrace(event: RuleTraceEvent): boolean {
   return event.stepNo === 10 && (event.traceCode === 'NO_FEASIBLE' || event.action.startsWith('无可行方案：'));
 }
 
+function isWellFormedDiagnostic(d: unknown): d is RuleTraceDiagnostic {
+  if (!d || typeof d !== 'object') return false;
+  const entry = d as Partial<RuleTraceDiagnostic>;
+  return (
+    typeof entry.containerSeq === 'number' &&
+    typeof entry.containerCode === 'string' &&
+    Array.isArray(entry.failures) &&
+    entry.failures.length > 0 &&
+    entry.failures.every(
+      (f) =>
+        f !== null &&
+        typeof f === 'object' &&
+        typeof f.code === 'string' &&
+        typeof f.label === 'string' &&
+        typeof f.actualText === 'string' &&
+        typeof f.thresholdText === 'string',
+    )
+  );
+}
+
 function diagnosticText(diagnostics: RuleTraceDiagnostic[], locale: Locale): string {
+  // Empty or malformed metadata falls back to the legacy reason instead of rendering partial data.
+  if (!diagnostics.every(isWellFormedDiagnostic)) return '';
   return diagnostics.map(d => t('sp.trace.DIAGNOSTIC', {
     containerSeq: d.containerSeq, containerCode: d.containerCode,
     details: d.failures.map(f => `${f.code} ${localizeCheckLabel(f, locale)}(${localizeCheckActualText(f, locale)}, ${localizeCheckThresholdText(f, locale)})`).join('; '),
   }, locale)).join('; ');
 }
 
+/** Engine separators apply only outside nested check labels and values. */
+function splitDiagnostics(text: string): string[] {
+  const segments: string[] = [];
+  let depth = 0;
+  let start = 0;
+  for (let i = 0; i < text.length; i++) {
+    const char = text[i];
+    if (char === "(" || char === "（") depth++;
+    else if (char === ")" || char === "）") depth = Math.max(0, depth - 1);
+    else if (depth === 0 && (char === "、" || char === "；")) {
+      segments.push(text.slice(start, i));
+      start = i + 1;
+    }
+  }
+  segments.push(text.slice(start));
+  return segments;
+}
+
 /** Recognize the old hard-failure grammar without consulting mutable/current checks. */
 function legacyDiagnostics(text: string, locale: Locale): string {
-  return text.replace(/第 (\d+) 柜（([^）]+)）：/g, (_, seq: string, code: string) => `Container ${seq} (${code}): `)
-    .replace(/([A-Z][A-Z_]+) ((?:[^()]|\([^()]*\))+)\((.*?)，要求 (.*?)\)(?=、|；|$)/g,
+  return splitDiagnostics(text).map(segment => segment.replace(/第 (\d+) 柜（([^）]+)）：/g, (_, seq: string, code: string) => `Container ${seq} (${code}): `)
+    .replace(/([A-Z][A-Z_]+) ((?:[^()]|\([^()]*\))+)\((.*?)，要求 (.*?)\)$/g,
       (_, code: string, label: string, actualText: string, thresholdText: string) => {
         const item = { code, label, actualText, thresholdText };
         const translatedLabel = localizeCheckLabel(item, locale);
@@ -67,7 +107,7 @@ function legacyDiagnostics(text: string, locale: Locale): string {
           return value.replace(/混装 (\d+) 笔订单/g, 'Mixed $1 orders').replace(/[（]/g, '(').replace(/[）]/g, ')').replace(/[、；，]/g, '; ');
         };
         return `${code} ${translatedLabel}(${translate(actualText)}, ${translate(thresholdText)})`;
-      });
+      })).join("; ");
 }
 
 /** Read-only presentation. No producer text, JSON, or plan signature is rewritten. */
@@ -98,13 +138,23 @@ export function displayRuleTrace(event: RuleTraceEvent, locale: Locale = getLoca
   const hard = code === 'HARD_FAILURE' || event.action.startsWith('硬约束失败，不参与推荐与作业输出：');
   if (noFeasible || hard) {
     const raw = event.action.replace(/^(无可行方案：|硬约束失败，不参与推荐与作业输出：)/, '');
-    let details = Array.isArray(params.diagnostics) ? diagnosticText(params.diagnostics, locale) : legacyDiagnostics(raw, locale);
+    const structured = Array.isArray(params.diagnostics) ? diagnosticText(params.diagnostics, locale) : "";
+    let details = structured || legacyDiagnostics(raw, locale);
     details = details.replace(/存在 (\d+) 个未装托盘/g, (_, count: string) => t('sp.trace.UNPLACED', { count }, locale))
       .replace('没有满足全部约束的候选方案', t('sp.workbench.noFeasiblePlanDetail', undefined, locale));
-    if (Array.isArray(params.diagnostics) && typeof params.unplacedCount === 'number' && params.unplacedCount > 0) details = `${t('sp.trace.UNPLACED', {count: params.unplacedCount}, locale)}; ${details}`;
+    if (structured && typeof params.unplacedCount === 'number' && params.unplacedCount > 0) details = `${t('sp.trace.UNPLACED', {count: params.unplacedCount}, locale)}; ${details}`;
     if (cjk.test(details)) {
-      details = `${unknown.name}: ${details.replace(/[\u3400-\u9fff\uf900-\ufaff]+/g, `[${unknown.action}]`)}`;
+      details = `${unknown.name}: ${details.replace(/\p{Script=Han}+/gu, `[${unknown.action}]`)}`;
     }
+    details = details
+      .replace(/[；、，]/g, '; ')
+      .replace(/：/g, ': ')
+      .replace(/（/g, '(')
+      .replace(/）/g, ')')
+      .replace(/。/g, '. ')
+      .replace(/！/g, '! ')
+      .replace(/？/g, '? ')
+      .replace(/\u3000/g, ' ');
     if (!cjk.test(details)) return { name: t(noFeasible ? 'sp.trace.NO_FEASIBLE' : 'sp.trace.HARD_FAILURE', undefined, locale), action: t(noFeasible ? 'sp.trace.NO_PREFIX' : 'sp.trace.HARD_PREFIX', { details }, locale) };
   }
   if (event.ruleName === '海运防晃加固预警' || code === 'BRACE') {

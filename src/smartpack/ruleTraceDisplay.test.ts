@@ -72,3 +72,60 @@ it('keeps recognizable diagnostics when an old compound reason contains an unkno
   for(const token of ['FLOOR_LOAD','3200 kg/m','3000 kg/m','XYZ_17','77 mm','event 7','original record']) expect(view.action).toContain(token);
   expect(view.action).not.toMatch(/[\u3400-\u9fff]/);
 });
+
+describe('G review regression: composite boundaries and malformed metadata', () => {
+  it('retains container boundaries and each check in order', () => {
+    const action = '硬约束失败，不参与推荐与作业输出：第 1 柜（40HQ）：FLOOR_LOAD 地板集中载荷(25000 kg/m，要求 ≤ 4500 kg/m)、PAYLOAD 载重(28000 kg，要求 ≤ 25000 kg)；第 2 柜（40HQ）：FLOOR_LOAD 地板集中载荷(5000 kg/m，要求 ≤ 4500 kg/m)';
+    const view = displayRuleTrace({...legacy,action}, 'en').action;
+    expect(view).toMatch(/Container 1 \(40HQ\): FLOOR_LOAD[^;]*25000 kg\/m[^;]*4500 kg\/m/);
+    expect(view).toMatch(/PAYLOAD[^;]*28000 kg[^;]*25000 kg/);
+    expect(view).toMatch(/Container 2 \(40HQ\): FLOOR_LOAD[^;]*5000 kg\/m[^;]*4500 kg\/m/);
+  });
+  it('uses only English system separators in unplaced composite diagnostics', () => {
+    expect(displayRuleTrace(legacy,'en').action).not.toMatch(/[\u3000-\u303f\uff00-\uffef]/u);
+  });
+  for (const diagnostics of [[null], [{}], [{containerSeq:1,containerCode:'40HQ',failures:[null]}], []]) {
+    it(`falls back safely for ${JSON.stringify(diagnostics)}`, () => {
+      const event = {...legacy,params:{diagnostics}} as unknown as RuleTraceEvent;
+      expect(() => displayRuleTrace(event,'en')).not.toThrow();
+      expect(displayRuleTrace(event,'en').action).toContain('3200 kg/m');
+    });
+  }
+  it('falls back to legacy diagnostics when any structured entry is malformed', () => {
+    const event = {...legacy,params:{diagnostics:[null,{containerSeq:4,containerCode:'20GP',failures:[{code:'FLOOR_LOAD',label:'地板集中载荷',actualText:'4000 kg/m',thresholdText:'≤ 2000 kg/m'}]}]}} as unknown as RuleTraceEvent;
+    const text = displayRuleTrace(event,'en').action;
+    expect(text).toContain('Container 2 (40HQ)');
+    expect(text).toContain('3200 kg/m');
+    expect(text).not.toContain('4000 kg/m');
+  });
+  it('falls back safely when structured failures lose required metadata', () => {
+    const event = {...legacy,params:{diagnostics:[{containerSeq:1,containerCode:'40HQ',failures:[{code:'FLOOR_LOAD',actualText:'4000 kg/m',thresholdText:'≤ 3500 kg/m'}]}]}} as unknown as RuleTraceEvent;
+    expect(() => displayRuleTrace(event,'en')).not.toThrow();
+    expect(displayRuleTrace(event,'en').action).toContain('3200 kg/m');
+  });
+  it('retains END_WEIGHT nested label and actual groups across containers', () => {
+    const action = '硬约束失败，不参与推荐与作业输出：第 1 柜（40HQ）：END_WEIGHT 轴向两端配重比(3段)(55% (33 / 33 / 34)%，要求 ≤50% 通过 / ≤55% 容忍)、FLOOR_LOAD 地板集中载荷(4500 kg/m，要求 ≤ 3000 kg/m)；第 2 柜（20GP）：PAYLOAD 载重(28000 kg，要求 ≤ 25000 kg)';
+    const text = displayRuleTrace({...legacy,action},'en').action;
+    expect(text).toContain('Container 1 (40HQ): END_WEIGHT Axial End Weight Ratio (3 Segments)(55% (33 / 33 / 34)%, ≤50% pass / ≤55% tolerate)');
+    expect(text).toContain('FLOOR_LOAD Floor Load(4500 kg/m, ≤ 3000 kg/m)');
+    expect(text).toContain('Container 2 (20GP): PAYLOAD Max Payload(28000 kg, ≤ 25000 kg)');
+    expect(text).not.toMatch(/[\p{Script=Han}\u3000-\u303f\uff00-\uffef]/u);
+  });
+  it('normalizes full-width punctuation while retaining unknown check evidence', () => {
+    const action = '无可行方案：第 1 柜（40HQ）：FUTURE_CHK 未知规则(实测：3 kg，要求 ≤ 1 kg)';
+    const text = displayRuleTrace({...legacy,action},'en').action;
+    for (const token of ['FUTURE_CHK','3 kg','≤ 1 kg']) expect(text).toContain(token);
+    expect(text).not.toMatch(/[\p{Script=Han}\u3000-\u303f\uff00-\uffef]/u);
+  });
+});
+
+for (const prefix of ["无可行方案：", "硬约束失败，不参与推荐与作业输出："]) {
+  it(`keeps nested labels and unknown check evidence: ${prefix}`, () => {
+    const action = prefix + "第 1 柜（40HQ）：END_WEIGHT 两端配重(前、中、后)(55%，要求 ≤ 50%)、FUTURE_CHK 未知规则(3 kg，要求 ≤ 1 kg)；第 2 柜（40HQ）：FLOOR_LOAD 地板集中载荷(5000 kg/m，要求 ≤ 4500 kg/m)";
+    const event = {...legacy, action};
+    const text = displayRuleTrace(event, "en").action;
+    expect(text).toMatch(/END_WEIGHT.*55%.*≤ 50%.*FUTURE_CHK.*3 kg.*≤ 1 kg.*Container 2.*5000 kg\/m.*≤ 4500 kg\/m/);
+    expect(text).not.toMatch(/[\p{Script=Han}\u3000-\u303f\uff00-\uffef]/u);
+    expect(displayRuleTrace(event, "zh").action).toBe(action);
+  });
+}
