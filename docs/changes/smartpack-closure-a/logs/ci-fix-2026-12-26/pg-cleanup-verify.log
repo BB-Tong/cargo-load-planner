@@ -1,0 +1,5 @@
+stop_exit=0
+status_after_stop_exit=3
+data_dir_exists=no
+socket_dir_exists=no
+credential_files_remaining=0

@@ -50,6 +50,22 @@
 - 清理：`pg-admin`、`pg-random` 与红证实例均已停库并删除明文凭据文件；证据日志经口令扫描零命中；原 `/private/tmp/closure-a-pg16.Vg4ZXa/` 与上一轮 `/private/tmp/closure-a-final.W1giUU/` 证据保留。
 - 未验边界：无真实 Docker/Compose/CI/远程运行；未做 G3/Owner 签收；N-02/N-04 覆盖原型链表名与列权限两类实库负例，未穷举全部 PostgreSQL 列权限类型（列级 `DELETE` 等非标准语法由统一白名单规则拒绝）；N-03 仅改变展示格式化，原始安全采集与拒绝口径未变。
 
+## 远端 CI 首轮修复（Run 51939817103，仅 live-pg 超时；自动修复第 1/2 轮）
+
+- 远端实测：`ci` 通过；`live-pg` 62/63 文件、711/712 用例通过，全部正式 `--initialize-role` 零手工 GRANT 路径通过；唯一失败为 `server/db/rolePermissions.test.ts:996`（`rejects every dangerous escalation category without revoking existing privileges`）在 GitHub Actions 2-vCPU 并发运行下命中 Vitest 默认 5000ms 超时（`Error: Test timed out in 5000ms`）。`security-and-docker` 因主干既有 `papaparse@5.7.0` GHSA-2m3w-6mh6-8j3w 失败，本轮严禁改依赖，未触碰 `package.json`/`package-lock.json`。
+- 代码改动仅 `server/db/rolePermissions.test.ts`：为该文件全部 17 条实库 `it(...)` 用例显式补充超时参数，未删减或放宽任何断言；其中 16 条为 `30_000` ms，第 996 行 17 库/全分类循环用例为 `60_000` ms。修改行号：450、489、504、588、628、674、731、788、814、853、1028、1062、1205、1251、1345、1383、1412（仅 `it(...)` 闭合行）。
+- 严格范围核对：开工时 HEAD 为 `9bcfbc5cddf8935fb01c2a0c0f7e8d8de7b37a80` 且工作区干净；未改生产代码、`server/db/migrations/0001_init.sql`（SHA-256 仍为 `bfbc1f95cca0362e39ac2fc5d1426d3a44f252df7aed3d8568fa51f3c7c57b45`，17,715 字节）、`.github/workflows/deploy.yml`、部署脚本、依赖或锁文件；仅修改 `server/db/rolePermissions.test.ts` 与本文件，并新增 `logs/ci-fix-2026-12-26/`，未改 `progress.md`/`tasks.md`。
+- 本机门禁（`env -i` 隔离，Node 24.24.0 直跑仓内 CLI；本机 npm 不可用，记录等价原始命令与真实退出码）：
+  - `tsc --noEmit` 退出 0；`tsc -p tsconfig.server.json --noEmit` 退出 0。
+  - 普通全量 `vitest run` 退出 0：63 文件（57 passed / 6 skipped），654 通过 / 58 跳过，零新增跳过。
+  - `vite build` 退出 0；`esbuild` 打包 `dist-server/index.mjs` 与 `dist-server/packingWorkerEntry.mjs` 退出 0；两产物 `node --check` 退出 0。
+  - `git diff --cached --check` 退出 0；`git diff --check d4ebe8cd5c4778c7188eb4cda91b38949469e167..HEAD` 退出 0；新日志已去除 ANSI 转义与行尾空白。
+- 全新一次性随机管理员 PG16（工具 `/private/tmp/closure-a-pg16.Vg4ZXa/install/bin`，数据目录 `/private/tmp/closure-a-ci-fix.swfawg/pg`，`initdb` 随机管理员 `ci_fix_adm_bcf61347`，非默认运行角色 `ci_fix_rt_320882f4b53553c9`，合成库 `smartpack_closure_a`，未触碰既有实例）：
+  - 正式 CLI `tsx server/db/migrate.ts --initialize-role` 首次退出 0（`Applied migrations: 0001_init.sql`），零手工 GRANT；同配置重复执行退出 0（`No pending migrations.`）。
+  - `REQUIRE_LIVE_PG=1 ... vitest run --reporter=default --reporter=json` 退出 0：63 文件 712/712 通过，0 失败 0 跳过 0 todo；`node scripts/verify-live-pg-report.mjs` 退出 0，原八文件全部逐一核验通过；`rolePermissions.test.ts` 独立核验 24/24 断言通过、0 非通过。第 996 行用例本机实测耗时 2,062 ms（显式超时覆盖 5000ms 默认阈值风险；远端 CI 复跑结果待推送后确认）。
+  - 清理：`pg_ctl stop` 退出 0，停后 `pg_ctl status` 退出 3（已停止）；已删除私有 PG 数据目录、socket 与凭据文件（剩余凭据文件 0）；对证据目录全量扫描未发现明文凭据。
+- 证据日志：`docs/changes/smartpack-closure-a/logs/ci-fix-2026-12-26/`（`ordinary-vitest.log`、`build-vite.log`、`build-server-index.log`、`build-server-worker.log`、`live-pg-vitest.log`、`pg-cli-initialize-role.log`、`pg-cli-repeat.log`、`verify-live-pg-report.log`、`independent-verify.log`、`pg-cleanup-verify.log`、`pg-stop.log`、`scope-verify.log`、`gates-exit-codes.txt`）；非敏感工作目录 `/private/tmp/closure-a-ci-fix.swfawg` 保留原始日志。本轮仅在 `BB-Tong/closure-a` 本地提交，未 push；远端 CI 重跑与 `security-and-docker` 依赖问题另行跟进。
+
 ## 验证范围与限制（不得夸大）
 
 - 未运行真实 Docker/Compose、GitHub Actions 或远程 CI，未 push/合并/联网/改其他分支；未操作已有实例、生产或真实配置。

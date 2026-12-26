@@ -447,7 +447,7 @@ describe.skipIf(!livePg.enabled)('formal runtime effective privileges', () => {
       await cleanupIsolated(admin, isolated, [isolated.runtimeRole, 'smartpack_app']);
       await admin.end();
     }
-  });
+  }, 30_000);
 
   it('verifies the exact 46/26 matrix independently for default and non-default roles with future objects denied', async () => {
     const admin = createPool(livePg.adminUrl);
@@ -486,7 +486,7 @@ describe.skipIf(!livePg.enabled)('formal runtime effective privileges', () => {
     } finally {
       await admin.end();
     }
-  });
+  }, 30_000);
 
   it('checks the configured live TEST_DATABASE_URL runtime against the independent 46/26 matrix', async () => {
     const admin = createPool(livePg.adminUrl);
@@ -501,7 +501,7 @@ describe.skipIf(!livePg.enabled)('formal runtime effective privileges', () => {
       await runtime.end();
       await admin.end();
     }
-  });
+  }, 30_000);
 
   it('preserves external authorization while isolating the 0001 tail with a real second connection and barriers', async () => {
     const admin = createPool(livePg.adminUrl);
@@ -585,7 +585,7 @@ describe.skipIf(!livePg.enabled)('formal runtime effective privileges', () => {
       await cleanupIsolated(admin, isolated, ['smartpack_app'], [externalRole]);
       await admin.end();
     }
-  });
+  }, 30_000);
 
   it('fails closed when concurrent authorization drift cannot be attributed, then re-enters safely', async () => {
     const admin = createPool(livePg.adminUrl);
@@ -625,7 +625,7 @@ describe.skipIf(!livePg.enabled)('formal runtime effective privileges', () => {
       await cleanupIsolated(admin, isolated, [isolated.runtimeRole], [externalRole]);
       await admin.end();
     }
-  });
+  }, 30_000);
 
   it('isolates 0001 with a different-owner sentinel using verified grant authority without changing ownership', async () => {
     const admin = createPool(livePg.adminUrl);
@@ -671,7 +671,7 @@ describe.skipIf(!livePg.enabled)('formal runtime effective privileges', () => {
       await cleanupIsolated(admin, isolated, [isolated.runtimeRole, 'smartpack_app'], [otherOwner]);
       await admin.end();
     }
-  });
+  }, 30_000);
 
   it('rejects insufficient legacy-tail grant authority before any write and distinguishes the no-pending case', async () => {
     const admin = createPool(livePg.adminUrl);
@@ -728,7 +728,7 @@ describe.skipIf(!livePg.enabled)('formal runtime effective privileges', () => {
       if (isolated) await cleanupIsolated(admin, isolated, [isolated.runtimeRole, 'smartpack_app'], [sentinelOwner, migrationAdmin]);
       await admin.end();
     }
-  });
+  }, 30_000);
 
   it('reports legacy role drift as retained without revoking old rights or blocking a clean dedicated role', async () => {
     const admin = createPool(livePg.adminUrl);
@@ -785,7 +785,7 @@ describe.skipIf(!livePg.enabled)('formal runtime effective privileges', () => {
       await cleanupIsolated(admin, isolated, [isolated.runtimeRole, 'smartpack_app']);
       await admin.end();
     }
-  });
+  }, 30_000);
 
   it('rejects legacy future-grant escalation in default ACL without revoking it', async () => {
     const admin = createPool(livePg.adminUrl);
@@ -811,7 +811,7 @@ describe.skipIf(!livePg.enabled)('formal runtime effective privileges', () => {
       await cleanupIsolated(admin, isolated, [isolated.runtimeRole, 'smartpack_app']);
       await admin.end();
     }
-  });
+  }, 30_000);
 
   it('treats legacy column privileges outside SELECT/INSERT/UPDATE as dangerous and keeps SELECT/INSERT/UPDATE retained', async () => {
     const admin = createPool(livePg.adminUrl);
@@ -850,7 +850,7 @@ describe.skipIf(!livePg.enabled)('formal runtime effective privileges', () => {
       await cleanupIsolated(admin, isolated, [isolated.runtimeRole, 'smartpack_app']);
       await admin.end();
     }
-  });
+  }, 30_000);
 
   const dangerousCases: Array<{
     name: string;
@@ -1025,7 +1025,7 @@ describe.skipIf(!livePg.enabled)('formal runtime effective privileges', () => {
     } finally {
       await admin.end();
     }
-  });
+  }, 60_000);
 
   it('rejects wrong-pool initialization before creating a cluster role or DDL', async () => {
     const admin = createPool(livePg.adminUrl);
@@ -1059,7 +1059,7 @@ describe.skipIf(!livePg.enabled)('formal runtime effective privileges', () => {
       await cleanupIsolated(admin, dbB, [dbB.runtimeRole]);
       await admin.end();
     }
-  });
+  }, 30_000);
 
   it('classifies pre-transaction, rolled-back and post-COMMIT connectivity failures distinctly', async () => {
     const admin = createPool(livePg.adminUrl);
@@ -1202,7 +1202,7 @@ describe.skipIf(!livePg.enabled)('formal runtime effective privileges', () => {
     } finally {
       await admin.end();
     }
-  });
+  }, 30_000);
 
   it('records redacted authorization snapshots and diffs including PUBLIC defaults, owners and default ACLs', async () => {
     const admin = createPool(livePg.adminUrl);
@@ -1248,7 +1248,7 @@ describe.skipIf(!livePg.enabled)('formal runtime effective privileges', () => {
       await cleanupIsolated(admin, isolated, [isolated.runtimeRole]);
       await admin.end();
     }
-  });
+  }, 30_000);
 
   it('keeps shared psql initialization first-boot only and rejects unverifiable existing roles without changing passwords', async () => {
     const admin = createPool(livePg.adminUrl);
@@ -1342,7 +1342,7 @@ describe.skipIf(!livePg.enabled)('formal runtime effective privileges', () => {
       await cleanupIsolated(admin, isolated, [isolated.runtimeRole]);
       await admin.end();
     }
-  });
+  }, 30_000);
 
   it('enforces explicit dual identity and a formally initialized role even when AUTO_MIGRATE_ON_BOOT=false', async () => {
     const admin = createPool(livePg.adminUrl);
@@ -1380,7 +1380,7 @@ describe.skipIf(!livePg.enabled)('formal runtime effective privileges', () => {
       await cleanupIsolated(admin, isolated, [isolated.runtimeRole]);
       await admin.end();
     }
-  });
+  }, 30_000);
 
   it('records an empty schema_migrations bootstrap residue after rollback and re-enters safely', async () => {
     const admin = createPool(livePg.adminUrl);
@@ -1409,5 +1409,5 @@ describe.skipIf(!livePg.enabled)('formal runtime effective privileges', () => {
       await cleanupIsolated(admin, isolated, [isolated.runtimeRole]);
       await admin.end();
     }
-  });
+  }, 30_000);
 });
