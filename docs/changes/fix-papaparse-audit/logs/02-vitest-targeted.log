@@ -1,0 +1,10 @@
+
+ RUN  v5.0.5 /Users/tongbucke/orca/workspaces/cargo-load-planner/fix-papaparse
+
+ ✓ server/ci/verifyProdAudit.test.ts (10 tests) 4ms
+ ✓ server/services/csvImport.test.ts (3 tests) 3ms
+
+ Test Files  2 passed (2)
+      Tests  13 passed (13)
+   Start at  20:08:11
+   Duration  104ms (import 59%, tests 19%, transform 15%, worker 7%)

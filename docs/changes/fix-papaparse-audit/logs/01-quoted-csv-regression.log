@@ -1,0 +1,9 @@
+papaparse version: 5.7.1
+errors: []
+data: [{"order_no":"ORD-1","remark":"quoted, comma","amount":"100"},{"order_no":"ORD-2","remark":"say \"hello\"","amount":"250"},{"order_no":"ORD-3","remark":"line one\nline two","amount":"300"},{"order_no":"ORD-4","remark":"电机, \"叉车\"","amount":"400"}]
+simple: [{"a":"1","b":"2"}]
+quoted-csv regression match: true
+large balanced quoted field (n=50000, len=150001 chars): rows: 2 errors: 0 elapsedMs: 4.37
+large unclosed quoted field (n=50000): rows: 2 errors: 1 elapsedMs: 1.76 MissingQuotes
+many quoted delimiters (n=50000): rows: 2 errors: 0 elapsedMs: 0.16
+all large-input assertions passed
