@@ -207,7 +207,20 @@ export interface Placement3D {
   braceNote?: string;
 }
 
+/** Additive display metadata. Old producers/readers retain ruleName/action unchanged. */
+export interface RuleTraceDiagnostic {
+  containerSeq: number;
+  containerCode: string;
+  failures: Array<ContainerCheckReport['items'][number] & { actualValue?: unknown; thresholdValue?: unknown }>;
+}
+export interface RuleTraceParams {
+  [key: string]: string | number | RuleTraceDiagnostic[];
+}
+
 export interface RuleTraceEvent {
+  /** Stable display code; unknown codes fall back to legacy recognition. */
+  traceCode?: string;
+  params?: RuleTraceParams;
   seq: number;
   stepNo: number;
   ruleNo: number | null;

@@ -21,3 +21,8 @@
   - 回归测试必须用真实 `useStore`（原生）+ `useSmartPackStore` 驱动导出的 `applyNativeStoreChangeToSmartPackDraft`，并显式保留一份「拖拽前渲染闭包容器」验证其未被取用；断言拖拽后草稿坐标变化、保存载荷为移动后的坐标、undo/redo 栈不被污染、纯选择无重写。
 - **影响范围**：`smartpack/components/SmartPackViewport`、`smartpack/store`、`scene/3D 交互`
 - **证据**：`docs/changes/20261207-smartpack-saas-backend/merge-acceptance.md` §5 D-1；`src/smartpack/components/SmartPackViewport.tsx:392`（`applyNativeStoreChangeToSmartPackDraft`）；回归 `src/smartpack/viewportReadOnly.test.ts` 的「keeps the moved geometry when DragController fires moveUnit and select in the same event」「saves a v2 whose layout differs from v1 after a native drag and preserves undo/redo」「selection-only changes never rewrite draft containers, dirty state or revision」；提交 `8a145d8`。
+
+### [2026-12-23] 旧规则轨迹的英文展示必须保留诊断参数
+- 引擎原文和检查文本可参与签名，不得随语言切换改写。可选 traceCode/params 仅用于只读展示，旧字段必须共存。
+- 旧模板解析要覆盖带括号的标签、柜号、检查子码、实测与阈值单位；复合记录中未知片段不得吞掉已识别诊断。未知规则以规则/步骤和事件序号定位，原始 JSON 保持不变。
+- 证据：`src/smartpack/ruleTraceDisplay.test.ts`、`docs/changes/smartpack-closure-g/`。

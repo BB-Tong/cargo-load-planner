@@ -348,8 +348,7 @@ describe('Workbench3DPage remaining copy migration (P2-4)', () => {
       .map((line, index) => ({ line, lineNo: index + 1 }))
       .filter(({ line }) => cjkPattern.test(line));
 
-    expect(cjkLines.map(({ lineNo }) => lineNo)).toHaveLength(1);
-    expect(cjkLines[0].line).toContain("h.action.startsWith('无可行方案：')");
+    expect(cjkLines.map(({ lineNo }) => lineNo)).toHaveLength(0);
 
     for (const key of REMAINING_WORKBENCH_COPY_KEYS) {
       const escaped = key.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');

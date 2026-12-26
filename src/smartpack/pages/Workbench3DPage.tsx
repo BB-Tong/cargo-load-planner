@@ -1,4 +1,12 @@
 import {
+  displayRuleTrace,
+  displayVetoReason,
+  findVetoReasonEvent,
+  isNoFeasibleTrace,
+  type RuleTraceDisplayContext,
+  type RuleTraceIppcSource,
+} from '../ruleTraceDisplay';
+import {
   AlertTriangle,
   Award,
   Ban,
@@ -41,6 +49,7 @@ import {
   SUPPORT_MIN_OVERLAP_MM2,
   getHardConstraintFailures,
   qualifyPlanInputsAgainstCurrentMaster,
+  resolveOceanDestRuleForContainer,
   sequencePlacementsWithSteps,
   validateUnitMove,
   type PlanContainerValidationContext,
@@ -60,6 +69,41 @@ export {
   readOperationalSnapshot,
   type OperationalSnapshot,
 } from '../plannerBridge';
+
+/**
+ * Locatable frozen-source evidence for legacy BRACE IPPC tenant notices. Only notices
+ * resolved from the same plan's frozen operational snapshot for a specific stored container
+ * are eligible; missing/partial snapshots yield no whitelist evidence.
+ */
+export function resolveFrozenIppcTraceContext(
+  plan: Pick<LoadingPlanCandidate, 'destCountry' | 'strategySnapshot' | 'containers'>,
+): RuleTraceDisplayContext {
+  const snapshot = readOperationalSnapshot(plan.strategySnapshot);
+  if (!snapshot?.oceanRules?.length || !snapshot.orders?.length) return {};
+  const orders = snapshot.orders;
+  const fallbackOrder = orders.length === 1 ? orders[0] : null;
+  const frozenIppcNotices: RuleTraceIppcSource[] = [];
+  for (const container of plan.containers) {
+    const destRule = resolveOceanDestRuleForContainer({
+      containerCode: container.containerCode,
+      destRules: snapshot.oceanRules,
+      orders,
+      placements: container.placements,
+      fallbackOrderId: fallbackOrder?.id ?? null,
+      fallbackDestCountry: fallbackOrder?.destCountry ?? plan.destCountry,
+      fallbackShippingLine: fallbackOrder?.shippingLine,
+    });
+    const notice = destRule?.ippcWoodNotice?.trim();
+    if (notice) {
+      frozenIppcNotices.push({
+        containerSeq: container.containerSeq,
+        containerCode: container.containerCode,
+        notice,
+      });
+    }
+  }
+  return frozenIppcNotices.length > 0 ? { frozenIppcNotices } : {};
+}
 
 export function selectMatchedWorkbenchDraft(params: {
   hydrated: boolean;
@@ -1009,6 +1053,78 @@ const HARD_CHECK_LABEL_KEYS: Record<string, MessageKey> = {
   [SELECTION_SNAPSHOT_MISSING_CODE]: 'sp.check.SELECTION_SNAPSHOT_MISSING',
 };
 
+function labelAlreadyContainsCode(label: string, code: string): boolean {
+  if (!code) return true;
+  const escaped = code.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  return new RegExp(`(^|[^A-Za-z0-9_])${escaped}(?=$|[^A-Za-z0-9_])`).test(label);
+}
+
+/**
+ * Formats one banner blocker failure. The stable code is kept for locating the check,
+ * but is not repeated when the localized label already contains it (for example VGM).
+ * Chinese keeps the engine label and threshold wording; English localizes check text.
+ */
+export function formatBlockerFailureText(
+  failure: SolvedContainer['checks']['items'][number],
+  locale: Locale,
+): string {
+  const label =
+    locale === 'zh'
+      ? failure.label || t(HARD_CHECK_LABEL_KEYS[failure.code] ?? 'sp.check.UNKNOWN', undefined, locale)
+      : localizeCheckLabel(failure, locale);
+  const head = labelAlreadyContainsCode(label, failure.code) ? label : `${failure.code} ${label}`;
+  return `${head}(${localizeCheckActualText(failure, locale)} / ${localizeCheckThresholdText(failure, locale)})`;
+}
+
+export function formatPlanBlockerReasons(params: {
+  blockers: PlanHardConstraintBlocker[];
+  unplacedCount: number;
+  locale?: Locale;
+}): string {
+  const locale = params.locale ?? getLocale();
+  const listSeparator = locale === 'zh' ? '、' : ', ';
+  const entrySeparator = locale === 'zh' ? '；' : '; ';
+  return [
+    ...params.blockers.map((blocker) =>
+      t(
+        'sp.workbench.blockerItem',
+        {
+          seq: blocker.containerSeq,
+          containerCode: blocker.containerCode,
+          reasons: blocker.failures
+            .map((failure) => formatBlockerFailureText(failure, locale))
+            .join(listSeparator),
+        },
+        locale,
+      ),
+    ),
+    ...(params.unplacedCount > 0
+      ? [
+          t(
+            'sp.workbench.unplacedBlockers',
+            {
+              count: params.unplacedCount,
+              plural: params.unplacedCount === 1 ? '' : 's',
+            },
+            locale,
+          ),
+        ]
+      : []),
+  ].join(entrySeparator);
+}
+
+/** English compare cards use the localized strategy title; Chinese keeps the record label. */
+export function strategyLabelForDisplay(
+  plan: Pick<LoadingPlanCandidate, 'strategyCode' | 'strategyLabel'>,
+  locale: Locale,
+): string {
+  if (locale !== 'en') return plan.strategyLabel;
+  if (plan.strategyCode === 'MAX_UTIL') return t('sp.workbench.strategyMaxUtil', undefined, locale);
+  if (plan.strategyCode === 'MIN_TEU') return t('sp.workbench.strategyMinTeu', undefined, locale);
+  if (plan.strategyCode === 'BALANCED') return t('sp.workbench.strategyBalanced', undefined, locale);
+  return plan.strategyLabel;
+}
+
 export function Workbench3DPage() {
   const { t, locale } = useI18n();
   const {
@@ -1246,33 +1362,18 @@ export function Workbench3DPage() {
   });
   const jobOutputBlocked = planQualification.blocked;
   const listSeparator = locale === 'zh' ? '、' : ', ';
-  const entrySeparator = locale === 'zh' ? '；' : '; ';
-  const blockerReasons = [
-    ...planQualification.blockers.map((b) =>
-      t('sp.workbench.blockerItem', {
-        seq: b.containerSeq,
-        containerCode: b.containerCode,
-        reasons: b.failures
-          .map((f) => {
-            const label =
-              locale === 'en'
-                ? localizeCheckLabel(f, locale)
-                : t(HARD_CHECK_LABEL_KEYS[f.code] ?? 'sp.check.UNKNOWN');
-            return `${label}(${localizeCheckActualText(f, locale)} / ${localizeCheckThresholdText(f, locale)})`;
-          })
-          .join(listSeparator),
-      }),
-    ),
-    ...(planQualification.unplacedCount > 0
-      ? [t('sp.workbench.unplacedBlockers', { count: planQualification.unplacedCount })]
-      : []),
-  ].join(entrySeparator);
+  const blockerReasons = formatPlanBlockerReasons({
+    blockers: planQualification.blockers,
+    unplacedCount: planQualification.unplacedCount,
+    locale,
+  });
+  const traceDisplayContext = resolveFrozenIppcTraceContext(currentPlan);
   const hasRecommendedCandidate = Boolean(effectiveRecommendedPlan);
   // Domain rule-hit text is emitted by the pure engine layer in zh; this prefix is a
   // machine-matched token used to pick the no-feasible-plan diagnostics, not UI copy.
   const noFeasibleDiagnostics = currentPlan.ruleHits
-    .filter((h) => h.stepNo === 10 && h.action.startsWith('无可行方案：'))
-    .map((h) => h.action);
+    .filter(isNoFeasibleTrace)
+    .map((h) => displayRuleTrace(h, locale, traceDisplayContext).action);
   const currentVersionNo = currentPlan.currentVersionNo ?? 1;
   const plannedVersion = currentPlan.version ?? currentVersionNo;
   const activeConflict =
@@ -1783,9 +1884,7 @@ export function Workbench3DPage() {
             {!hasRecommendedCandidate && (blockerReasons || noFeasibleDiagnostics[0]) && (
               <div>
                 {blockerReasons ||
-                  (locale === 'zh'
-                    ? noFeasibleDiagnostics[0]
-                    : t('sp.workbench.noFeasiblePlanDetail'))}
+                  (noFeasibleDiagnostics[0] || t('sp.workbench.noFeasiblePlanDetail'))}
               </div>
             )}
           </div>
@@ -2250,7 +2349,7 @@ export function Workbench3DPage() {
                     {effectiveRecommendedPlan?.id === p.id && <span className="rounded bg-ok-soft px-2 py-0.5 text-[10px] font-semibold text-ok">{t('sp.workbench.badgeSystemRecommended')}</span>}
                     {p.vetoFlag && <span className="rounded bg-bad-soft px-2 py-0.5 text-[10px] font-semibold text-bad">{t('sp.workbench.badgeVetoTriggered')}</span>}
                   </div>
-                  <div className="mt-1 font-medium text-ink-soft">{p.strategyLabel}</div>
+                  <div className="mt-1 font-medium text-ink-soft">{strategyLabelForDisplay(p, locale)}</div>
                   <div className="mt-3 space-y-1.5 rounded-lg bg-canvas p-3 font-mono">
                     <div className="flex justify-between"><span>{t('sp.workbench.compareWeightedLoad')}</span><b className="text-ok">{p.weightedLoadPct}%</b></div>
                     <div className="flex justify-between"><span>{t('sp.workbench.compareMinContainerLoad')}</span><b>{p.minCtnLoadPct}%</b></div>
@@ -2258,7 +2357,7 @@ export function Workbench3DPage() {
                     <div className="flex justify-between"><span>{t('sp.workbench.compareTotalCargoWeight')}</span><b>{p.totalCargoKg.toLocaleString()} kg</b></div>
                     <div className="flex justify-between"><span>{t('sp.workbench.compareContainerMix')}</span><b>{p.containers.map((c) => c.containerCode).join('+')}</b></div>
                   </div>
-                  {p.vetoReason && <div className="mt-2 rounded bg-bad-soft p-2 text-[11px] text-bad">{p.vetoReason}</div>}
+                  {p.vetoReason && <div className="mt-2 rounded bg-bad-soft p-2 text-[11px] text-bad">{displayVetoReason(p.vetoReason, locale, findVetoReasonEvent(p.ruleHits, p.vetoReason))}</div>}
                   <div className="mt-3 flex justify-end gap-2">
                     <Button
                       size="sm"
@@ -2311,7 +2410,7 @@ export function Workbench3DPage() {
                 <div key={r.seq} className="rounded-lg border border-line bg-canvas/50 p-2.5">
                   <div className="flex items-center justify-between">
                     <span className="font-semibold text-ink">
-                      {t('sp.workbench.ruleStepLine', { step: r.stepNo, ruleName: r.ruleName })}
+                      {t('sp.workbench.ruleStepLine', { step: r.stepNo, ruleName: displayRuleTrace(r, locale, traceDisplayContext).name })}
                     </span>
                     <span
                       className={`rounded px-1.5 py-0.5 text-[10px] font-semibold ${
@@ -2321,7 +2420,7 @@ export function Workbench3DPage() {
                       {r.result}
                     </span>
                   </div>
-                  <div className="mt-1 text-ink-soft">{r.action}</div>
+                  <div className="mt-1 text-ink-soft">{displayRuleTrace(r, locale, traceDisplayContext).action}</div>
                 </div>
               ))}
             </div>
