@@ -1,0 +1,38 @@
+{
+  "total": 712,
+  "passed": 712,
+  "failed": 0,
+  "pending": 0,
+  "todo": 0,
+  "rolePermissions": {
+    "status": "passed",
+    "assertions": 24,
+    "nonPassed": 0
+  },
+  "rolePermissionsDurationsMs": {
+    "isolates immutable legacy authorization with a savepoint rather than cross-session difference revocation": 1,
+    "keeps the immutable 0001 migration byte-identical to the approved baseline": 0,
+    "does not reset an existing cluster identity or grant future objects": 0,
+    "uses formal initialization and different runtime credentials in the CI job": 0,
+    "keeps formal empty-database initialization in source CLI and Compose without expanding the API runner": 0,
+    "decodes identity and rejects same identity, other databases and malformed configuration without leaking credentials": 0,
+    "matches the approved 46 allowed and 26 denied table operations with an independent expectation": 1,
+    "compensates immutable legacy grants with default and custom roles coexisting, leaving sentinel and future objects private": 959,
+    "verifies the exact 46/26 matrix independently for default and non-default roles with future objects denied": 419,
+    "checks the configured live TEST_DATABASE_URL runtime against the independent 46/26 matrix": 78,
+    "preserves external authorization while isolating the 0001 tail with a real second connection and barriers": 210,
+    "fails closed when concurrent authorization drift cannot be attributed, then re-enters safely": 244,
+    "isolates 0001 with a different-owner sentinel using verified grant authority without changing ownership": 249,
+    "rejects insufficient legacy-tail grant authority before any write and distinguishes the no-pending case": 167,
+    "reports legacy role drift as retained without revoking old rights or blocking a clean dedicated role": 192,
+    "rejects legacy future-grant escalation in default ACL without revoking it": 149,
+    "treats legacy column privileges outside SELECT/INSERT/UPDATE as dangerous and keeps SELECT/INSERT/UPDATE retained": 192,
+    "rejects every dangerous escalation category without revoking existing privileges": 2062,
+    "rejects wrong-pool initialization before creating a cluster role or DDL": 145,
+    "classifies pre-transaction, rolled-back and post-COMMIT connectivity failures distinctly": 313,
+    "records redacted authorization snapshots and diffs including PUBLIC defaults, owners and default ACLs": 75,
+    "keeps shared psql initialization first-boot only and rejects unverifiable existing roles without changing passwords": 78,
+    "enforces explicit dual identity and a formally initialized role even when AUTO_MIGRATE_ON_BOOT=false": 600,
+    "records an empty schema_migrations bootstrap residue after rollback and re-enters safely": 135
+  }
+}

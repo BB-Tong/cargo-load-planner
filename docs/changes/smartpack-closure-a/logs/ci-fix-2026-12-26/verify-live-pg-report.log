@@ -1,0 +1,10 @@
+[verify-live-pg] PASSED: 63 test files, 712/712 tests passed, 0 failed, 0 pending/skipped, 0 todo.
+[verify-live-pg] Verified all 8 live-PG test files:
+  - server/db/migrate.test.ts: 13 passed
+  - server/db/rls.integration.test.ts: 6 passed
+  - server/routes/auth.concurrency.integration.test.ts: 4 passed
+  - server/routes/orders.active-plan-lock.integration.test.ts: 2 passed
+  - server/routes/orders.concurrency.integration.test.ts: 4 passed
+  - server/routes/plans.occupancy.integration.test.ts: 5 passed
+  - server/routes/plans.solve.integration.test.ts: 19 passed
+  - server/routes/units.safety.integration.test.ts: 4 passed

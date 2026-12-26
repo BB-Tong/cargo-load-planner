@@ -1,7 +1,8 @@
+import * as roleInitialization from './initializeRole';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   extractDroppedTables,
   isEphemeralDatabaseName,
@@ -12,9 +13,15 @@ import {
   rollbackMigration,
   runMigrations,
 } from './migrate';
-import { resolveLivePgAdmin } from './livePgGuard';
+import { resolveLivePgFull } from './livePgGuard';
 import { isSeedCliEntry } from './seed';
 import { createPool, type DbClient, type DbPool, type QueryResultLike } from './pool';
+import {
+  analyzeLegacyMigration,
+  LEGACY_0001_SHA256,
+  LEGACY_MIGRATION_FILE,
+  LEGACY_TAIL_BLOCK,
+} from './legacyMigration';
 
 function createMockMigratePool(
   nonEmptyTables: Set<string> = new Set(),
@@ -64,10 +71,20 @@ function createMockMigratePool(
 }
 
 describe('runMigrations serializes the whole entry point (R3-P1-4)', () => {
+  afterEach(() => vi.restoreAllMocks());
   function createMockSerializedPool() {
+    vi.spyOn(roleInitialization, 'verifyRuntimeConnection').mockResolvedValue('runtime');
+    vi.spyOn(roleInitialization, 'coordinatePermissions').mockResolvedValue();
+    vi.spyOn(roleInitialization, 'inspectRuntimeAuthorization').mockResolvedValue({
+      findings: [],
+      dangerous: [],
+      retained: [],
+      baseline: [],
+    });
     const events: string[] = [];
     const applied = new Set<string>();
     let lockHeld = false;
+    let bootstrapExists = false;
 
     const runQuery = async <T = Record<string, unknown>>(
       sql: string,
@@ -88,7 +105,14 @@ describe('runMigrations serializes the whole entry point (R3-P1-4)', () => {
       if (q === 'BEGIN' || q === 'COMMIT' || q === 'ROLLBACK') {
         return { rows: [] as unknown as T[], rowCount: 0 };
       }
+      if (q === "SELECT to_regclass('public.schema_migrations') AS reg") {
+        return {
+          rows: [{ reg: bootstrapExists ? 'schema_migrations' : null }] as unknown as T[],
+          rowCount: 1,
+        };
+      }
       if (q.startsWith('CREATE TABLE IF NOT EXISTS schema_migrations')) {
+        bootstrapExists = true;
         return { rows: [] as unknown as T[], rowCount: 0 };
       }
       if (q === 'SELECT version FROM schema_migrations') {
@@ -116,16 +140,64 @@ describe('runMigrations serializes the whole entry point (R3-P1-4)', () => {
 
   function createTempMigrationsDir(): string {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'smartpack-migrations-'));
-    fs.writeFileSync(path.join(dir, '0001_init.sql'), 'CREATE TABLE IF NOT EXISTS t1 (id INT);');
+    // Virtual fixture names intentionally avoid the production legacy
+    // 0001_init.sql filename so byte/boundary verification stays exact.
+    fs.writeFileSync(path.join(dir, '0001_virtual.sql'), 'CREATE TABLE IF NOT EXISTS t1 (id INT);');
     fs.writeFileSync(path.join(dir, '0002_next.sql'), 'CREATE TABLE IF NOT EXISTS t2 (id INT);');
     return dir;
   }
 
+  it('verifies the immutable production 0001 bytes and unique tail boundary without dropping original text', () => {
+    const bytes = fs.readFileSync(path.join(MIGRATIONS_DIR, LEGACY_MIGRATION_FILE));
+    const plan = analyzeLegacyMigration(LEGACY_MIGRATION_FILE, bytes);
+    expect(plan).not.toBeNull();
+    expect(plan?.sha256).toBe(LEGACY_0001_SHA256);
+    expect(plan?.tail).toBe(LEGACY_TAIL_BLOCK);
+    expect(plan?.prefix.endsWith('\n')).toBe(true);
+    expect((plan?.prefix ?? '') + (plan?.tail ?? '')).toBe(bytes.toString('utf8'));
+    expect(plan?.prefix).not.toMatch(/GRANT\b|ALTER\s+DEFAULT\s+PRIVILEGES|DO\s*\$\$/i);
+  });
+
+  it('distinguishes temporary virtual SQL from the production legacy migration', async () => {
+    const dir = createTempMigrationsDir();
+    try {
+      const { pool, events } = createMockSerializedPool();
+      const applied = await runMigrations(
+        pool,
+        { adminUrl: 'postgres://admin:synthetic@localhost/test', appUrl: 'postgres://runtime:synthetic@localhost/test' },
+        dir,
+      );
+      expect(applied).toEqual(['0001_virtual.sql', '0002_next.sql']);
+      expect(events.some((q) => q.includes('SAVEPOINT legacy_authorization'))).toBe(false);
+      expect(events.some((q) => q.includes('ROLLBACK TO SAVEPOINT'))).toBe(false);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+
+    const fakeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'smartpack-migrations-fake-legacy-'));
+    try {
+      fs.writeFileSync(path.join(fakeDir, '0001_init.sql'), 'CREATE TABLE evil (id INT);');
+      const { pool, events } = createMockSerializedPool();
+      await expect(
+        runMigrations(
+          pool,
+          { adminUrl: 'postgres://admin:synthetic@localhost/test', appUrl: 'postgres://runtime:synthetic@localhost/test' },
+          fakeDir,
+        ),
+      ).rejects.toThrow(/failed byte verification/);
+      expect(events.some((q) => q === 'BEGIN')).toBe(false);
+      expect(events.some((q) => q.startsWith('CREATE TABLE'))).toBe(false);
+      expect(events.some((q) => q.includes('0001_init.sql'))).toBe(false);
+    } finally {
+      fs.rmSync(fakeDir, { recursive: true, force: true });
+    }
+  });
+
   it('takes the advisory lock on a dedicated connection before bootstrap DDL and holds it through every migration', async () => {
     const dir = createTempMigrationsDir();
     const { pool, events } = createMockSerializedPool();
-    const applied = await runMigrations(pool, dir);
-    expect(applied).toEqual(['0001_init.sql', '0002_next.sql']);
+    const applied = await runMigrations(pool, { adminUrl: 'postgres://admin:synthetic@localhost/test', appUrl: 'postgres://runtime:synthetic@localhost/test' }, dir);
+    expect(applied).toEqual(['0001_virtual.sql', '0002_next.sql']);
 
     const lockIdx = events.findIndex((q) => q.startsWith('SELECT pg_advisory_lock'));
     const bootstrapIdx = events.findIndex((q) =>
@@ -149,18 +221,19 @@ describe('runMigrations serializes the whole entry point (R3-P1-4)', () => {
   it('reads the applied set under the lock and skips already-applied migrations', async () => {
     const dir = createTempMigrationsDir();
     const { pool, events } = createMockSerializedPool();
-    await runMigrations(pool, dir);
+    await runMigrations(pool, { adminUrl: 'postgres://admin:synthetic@localhost/test', appUrl: 'postgres://runtime:synthetic@localhost/test' }, dir);
     events.length = 0;
-    const secondRun = await runMigrations(pool, dir);
+    const secondRun = await runMigrations(pool, { adminUrl: 'postgres://admin:synthetic@localhost/test', appUrl: 'postgres://runtime:synthetic@localhost/test' }, dir);
     expect(secondRun).toEqual([]);
     expect(events.findIndex((q) => q.startsWith('SELECT pg_advisory_lock'))).toBe(0);
     expect(events.some((q) => q.startsWith('INSERT INTO schema_migrations'))).toBe(false);
-    expect(events.some((q) => q === 'BEGIN')).toBe(false);
+    expect(events.filter((q) => q === 'BEGIN')).toHaveLength(1);
+    expect(roleInitialization.coordinatePermissions).toHaveBeenCalled();
   });
 
   it('rolls back a failed migration and still releases the advisory lock', async () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'smartpack-migrations-fail-'));
-    fs.writeFileSync(path.join(dir, '0001_init.sql'), 'CREATE TABLE broken (');
+    fs.writeFileSync(path.join(dir, '0001_broken_virtual.sql'), 'CREATE TABLE broken (');
     const { pool, events } = createMockSerializedPool();
     const failingPool: DbPool = {
       query: pool.query,
@@ -179,7 +252,7 @@ describe('runMigrations serializes the whole entry point (R3-P1-4)', () => {
       },
     };
 
-    await expect(runMigrations(failingPool, dir)).rejects.toThrow(/syntax error/);
+    await expect(runMigrations(failingPool, { adminUrl: 'postgres://admin:synthetic@localhost/test', appUrl: 'postgres://runtime:synthetic@localhost/test' }, dir)).rejects.toThrow(/syntax error/);
     expect(events).toContain('FAILED_DDL');
     expect(events.indexOf('FAILED_DDL')).toBeGreaterThan(events.indexOf('BEGIN'));
     expect(events.indexOf('ROLLBACK')).toBeGreaterThan(events.indexOf('FAILED_DDL'));
@@ -188,13 +261,13 @@ describe('runMigrations serializes the whole entry point (R3-P1-4)', () => {
   });
 });
 
-const livePg = resolveLivePgAdmin();
+const livePg = resolveLivePgFull();
 
 describe.skipIf(!livePg.enabled)('Live PostgreSQL migration entry serialization (R3-P1-4)', () => {
   it('concurrent runMigrations calls from separate pools all succeed without unique-key races', async () => {
     const pools = Array.from({ length: 5 }, () => createPool(livePg.adminUrl));
     try {
-      const results = await Promise.all(pools.map((pool) => runMigrations(pool)));
+      const results = await Promise.all(pools.map((pool) => runMigrations(pool, { adminUrl: livePg.adminUrl, appUrl: livePg.appUrl })));
       // Exactly one caller may observe pending migrations on a fresh database;
       // every caller must resolve and report only migrations it applied itself.
       for (const applied of results) {

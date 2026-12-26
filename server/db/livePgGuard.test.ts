@@ -149,6 +149,34 @@ describe('livePgGuard', () => {
     });
   });
 
+  it('keeps admin-only guard semantics consistent with the full dual-URL guard', () => {
+    const adminUrl = 'postgres://admin@localhost:5432/db';
+    expect(resolveLivePgAdmin({ TEST_DATABASE_ADMIN_URL: adminUrl })).toEqual({
+      enabled: true,
+      adminUrl,
+    });
+    expect(resolveLivePgFull({ TEST_DATABASE_ADMIN_URL: adminUrl })).toEqual({
+      enabled: false,
+      adminUrl: '',
+      appUrl: '',
+    });
+    expect(resolveLivePgAdmin({ TEST_DATABASE_URL: 'postgres://app@localhost:5432/db' })).toEqual({
+      enabled: false,
+      adminUrl: '',
+    });
+    expect(resolveLivePgFull({ TEST_DATABASE_URL: 'postgres://app@localhost:5432/db' })).toEqual({
+      enabled: false,
+      adminUrl: '',
+      appUrl: '',
+    });
+    expect(() => resolveLivePgFull({ REQUIRE_LIVE_PG: '1', TEST_DATABASE_ADMIN_URL: adminUrl })).toThrow(
+      /missing or empty: TEST_DATABASE_URL$/,
+    );
+    expect(() => resolveLivePgFull({ REQUIRE_LIVE_PG: '1', TEST_DATABASE_ADMIN_URL: adminUrl })).not.toThrow(
+      /TEST_DATABASE_ADMIN_URL/,
+    );
+  });
+
   it('shares the exact 8 live-PG test files list with scripts/verify-live-pg-report.mjs and rejects missing or skipped runs', () => {
     expect(LIVE_PG_TEST_FILES).toHaveLength(8);
     expect(REQUIRED_LIVE_PG_FILES).toEqual(LIVE_PG_TEST_FILES);

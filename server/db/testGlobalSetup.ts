@@ -1,4 +1,5 @@
-import { resolveLivePgAdmin } from './livePgGuard';
+import { resolveLivePgFull } from './livePgGuard';
+import { initializeRole } from './initializeRole';
 import { runMigrations } from './migrate';
 import { createPool } from './pool';
 
@@ -19,13 +20,15 @@ import { createPool } from './pool';
  * skipping the real-database coverage.
  */
 export default async function setup(): Promise<void> {
-  const livePg = resolveLivePgAdmin();
+  const livePg = resolveLivePgFull();
   if (!livePg.enabled) return;
 
   const pool = createPool(livePg.adminUrl);
   try {
     await pool.query('SELECT 1');
-    const applied = await runMigrations(pool);
+    const identity = { adminUrl: livePg.adminUrl, appUrl: livePg.appUrl };
+    await initializeRole(pool, identity);
+    const applied = await runMigrations(pool, identity);
     if (applied.length > 0) {
       console.info(`[live-pg] pre-applied migrations: ${applied.join(', ')}`);
     }

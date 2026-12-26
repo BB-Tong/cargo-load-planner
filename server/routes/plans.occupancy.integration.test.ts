@@ -52,7 +52,7 @@ describe.skipIf(!livePg.enabled)(
     const order2Units: string[] = [];
 
     beforeAll(async () => {
-      await runMigrations(adminPool);
+      await runMigrations(adminPool, { adminUrl, appUrl });
       const suffix = `${Date.now()}-${crypto.randomBytes(3).toString('hex')}`;
       orgId = await withTx(adminPool, async (client) => {
         const res = await client.query<{ id: string }>(

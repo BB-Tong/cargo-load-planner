@@ -1,0 +1,6 @@
+head_at_start=6193ac0b822f97d69e4a468bcbf0a2a80d093e2b
+migration_0001_sha256=bfbc1f95cca0362e39ac2fc5d1426d3a44f252df7aed3d8568fa51f3c7c57b45
+migration_bytes=17715
+worktree_changed_files:
+ M server/db/rolePermissions.test.ts
+protected_diff_lines=0

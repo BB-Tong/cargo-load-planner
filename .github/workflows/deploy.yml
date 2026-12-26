@@ -57,7 +57,7 @@ jobs:
           --health-retries 20
     env:
       TEST_DATABASE_ADMIN_URL: postgres://smartpack_admin:CiAdmin_a42d126a7e3de8953132@localhost:5432/smartpack_ci
-      TEST_DATABASE_URL: postgres://smartpack_app:CiApp_a553ff59c6bc2d3f852b@localhost:5432/smartpack_ci
+      TEST_DATABASE_URL: postgres://smartpack_ci_runtime:CiApp_a553ff59c6bc2d3f852b@localhost:5432/smartpack_ci
     steps:
       - uses: actions/checkout@v7
         with:
@@ -67,26 +67,13 @@ jobs:
           node-version: 24
           cache: npm
       - run: npm ci
-      # Non-superuser, NOBYPASSRLS runtime role aligned with deploy/postgres-init.sql
-      # so RLS is actually enforced and default privileges cover tables & sequences.
       - name: Provision non-privileged application role
-        run: |
-          PGPASSWORD="$POSTGRES_ADMIN_PASSWORD" psql -h localhost -U smartpack_admin -d smartpack_ci \
-            -v ON_ERROR_STOP=1 \
-            -c "CREATE ROLE smartpack_app WITH LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS PASSWORD 'CiApp_a553ff59c6bc2d3f852b';" \
-            -c "GRANT CONNECT ON DATABASE smartpack_ci TO smartpack_app;" \
-            -c "GRANT USAGE ON SCHEMA public TO smartpack_app;" \
-            -c "GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO smartpack_app;" \
-            -c "GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO smartpack_app;" \
-            -c "ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO smartpack_app;" \
-            -c "ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT USAGE, SELECT ON SEQUENCES TO smartpack_app;"
-        env:
-          POSTGRES_ADMIN_PASSWORD: CiAdmin_a42d126a7e3de8953132
+        run: DATABASE_URL="$TEST_DATABASE_URL" DATABASE_ADMIN_URL="$TEST_DATABASE_ADMIN_URL" npm run db:migrate -- --initialize-role
       - name: Verify CLI migration entry and idempotency
         run: |
           set -euo pipefail
-          DATABASE_URL="$TEST_DATABASE_ADMIN_URL" DATABASE_ADMIN_URL="$TEST_DATABASE_ADMIN_URL" npm run db:migrate
-          second_output="$(DATABASE_URL="$TEST_DATABASE_ADMIN_URL" DATABASE_ADMIN_URL="$TEST_DATABASE_ADMIN_URL" npm run db:migrate)"
+          DATABASE_URL="$TEST_DATABASE_URL" DATABASE_ADMIN_URL="$TEST_DATABASE_ADMIN_URL" npm run db:migrate
+          second_output="$(DATABASE_URL="$TEST_DATABASE_URL" DATABASE_ADMIN_URL="$TEST_DATABASE_ADMIN_URL" npm run db:migrate)"
           printf '%s\n' "$second_output"
           if ! printf '%s\n' "$second_output" | grep -Fxq 'No pending migrations.'; then
             echo "Expected second db:migrate run to output 'No pending migrations.' (idempotency check failed)." >&2
@@ -104,7 +91,7 @@ jobs:
             -tAc "SELECT to_regclass('public.schema_migrations') IS NOT NULL AND to_regclass('public.kd_orders') IS NOT NULL;" \
             | grep -qx t
           PGPASSWORD="$POSTGRES_ADMIN_PASSWORD" psql -h localhost -U smartpack_admin -d smartpack_ci \
-            -tAc "SELECT rolsuper = false AND rolbypassrls = false FROM pg_roles WHERE rolname = 'smartpack_app';" \
+            -tAc "SELECT rolsuper = false AND rolbypassrls = false FROM pg_roles WHERE rolname = 'smartpack_ci_runtime';" \
             | grep -qx t
         env:
           POSTGRES_ADMIN_PASSWORD: CiAdmin_a42d126a7e3de8953132

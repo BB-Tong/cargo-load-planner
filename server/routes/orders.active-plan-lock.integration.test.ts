@@ -80,7 +80,7 @@ describe.skipIf(!livePg.enabled)(
     let app: Awaited<ReturnType<typeof buildApp>>;
 
     beforeAll(async () => {
-      await runMigrations(adminPool);
+      await runMigrations(adminPool, { adminUrl, appUrl });
       const suffix = `${Date.now()}-${crypto.randomBytes(3).toString('hex')}`;
       orgId = await withTx(adminPool, async (client) => {
         const res = await client.query<{ id: string }>(
