@@ -3,7 +3,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
-import { describe, expect, it, vi } from 'vitest';
+import { afterAll, describe, expect, it, vi } from 'vitest';
+import type { PoolClient } from 'pg';
 import { TABLE_PERMISSIONS, initializeRole, parseRuntimeIdentity, quoteIdent, type RuntimeIdentity } from './initializeRole';
 import { runMigrations } from './migrate';
 import { resolveLivePgFull } from './livePgGuard';
@@ -108,6 +109,105 @@ describe('explicit identity configuration', () => {
 const livePg = resolveLivePgFull();
 
 type PgPool = ReturnType<typeof createPool>;
+type PgClient = PoolClient;
+
+const CLEANUP_BACKEND_DRAIN_TIMEOUT_MS = 5_000;
+const CLEANUP_BACKEND_POLL_INTERVAL_MS = 25;
+const unexpectedConnectionErrors: string[] = [];
+const managedPools = new Set<{ pool: PgPool; database: string }>();
+let managedPoolSequence = 0;
+
+function safeDatabaseName(connectionString: string): string {
+  try {
+    return decodeURIComponent(new URL(connectionString).pathname.replace(/^\//, '')) || 'unknown';
+  } catch {
+    return 'unknown';
+  }
+}
+
+function isClientEnding(client: unknown): boolean {
+  return Boolean(
+    client && typeof client === 'object' && (client as { _ending?: unknown })._ending === true,
+  );
+}
+
+function isExpectedCleanupTermination(
+  pool: PgPool | undefined,
+  error: unknown,
+  client?: unknown,
+): boolean {
+  const code = (error as { code?: unknown } | null)?.code;
+  if (code !== '57P01') return false;
+  return Boolean(pool?.ending) || isClientEnding(client);
+}
+
+function connectionErrorSummary(error: unknown): string {
+  if (error && typeof error === 'object') {
+    const entry = error as { code?: unknown; severity?: unknown; routine?: unknown; message?: unknown };
+    return [entry.code, entry.severity, entry.routine, entry.message]
+      .filter((part): part is string => typeof part === 'string' && part.length > 0)
+      .join(' | ');
+  }
+  return String(error);
+}
+
+function recordUnexpectedConnectionError(scope: string, error: unknown): void {
+  const summary = `${scope}: ${connectionErrorSummary(error)}`;
+  unexpectedConnectionErrors.push(summary);
+  console.error(`[rolePermissions.test] unexpected connection error (${summary})`);
+}
+
+function createManagedPool(connectionString: string): PgPool {
+  const pool = createPool(connectionString);
+  const database = safeDatabaseName(connectionString);
+  const scope = `pool#${++managedPoolSequence}(${database})`;
+  managedPools.add({ pool, database });
+  pool.on('error', (error, client) => {
+    if (isExpectedCleanupTermination(pool, error, client)) return;
+    recordUnexpectedConnectionError(scope, error);
+  });
+  return pool;
+}
+
+function trackClient(client: PgClient, scope: string, pool?: PgPool): PgClient {
+  client.on('error', (error) => {
+    if (isExpectedCleanupTermination(pool, error, client)) return;
+    recordUnexpectedConnectionError(`client(${scope})`, error);
+  });
+  return client;
+}
+
+async function connectTrackedClient(pool: PgPool, scope: string): Promise<PgClient> {
+  return trackClient(await pool.connect(), scope, pool);
+}
+
+async function endManagedPoolsForDatabase(database: string): Promise<void> {
+  for (const entry of [...managedPools]) {
+    if (entry.database !== database || entry.pool.ending) continue;
+    await entry.pool.end().catch(() => {});
+  }
+}
+
+async function waitForDatabaseBackendsToExit(
+  admin: PgPool,
+  database: string,
+  timeoutMs: number,
+): Promise<number> {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    const res = await admin.query<{ count: string }>(
+      'SELECT count(*)::text AS count FROM pg_stat_activity WHERE datname = $1 AND pid <> pg_backend_pid()',
+      [database],
+    ).catch(() => ({ rows: [{ count: '0' }] }));
+    const remaining = Number(res.rows[0]?.count ?? '0');
+    if (remaining === 0 || !Number.isFinite(remaining) || Date.now() >= deadline) {
+      return Number.isFinite(remaining) ? remaining : 0;
+    }
+    await new Promise<void>((resolve) => {
+      setTimeout(resolve, CLEANUP_BACKEND_POLL_INTERVAL_MS);
+    });
+  }
+}
 
 interface IsolatedDatabase {
   database: string;
@@ -152,7 +252,7 @@ async function createIsolatedDatabase(admin: PgPool, prefix: string, databaseOwn
   adminUrl.pathname = `/${database}`;
   const ownerClause = databaseOwner ? ` OWNER ${quoteIdent(databaseOwner)}` : '';
   await admin.query(`CREATE DATABASE ${quoteIdent(database)}${ownerClause}`);
-  const owner = createPool(adminUrl.toString());
+  const owner = createManagedPool(adminUrl.toString());
   const oidRow = (await owner.query<{ oid: string }>(
     'SELECT oid::text AS oid FROM pg_database WHERE datname = current_database()',
   )).rows[0];
@@ -179,11 +279,22 @@ async function cleanupIsolated(
   runtimeRoles: readonly string[],
   fixtureRoles: readonly string[] = [],
 ): Promise<void> {
-  await isolated.owner.end().catch(() => {});
-  await admin.query(
-    'SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = $1 AND pid <> pg_backend_pid()',
-    [isolated.database],
-  ).catch(() => {});
+  await endManagedPoolsForDatabase(isolated.database);
+  if (!isolated.owner.ending) {
+    await isolated.owner.end().catch(() => {});
+  }
+  const remaining = await waitForDatabaseBackendsToExit(
+    admin,
+    isolated.database,
+    CLEANUP_BACKEND_DRAIN_TIMEOUT_MS,
+  );
+  if (remaining > 0) {
+    await admin.query(
+      'SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = $1 AND pid <> pg_backend_pid()',
+      [isolated.database],
+    ).catch(() => {});
+    await waitForDatabaseBackendsToExit(admin, isolated.database, CLEANUP_BACKEND_DRAIN_TIMEOUT_MS);
+  }
   await admin.query(`DROP DATABASE IF EXISTS ${quoteIdent(isolated.database)}`).catch(() => {});
   for (const role of fixtureRoles) {
     await admin.query(`DROP ROLE IF EXISTS ${quoteIdent(role)}`).catch(() => {});
@@ -200,7 +311,7 @@ async function cleanupIsolated(
 }
 
 async function snapshotFor(owner: PgPool, roles: readonly string[]): Promise<string[]> {
-  const client = await owner.connect();
+  const client = await connectTrackedClient(owner, 'snapshotFor');
   try {
     return await captureAuthorizationSnapshot(client, { monitoredRoles: roles });
   } finally {
@@ -209,17 +320,18 @@ async function snapshotFor(owner: PgPool, roles: readonly string[]): Promise<str
 }
 
 function wrapPool(
-  inner: DbPool,
+  inner: PgPool,
   intercept: (
     sql: string,
     values: unknown[] | undefined,
     proceed: () => Promise<QueryResultLike<Record<string, unknown>>>,
   ) => Promise<QueryResultLike<Record<string, unknown>>>,
 ): DbPool {
+  const innerDb: DbPool = inner;
   return {
-    query: <T = Record<string, unknown>>(text: string, values?: unknown[]) => inner.query<T>(text, values),
+    query: <T = Record<string, unknown>>(text: string, values?: unknown[]) => innerDb.query<T>(text, values),
     async connect(): Promise<DbClient> {
-      const base = await inner.connect();
+      const base = trackClient(await inner.connect(), 'wrapPool', inner);
       return {
         async query<T = Record<string, unknown>>(text: string, values?: unknown[]): Promise<QueryResultLike<T>> {
           const result = await intercept(text, values, () => base.query<Record<string, unknown>>(text, values));
@@ -322,7 +434,7 @@ async function assertMatrixForRole(
   role: string,
   runtimeUrl: string,
 ): Promise<void> {
-  const runtimePool = createPool(runtimeUrl);
+  const runtimePool = createManagedPool(runtimeUrl);
   try {
     await assertMatrixForRuntime(isolated.owner, runtimePool, role, isolated.database);
   } finally {
@@ -333,7 +445,7 @@ async function assertMatrixForRole(
 async function assertFutureObjectsDenied(isolated: IsolatedDatabase, runtimeUrl: string): Promise<void> {
   await isolated.owner.query('CREATE TABLE public.closure_future (id integer)');
   await isolated.owner.query('CREATE SEQUENCE public.closure_future_seq');
-  const runtimePool = createPool(runtimeUrl);
+  const runtimePool = createManagedPool(runtimeUrl);
   try {
     await expect(runtimePool.query('SELECT * FROM public.closure_future')).rejects.toMatchObject({ code: '42501' });
     await expect(runtimePool.query('SELECT * FROM public.schema_migrations')).rejects.toMatchObject({ code: '42501' });
@@ -351,8 +463,15 @@ async function assertFutureObjectsDenied(isolated: IsolatedDatabase, runtimeUrl:
 }
 
 describe.skipIf(!livePg.enabled)('formal runtime effective privileges', () => {
+  afterAll(() => {
+    expect(
+      unexpectedConnectionErrors,
+      'unexpected connection errors observed during live PostgreSQL tests',
+    ).toEqual([]);
+  });
+
   it('compensates immutable legacy grants with default and custom roles coexisting, leaving sentinel and future objects private', async () => {
-    const admin = createPool(livePg.adminUrl);
+    const admin = createManagedPool(livePg.adminUrl);
     const isolated = await createIsolatedDatabase(admin, 'closure_a_coexist');
     const defaultPassword = `pw_${randomUUID().replaceAll('-', '')}`;
     const defaultUrl = makeRuntimeUrl(isolated.adminUrl, 'smartpack_app', defaultPassword);
@@ -380,7 +499,7 @@ describe.skipIf(!livePg.enabled)('formal runtime effective privileges', () => {
       await owner.query('CREATE TABLE public.closure_sentinel (id integer)');
       await initializeRole(owner, defaultIdentity);
       await initializeRole(owner, customIdentity);
-      const defaultPool = createPool(defaultUrl);
+      const defaultPool = createManagedPool(defaultUrl);
       try {
         await expect(runMigrations(owner, customIdentity)).resolves.toContain('0001_init.sql');
         // The default role existed during 0001; the legacy broad grant block was reverted by savepoint.
@@ -409,7 +528,7 @@ describe.skipIf(!livePg.enabled)('formal runtime effective privileges', () => {
         expect(await snapshot()).toEqual(before);
       } finally { fs.rmSync(failingDir, { recursive: true, force: true }); }
 
-      const insufficient = createPool(defaultUrl);
+      const insufficient = createManagedPool(defaultUrl);
       try {
         await expect(runMigrations(insufficient, { adminUrl: defaultUrl, appUrl: customUrl.toString() }))
           .rejects.toThrow(/permission denied|grant authority/);
@@ -420,7 +539,7 @@ describe.skipIf(!livePg.enabled)('formal runtime effective privileges', () => {
       expect(await snapshot()).toEqual(before);
       await owner.query('CREATE TABLE public.closure_future (id integer)');
       for (const url of [customUrl.toString(), defaultUrl]) {
-        const pool = createPool(url);
+        const pool = createManagedPool(url);
         try {
           for (const table of ['closure_sentinel', 'closure_future', 'schema_migrations']) {
             await expect(pool.query(`SELECT * FROM public.${quoteIdent(table)}`)).rejects.toMatchObject({ code: '42501' });
@@ -434,7 +553,7 @@ describe.skipIf(!livePg.enabled)('formal runtime effective privileges', () => {
 
       const preSync = await snapshotFor(owner, [isolated.runtimeRole, defaultUrlObj.username, 'smartpack_app', decodeURIComponent(new URL(isolated.adminUrl).username)]);
       await expect(initializeRole(owner, { ...customIdentity, appUrl: customUrl.toString().replace(customUrl.password, 'wrong-password') })).rejects.toThrow('initialization failed');
-      const oldPasswordPool = createPool(customUrl.toString());
+      const oldPasswordPool = createManagedPool(customUrl.toString());
       try {
         await expect(oldPasswordPool.query('SELECT 1')).resolves.toBeDefined();
       } finally {
@@ -450,7 +569,7 @@ describe.skipIf(!livePg.enabled)('formal runtime effective privileges', () => {
   }, 30_000);
 
   it('verifies the exact 46/26 matrix independently for default and non-default roles with future objects denied', async () => {
-    const admin = createPool(livePg.adminUrl);
+    const admin = createManagedPool(livePg.adminUrl);
     try {
       // Default role name.
       await ensureDefaultRoleAbsent(admin);
@@ -463,7 +582,7 @@ describe.skipIf(!livePg.enabled)('formal runtime effective privileges', () => {
         await expect(runMigrations(defaultDb.owner, defaultIdentity)).resolves.toContain('0001_init.sql');
         await assertMatrixForRole(defaultDb, 'smartpack_app', defaultUrl);
         await assertFutureObjectsDenied(defaultDb, defaultUrl);
-        const client = await defaultDb.owner.connect();
+        const client = await connectTrackedClient(defaultDb.owner, 'default-matrix-drift');
         try {
           const report = await inspectAuthorizationDrift(client, 'smartpack_app');
           expect(report.dangerous).toEqual([]);
@@ -489,8 +608,8 @@ describe.skipIf(!livePg.enabled)('formal runtime effective privileges', () => {
   }, 30_000);
 
   it('checks the configured live TEST_DATABASE_URL runtime against the independent 46/26 matrix', async () => {
-    const admin = createPool(livePg.adminUrl);
-    const runtime = createPool(livePg.appUrl);
+    const admin = createManagedPool(livePg.adminUrl);
+    const runtime = createManagedPool(livePg.appUrl);
     try {
       const identity = (await runtime.query<{ role: string; database: string }>(
         'SELECT current_user AS role, current_database() AS database',
@@ -504,7 +623,7 @@ describe.skipIf(!livePg.enabled)('formal runtime effective privileges', () => {
   }, 30_000);
 
   it('preserves external authorization while isolating the 0001 tail with a real second connection and barriers', async () => {
-    const admin = createPool(livePg.adminUrl);
+    const admin = createManagedPool(livePg.adminUrl);
     const isolated = await createIsolatedDatabase(admin, 'closure_a_conc_ok');
     const defaultPassword = `pw_${randomUUID().replaceAll('-', '')}`;
     const defaultUrl = makeRuntimeUrl(isolated.adminUrl, 'smartpack_app', defaultPassword);
@@ -568,7 +687,7 @@ describe.skipIf(!livePg.enabled)('formal runtime effective privileges', () => {
       `);
       expect(sentinelAfter.rows[0]?.relacl ?? '').toContain(externalRole);
       expect(sentinelAfter.rows[0]?.relacl ?? '').not.toContain('smartpack_app=');
-      const defaultPool = createPool(defaultUrl);
+      const defaultPool = createManagedPool(defaultUrl);
       try {
         await expect(defaultPool.query('SELECT * FROM public.closure_sentinel')).rejects.toMatchObject({ code: '42501' });
         await expect(defaultPool.query('SELECT * FROM public.schema_migrations')).rejects.toMatchObject({ code: '42501' });
@@ -588,7 +707,7 @@ describe.skipIf(!livePg.enabled)('formal runtime effective privileges', () => {
   }, 30_000);
 
   it('fails closed when concurrent authorization drift cannot be attributed, then re-enters safely', async () => {
-    const admin = createPool(livePg.adminUrl);
+    const admin = createManagedPool(livePg.adminUrl);
     const isolated = await createIsolatedDatabase(admin, 'closure_a_conc_fail');
     const externalRole = `closure_a_ext_${randomUUID().replaceAll('-', '')}`;
     try {
@@ -628,7 +747,7 @@ describe.skipIf(!livePg.enabled)('formal runtime effective privileges', () => {
   }, 30_000);
 
   it('isolates 0001 with a different-owner sentinel using verified grant authority without changing ownership', async () => {
-    const admin = createPool(livePg.adminUrl);
+    const admin = createManagedPool(livePg.adminUrl);
     const isolated = await createIsolatedDatabase(admin, 'closure_a_owner');
     const defaultPassword = `pw_${randomUUID().replaceAll('-', '')}`;
     const defaultUrl = makeRuntimeUrl(isolated.adminUrl, 'smartpack_app', defaultPassword);
@@ -657,7 +776,7 @@ describe.skipIf(!livePg.enabled)('formal runtime effective privileges', () => {
       expect(after.rows).toEqual(before.rows);
       expect(after.rows[0]?.owner).toBe(otherOwner);
       expect(after.rows[0]?.relacl ?? '').not.toContain('smartpack_app=');
-      const runtimePool = createPool(isolated.runtimeUrl);
+      const runtimePool = createManagedPool(isolated.runtimeUrl);
       try {
         await expect(runtimePool.query('SELECT * FROM public.closure_sentinel')).rejects.toMatchObject({ code: '42501' });
       } finally { await runtimePool.end(); }
@@ -674,7 +793,7 @@ describe.skipIf(!livePg.enabled)('formal runtime effective privileges', () => {
   }, 30_000);
 
   it('rejects insufficient legacy-tail grant authority before any write and distinguishes the no-pending case', async () => {
-    const admin = createPool(livePg.adminUrl);
+    const admin = createManagedPool(livePg.adminUrl);
     const migrationAdmin = `closure_a_migadm_${randomUUID().replaceAll('-', '')}`;
     const sentinelOwner = `closure_a_sentinel_${randomUUID().replaceAll('-', '')}`;
     const migrationPassword = `pw_${randomUUID().replaceAll('-', '')}`;
@@ -691,7 +810,7 @@ describe.skipIf(!livePg.enabled)('formal runtime effective privileges', () => {
       const defaultIdentity: RuntimeIdentity = { adminUrl: isolated.adminUrl, appUrl: defaultUrl };
       await initializeRole(isolated.owner, defaultIdentity);
       await initializeRole(isolated.owner, isolated.identity);
-      const migrationAdminPool = createPool(makeRuntimeUrl(isolated.adminUrl, migrationAdmin, migrationPassword));
+      const migrationAdminPool = createManagedPool(makeRuntimeUrl(isolated.adminUrl, migrationAdmin, migrationPassword));
       try {
         await expect(runMigrations(migrationAdminPool, {
           adminUrl: makeRuntimeUrl(isolated.adminUrl, migrationAdmin, migrationPassword),
@@ -731,7 +850,7 @@ describe.skipIf(!livePg.enabled)('formal runtime effective privileges', () => {
   }, 30_000);
 
   it('reports legacy role drift as retained without revoking old rights or blocking a clean dedicated role', async () => {
-    const admin = createPool(livePg.adminUrl);
+    const admin = createManagedPool(livePg.adminUrl);
     const isolated = await createIsolatedDatabase(admin, 'closure_a_legacy');
     const defaultPassword = `pw_${randomUUID().replaceAll('-', '')}`;
     const defaultUrl = makeRuntimeUrl(isolated.adminUrl, 'smartpack_app', defaultPassword);
@@ -788,7 +907,7 @@ describe.skipIf(!livePg.enabled)('formal runtime effective privileges', () => {
   }, 30_000);
 
   it('rejects legacy future-grant escalation in default ACL without revoking it', async () => {
-    const admin = createPool(livePg.adminUrl);
+    const admin = createManagedPool(livePg.adminUrl);
     const isolated = await createIsolatedDatabase(admin, 'closure_a_legacy_default');
     const defaultPassword = `pw_${randomUUID().replaceAll('-', '')}`;
     const defaultUrl = makeRuntimeUrl(isolated.adminUrl, 'smartpack_app', defaultPassword);
@@ -814,7 +933,7 @@ describe.skipIf(!livePg.enabled)('formal runtime effective privileges', () => {
   }, 30_000);
 
   it('treats legacy column privileges outside SELECT/INSERT/UPDATE as dangerous and keeps SELECT/INSERT/UPDATE retained', async () => {
-    const admin = createPool(livePg.adminUrl);
+    const admin = createManagedPool(livePg.adminUrl);
     const isolated = await createIsolatedDatabase(admin, 'closure_a_legacy_column');
     const defaultPassword = `pw_${randomUUID().replaceAll('-', '')}`;
     const defaultUrl = makeRuntimeUrl(isolated.adminUrl, 'smartpack_app', defaultPassword);
@@ -994,7 +1113,7 @@ describe.skipIf(!livePg.enabled)('formal runtime effective privileges', () => {
   ];
 
   it('rejects every dangerous escalation category without revoking existing privileges', async () => {
-    const admin = createPool(livePg.adminUrl);
+    const admin = createManagedPool(livePg.adminUrl);
     try {
       for (const testCase of dangerousCases) {
         const isolated = await createIsolatedDatabase(admin, 'closure_a_drift');
@@ -1028,7 +1147,7 @@ describe.skipIf(!livePg.enabled)('formal runtime effective privileges', () => {
   }, 60_000);
 
   it('rejects wrong-pool initialization before creating a cluster role or DDL', async () => {
-    const admin = createPool(livePg.adminUrl);
+    const admin = createManagedPool(livePg.adminUrl);
     const dbA = await createIsolatedDatabase(admin, 'closure_a_pool_a');
     const dbB = await createIsolatedDatabase(admin, 'closure_a_pool_b');
     try {
@@ -1062,7 +1181,7 @@ describe.skipIf(!livePg.enabled)('formal runtime effective privileges', () => {
   }, 30_000);
 
   it('classifies pre-transaction, rolled-back and post-COMMIT connectivity failures distinctly', async () => {
-    const admin = createPool(livePg.adminUrl);
+    const admin = createManagedPool(livePg.adminUrl);
     try {
       // Pre-transaction failure: existing role with wrong password, old password still connects.
       const isolated = await createIsolatedDatabase(admin, 'closure_a_phases');
@@ -1073,7 +1192,7 @@ describe.skipIf(!livePg.enabled)('formal runtime effective privileges', () => {
         const wrongPasswordError = initializeRole(isolated.owner, { adminUrl: isolated.adminUrl, appUrl: wrongUrl });
         await expect(wrongPasswordError).rejects.toThrow(/failed before transaction[\s\S]*no changes were made/);
         await expect(wrongPasswordError).rejects.toThrow(/initialization failed/);
-        const stillWorks = createPool(isolated.runtimeUrl);
+        const stillWorks = createManagedPool(isolated.runtimeUrl);
         try {
           await expect(stillWorks.query('SELECT 1')).resolves.toBeDefined();
         } finally { await stillWorks.end(); }
@@ -1088,7 +1207,7 @@ describe.skipIf(!livePg.enabled)('formal runtime effective privileges', () => {
         query: <T = Record<string, unknown>>(text: string, values?: unknown[]) =>
           rollbackDb.owner.query(text, values) as unknown as Promise<QueryResultLike<T>>,
         async connect(): Promise<DbClient> {
-          const base = await rollbackDb.owner.connect();
+          const base = trackClient(await rollbackDb.owner.connect(), 'rollbackWrapped', rollbackDb.owner);
           return {
             async query<T = Record<string, unknown>>(text: string, values?: unknown[]): Promise<QueryResultLike<T>> {
               if (text.includes('CREATE ROLE %I')) {
@@ -1123,7 +1242,7 @@ describe.skipIf(!livePg.enabled)('formal runtime effective privileges', () => {
         query: <T = Record<string, unknown>>(text: string, values?: unknown[]) =>
           rbFailDb.owner.query(text, values) as unknown as Promise<QueryResultLike<T>>,
         async connect(): Promise<DbClient> {
-          const base = await rbFailDb.owner.connect();
+          const base = trackClient(await rbFailDb.owner.connect(), 'rbFailWrapped', rbFailDb.owner);
           rawBase = base;
           return {
             async query<T = Record<string, unknown>>(text: string, values?: unknown[]): Promise<QueryResultLike<T>> {
@@ -1187,8 +1306,8 @@ describe.skipIf(!livePg.enabled)('formal runtime effective privileges', () => {
         );
         expect(roleRes.rows.length).toBe(1);
         expect(roleRes.rows[0]?.purpose).toBe(`smartpack-runtime:${commitDb.databaseOid}`);
-        const oldPasswordPool = createPool(commitDb.runtimeUrl);
-        const newPasswordPool = createPool(makeRuntimeUrl(commitDb.adminUrl, commitDb.runtimeRole, changedPassword));
+        const oldPasswordPool = createManagedPool(commitDb.runtimeUrl);
+        const newPasswordPool = createManagedPool(makeRuntimeUrl(commitDb.adminUrl, commitDb.runtimeRole, changedPassword));
         try {
           await expect(oldPasswordPool.query('SELECT 1')).rejects.toBeDefined();
           await expect(newPasswordPool.query('SELECT 1')).resolves.toBeDefined();
@@ -1205,7 +1324,7 @@ describe.skipIf(!livePg.enabled)('formal runtime effective privileges', () => {
   }, 30_000);
 
   it('records redacted authorization snapshots and diffs including PUBLIC defaults, owners and default ACLs', async () => {
-    const admin = createPool(livePg.adminUrl);
+    const admin = createManagedPool(livePg.adminUrl);
     const isolated = await createIsolatedDatabase(admin, 'closure_a_diff');
     const logs: string[] = [];
     const infoSpy = vi.spyOn(console, 'info').mockImplementation((...args: unknown[]) => { logs.push(args.map(String).join(' ')); });
@@ -1251,13 +1370,13 @@ describe.skipIf(!livePg.enabled)('formal runtime effective privileges', () => {
   }, 30_000);
 
   it('keeps shared psql initialization first-boot only and rejects unverifiable existing roles without changing passwords', async () => {
-    const admin = createPool(livePg.adminUrl);
+    const admin = createManagedPool(livePg.adminUrl);
     const isolated = await createIsolatedDatabase(admin, 'closure_a_psql');
     const sharedSql = fs.readFileSync('deploy/postgres-init.sql', 'utf8').split('-- BEGIN SHARED INITIALIZATION')[1]!;
     try {
       await initializeRole(isolated.owner, isolated.identity);
       const alteredPassword = `pw_${randomUUID().replaceAll('-', '')}`;
-      const client = await isolated.owner.connect();
+      const client = await connectTrackedClient(isolated.owner, 'psql-primary');
       try {
         await client.query('BEGIN');
         await client.query(
@@ -1267,8 +1386,8 @@ describe.skipIf(!livePg.enabled)('formal runtime effective privileges', () => {
         await client.query(sharedSql);
         await client.query('COMMIT');
       } finally { client.release(); }
-      const oldPasswordPool = createPool(isolated.runtimeUrl);
-      const alteredPool = createPool(makeRuntimeUrl(isolated.adminUrl, isolated.runtimeRole, alteredPassword));
+      const oldPasswordPool = createManagedPool(isolated.runtimeUrl);
+      const alteredPool = createManagedPool(makeRuntimeUrl(isolated.adminUrl, isolated.runtimeRole, alteredPassword));
       try {
         await expect(oldPasswordPool.query('SELECT 1')).resolves.toBeDefined();
         await expect(alteredPool.query('SELECT 1')).rejects.toBeDefined();
@@ -1281,7 +1400,7 @@ describe.skipIf(!livePg.enabled)('formal runtime effective privileges', () => {
       const legacyRole = `closure_a_legacy_${randomUUID().replaceAll('-', '')}`;
       const legacyPassword = `pw_${randomUUID().replaceAll('-', '')}`;
       await admin.query(`CREATE ROLE ${quoteIdent(legacyRole)} LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT PASSWORD '${legacyPassword}'`);
-      const legacyClient = await isolated.owner.connect();
+      const legacyClient = await connectTrackedClient(isolated.owner, 'psql-legacy');
       try {
         await legacyClient.query('BEGIN');
         await legacyClient.query(
@@ -1291,7 +1410,7 @@ describe.skipIf(!livePg.enabled)('formal runtime effective privileges', () => {
         await expect(legacyClient.query(sharedSql)).rejects.toThrow(/Existing runtime identity requires dedicated ownership verification/);
         await legacyClient.query('ROLLBACK');
       } finally { legacyClient.release(); }
-      const legacyPool = createPool(makeRuntimeUrl(isolated.adminUrl, legacyRole, legacyPassword));
+      const legacyPool = createManagedPool(makeRuntimeUrl(isolated.adminUrl, legacyRole, legacyPassword));
       try {
         await expect(legacyPool.query('SELECT 1')).resolves.toBeDefined();
       } finally {
@@ -1304,7 +1423,7 @@ describe.skipIf(!livePg.enabled)('formal runtime effective privileges', () => {
       const wrongDbPassword = `pw_${randomUUID().replaceAll('-', '')}`;
       await admin.query(`CREATE ROLE ${quoteIdent(wrongDbRole)} LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT PASSWORD '${wrongDbPassword}'`);
       await admin.query(`COMMENT ON ROLE ${quoteIdent(wrongDbRole)} IS 'smartpack-runtime:999999999'`);
-      const wrongDbClient = await isolated.owner.connect();
+      const wrongDbClient = await connectTrackedClient(isolated.owner, 'psql-wrong-db');
       try {
         await wrongDbClient.query('BEGIN');
         await wrongDbClient.query(
@@ -1314,7 +1433,7 @@ describe.skipIf(!livePg.enabled)('formal runtime effective privileges', () => {
         await expect(wrongDbClient.query(sharedSql)).rejects.toThrow(/Existing runtime identity requires dedicated ownership verification/);
         await wrongDbClient.query('ROLLBACK');
       } finally { wrongDbClient.release(); }
-      const wrongDbPool = createPool(makeRuntimeUrl(isolated.adminUrl, wrongDbRole, wrongDbPassword));
+      const wrongDbPool = createManagedPool(makeRuntimeUrl(isolated.adminUrl, wrongDbRole, wrongDbPassword));
       try {
         await expect(wrongDbPool.query('SELECT 1')).resolves.toBeDefined();
       } finally {
@@ -1327,7 +1446,7 @@ describe.skipIf(!livePg.enabled)('formal runtime effective privileges', () => {
       const badPassword = `pw_${randomUUID().replaceAll('-', '')}`;
       await admin.query(`CREATE ROLE ${quoteIdent(badRole)} LOGIN NOSUPERUSER CREATEDB NOCREATEROLE NOINHERIT PASSWORD '${badPassword}'`);
       await admin.query(`COMMENT ON ROLE ${quoteIdent(badRole)} IS 'smartpack-runtime:${isolated.databaseOid}'`);
-      const badClient = await isolated.owner.connect();
+      const badClient = await connectTrackedClient(isolated.owner, 'psql-bad-attr');
       try {
         await badClient.query('BEGIN');
         await badClient.query(
@@ -1345,7 +1464,7 @@ describe.skipIf(!livePg.enabled)('formal runtime effective privileges', () => {
   }, 30_000);
 
   it('enforces explicit dual identity and a formally initialized role even when AUTO_MIGRATE_ON_BOOT=false', async () => {
-    const admin = createPool(livePg.adminUrl);
+    const admin = createManagedPool(livePg.adminUrl);
     const isolated = await createIsolatedDatabase(admin, 'closure_a_spawn');
     try {
       const onlyApp = spawnSync(process.execPath, ['node_modules/tsx/dist/cli.mjs', 'server/index.ts'], {
@@ -1383,7 +1502,7 @@ describe.skipIf(!livePg.enabled)('formal runtime effective privileges', () => {
   }, 30_000);
 
   it('records an empty schema_migrations bootstrap residue after rollback and re-enters safely', async () => {
-    const admin = createPool(livePg.adminUrl);
+    const admin = createManagedPool(livePg.adminUrl);
     const isolated = await createIsolatedDatabase(admin, 'closure_a_residue');
     const failingDir = fs.mkdtempSync(path.join(os.tmpdir(), 'closure-a-residue-'));
     try {

@@ -66,6 +66,24 @@
   - 清理：`pg_ctl stop` 退出 0，停后 `pg_ctl status` 退出 3（已停止）；已删除私有 PG 数据目录、socket 与凭据文件（剩余凭据文件 0）；对证据目录全量扫描未发现明文凭据。
 - 证据日志：`docs/changes/smartpack-closure-a/logs/ci-fix-2026-12-26/`（`ordinary-vitest.log`、`build-vite.log`、`build-server-index.log`、`build-server-worker.log`、`live-pg-vitest.log`、`pg-cli-initialize-role.log`、`pg-cli-repeat.log`、`verify-live-pg-report.log`、`independent-verify.log`、`pg-cleanup-verify.log`、`pg-stop.log`、`scope-verify.log`、`gates-exit-codes.txt`）；非敏感工作目录 `/private/tmp/closure-a-ci-fix.swfawg` 保留原始日志。本轮仅在 `BB-Tong/closure-a` 本地提交，未 push；远端 CI 重跑与 `security-and-docker` 依赖问题另行跟进。
 
+## 远端 CI 第 2/2 轮修复（Run 51945245559，live-pg 57P01 未处理异常）
+
+- 远端实测：`ci` 通过；`live-pg` 63/63 文件、712/712 用例全部通过（超时已解决），但 Vitest 捕获 1 条未处理异常 `error: terminating connection due to administrator command`（`code: '57P01'`, `severity: 'FATAL'`, `routine: 'ProcessInterrupts'`），涉事客户端 `database: 'closure_a_custom_matrix_...'`、`_ending: true`，定位 `server/db/rolePermissions.test.ts` 中 `verifies the exact 46/26 matrix independently for default and non-default roles with future objects denied` 清理阶段，导致退出 1。`security-and-docker` 仍仅因主干既有 `papaparse@5.7.0` 失败，本轮严禁改依赖，未触碰 `package.json`/`package-lock.json`。
+- 根因（只读核对 `node_modules/pg-pool` 实现与测试文件）：`cleanupIsolated` 在 `await isolated.owner.end()` 后立即执行 `pg_terminate_backend`；pg-pool 的 `Pool.end()` 在从 `_clients` 移除 idle client 后即 resolve，而底层 `client.end()` 的 socket 关闭仍在进行（`_ending: true`），此时 `pg_terminate_backend` 发出 `57P01`，已 `end()` 的 Pool 通过 idleListener `emit('error')` 且无监听器，触发 EventEmitter 未捕获异常。原生 `verifyRuntimeConnection` 内部临时 Pool 亦可能有同类关闭竞态，故在清理前等待临时库 client backend 全部退出。
+- 修复（仅 `server/db/rolePermissions.test.ts`）：
+  - 新增测试内统一安全连接封装：`createManagedPool`（160 行）覆盖文件内全部 35 处 `createPool` 调用并绑定 `pool.on('error', ...)`；`trackClient`/`connectTrackedClient`（172/180 行）为全部显式 `pool.connect()` 客户端（`snapshotFor`、`default-matrix-drift` 585 行、`wrapPool` 334 行、`rollbackWrapped` 1210 行、`rbFailWrapped` 1245 行、`psql-*` 1379/1403/1426/1449 行）绑定安全 `on('error')`。
+  - `isExpectedCleanupTermination`（134 行）仅忽略清理期 `57P01` 且 pool 已进入 `ending` 或 client 处于 `_ending` 的状态；其余错误由 `recordUnexpectedConnectionError` 以无凭据摘要 `console.error` 记录并累计，`afterAll`（466 行）断言零非预期连接错误；不包装或吞掉任何业务断言。
+  - `cleanupIsolated`（276 行）先以 `endManagedPoolsForDatabase`（184 行）结束所有匹配该临时库的测试 Pool（含未在 finally 结束的兜底），再 `owner.end()`；随后 `waitForDatabaseBackendsToExit`（191 行）等待该库 client backend 归零后才按需 `pg_terminate_backend` 并 `DROP DATABASE IF EXISTS`（298 行），消除关闭竞态；未引入 `WITH (FORCE)`。
+  - 未改 `server/db/pool.ts`、生产代码、断言、`0001_init.sql`、workflow、依赖或锁文件。
+- 严格范围核对：开工时 HEAD 为 `6193ac0b822f97d69e4a468bcbf0a2a80d093e2b` 且工作区干净；0001 SHA-256 仍为 `bfbc1f95cca0362e39ac2fc5d1426d3a44f252df7aed3d8568fa51f3c7c57b45`（17,715 字节）；受保护路径 diff 0；仅修改 `server/db/rolePermissions.test.ts` 与本文件，并新增 `logs/ci-fix-2-2026-12-26/`，未改 `progress.md`/`tasks.md`。
+- 本机门禁（`env -i` 隔离，Node 24.24.0 直跑仓内 CLI；本机 npm 不可用，记录等价原始命令与真实退出码）：
+  - 双 `tsc --noEmit` 退出 0；普通全量 `vitest run` 退出 0（63 文件 57 passed/6 skipped，654 通过/58 跳过，零新增跳过）；`vite build` 退出 0；双 `esbuild` 与两产物 `node --check` 均退出 0。
+  - 全新一次性随机管理员 PG16（工具 `/private/tmp/closure-a-pg16.Vg4ZXa/install/bin`，数据目录 `/private/tmp/closure-a-ci-fix2.lXFwMC/pg`，`initdb` 随机管理员 `ci_fix2_adm_0e8b1190`，非默认运行角色 `ci_fix2_rt_3656109c4b0f0b3a`，合成库 `smartpack_closure_a`，未触碰既有实例、零手工 GRANT）：正式 CLI `--initialize-role` 首次退出 0（`Applied migrations: 0001_init.sql`），重复执行退出 0（`No pending migrations.`）。
+  - `REQUIRE_LIVE_PG=1` 定向 `server/db/rolePermissions.test.ts` 连续两次均退出 0：各 24/24 通过、0 失败/跳过/todo；JSON 与日志独立核验 `57P01`/Unhandled/Uncaught/超时/非预期 Pool 错误命中均 0。
+  - `REQUIRE_LIVE_PG=1` 全套退出 0：63 文件 712/712 通过、0 失败/跳过/todo；`node scripts/verify-live-pg-report.mjs` 退出 0 且原八文件逐一核验通过；独立扫描全量日志未处理异常命中 0；PG `server.log` 中 `terminating connection` 行 0、`57P01` 行 0（负例测试的密码认证失败行见 `pg-server-log-scan.log`）。
+  - 清理：`pg_ctl stop` 退出 0，停后 `pg_ctl status` 退出 3（已停止）；删除私有 PG 数据目录、socket 与凭据文件（剩余凭据文件 0）；证据目录全量扫描 0 明文凭据；`git diff --cached --check` 与 `git diff --check d4ebe8cd5c4778c7188eb4cda91b38949469e167..HEAD` 退出 0；新日志已去除 ANSI 转义与行尾空白。
+- 证据日志：`docs/changes/smartpack-closure-a/logs/ci-fix-2-2026-12-26/`（`ordinary-vitest.log`、`build-vite.log`、`build-server-index.log`、`build-server-worker.log`、`role-permissions-run1.log`、`role-permissions-run2.log`、`live-pg-vitest.log`、`verify-live-pg-report.log`、`independent-verify.log`、`pg-cli-initialize-role.log`、`pg-cli-repeat.log`、`pg-cleanup-verify.log`、`pg-stop.log`、`pg-server-log-scan.log`、`scope-verify.log`、`gates-exit-codes.txt`）；非敏感工作目录 `/private/tmp/closure-a-ci-fix2.lXFwMC` 保留原始日志。本轮仅在 `BB-Tong/closure-a` 本地提交，未 push；远端 CI 复跑与 `security-and-docker` 依赖问题另行跟进。
+
 ## 验证范围与限制（不得夸大）
 
 - 未运行真实 Docker/Compose、GitHub Actions 或远程 CI，未 push/合并/联网/改其他分支；未操作已有实例、生产或真实配置。

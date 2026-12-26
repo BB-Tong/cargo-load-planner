@@ -1,0 +1,58 @@
+{
+  "run1": {
+    "success": true,
+    "total": 24,
+    "passed": 24,
+    "failed": 0,
+    "pending": 0,
+    "todo": 0,
+    "files": 1,
+    "rolePermissions": {
+      "status": "passed",
+      "assertions": 24,
+      "nonPassed": 0
+    }
+  },
+  "run2": {
+    "success": true,
+    "total": 24,
+    "passed": 24,
+    "failed": 0,
+    "pending": 0,
+    "todo": 0,
+    "files": 1,
+    "rolePermissions": {
+      "status": "passed",
+      "assertions": 24,
+      "nonPassed": 0
+    }
+  },
+  "full": {
+    "success": true,
+    "total": 712,
+    "passed": 712,
+    "failed": 0,
+    "pending": 0,
+    "todo": 0,
+    "files": 63,
+    "rolePermissions": {
+      "status": "passed",
+      "assertions": 24,
+      "nonPassed": 0
+    }
+  },
+  "unhandledErrorScan": {
+    "run1": {
+      "hits": 0,
+      "unexpectedPoolErrorLogs": 0
+    },
+    "run2": {
+      "hits": 0,
+      "unexpectedPoolErrorLogs": 0
+    },
+    "full": {
+      "hits": 0,
+      "unexpectedPoolErrorLogs": 0
+    }
+  }
+}
