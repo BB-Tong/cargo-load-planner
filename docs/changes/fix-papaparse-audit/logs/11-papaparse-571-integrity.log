@@ -1,0 +1,14 @@
+$ npm registry metadata: https://registry.npmjs.org/papaparse/5.7.1
+$ tarball: https://registry.npmjs.org/papaparse/-/papaparse-5.7.1.tgz
+registry version: 5.7.1
+registry license: "MIT"
+registry dependencies: null
+registry tarball: https://registry.npmjs.org/papaparse/-/papaparse-5.7.1.tgz
+registry integrity: sha512-qOR+UDWv6D3hMxnWWOk0ZpBdCkd+kw5Yh7aXOaNSQU8A+73EA2bhW7EiUix/hY0yulUi5FRvt7PpYSI2VDvY0g==
+registry shasum(sha1): 8952b4d3efe36e9a7d1ced702792e746ca34558a
+local sha512: sha512-qOR+UDWv6D3hMxnWWOk0ZpBdCkd+kw5Yh7aXOaNSQU8A+73EA2bhW7EiUix/hY0yulUi5FRvt7PpYSI2VDvY0g==
+local sha1: 8952b4d3efe36e9a7d1ced702792e746ca34558a
+sha512 match: true
+sha1 match: true
+tarball bytes: 49371
+installed node_modules/papaparse version: 5.7.1

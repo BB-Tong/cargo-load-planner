@@ -1,0 +1,4 @@
+$ node --check dist-server/index.mjs
+exit=0
+$ node --check dist-server/packingWorkerEntry.mjs
+exit=0

@@ -1,0 +1,130 @@
+
+ RUN  v5.0.5 /Users/tongbucke/orca/workspaces/cargo-load-planner/fix-papaparse
+
+ ✓ src/rules/rules.test.ts (28 tests) 267ms
+ ✓ server/routes/orders.test.ts (8 tests) 354ms
+ ✓ server/routes/admin.test.ts (2 tests) 531ms
+   ✓ admin routes, RBAC, thresholds & optimistic locking (2)
+     ✓ manages users, enforces optimistic locks, threshold hard caps, idempotent demo seed & audit logs 445ms
+ ✓ src/smartpack/api/pageSession.test.ts (5 tests) 175ms
+ ✓ src/smartpack/api/client.test.ts (6 tests) 434ms
+   ✓ API client session epoch isolation (R3-P0-1) (6)
+     ✓ keeps the local session when refresh keeps reporting a rotation conflict (R10-P1-5) 305ms
+ ✓ src/i18n/i18n.test.ts (8 tests) 277ms
+ ✓ server/routes/auth.test.ts (9 tests) 983ms
+ ✓ src/smartpack/engine.test.ts (37 tests) 1216ms
+   ✓ cross-locale engine output consistency (R3-P1-7 dynamic verification) (3)
+     ✓ produces identical precheck, solver, checks, sequence and qualification output under zh and en 427ms
+(node:86086) [THREE_CJS_DEPRECATED] DeprecationWarning: `require("three")` is deprecated and will be removed.
+Replace `const THREE = require("three")` with `import * as THREE from "three"`.
+(Use `node --trace-deprecation ...` to show where the warning was created)
+ ✓ server/app.test.ts (8 tests) 94ms
+(node:86087) [THREE_CJS_DEPRECATED] DeprecationWarning: `require("three")` is deprecated and will be removed.
+Replace `const THREE = require("three")` with `import * as THREE from "three"`.
+(Use `node --trace-deprecation ...` to show where the warning was created)
+ ✓ src/smartpack/draftRecovery.test.ts (5 tests) 6ms
+ ✓ server/routes/integration.test.ts (1 test) 60ms
+ ✓ src/io/csvImport.test.ts (20 tests) 64ms
+ ✓ src/scene/scene.test.ts (103 tests) 97ms
+(node:86098) [THREE_CJS_DEPRECATED] DeprecationWarning: `require("three")` is deprecated and will be removed.
+Replace `const THREE = require("three")` with `import * as THREE from "three"`.
+(Use `node --trace-deprecation ...` to show where the warning was created)
+ ✓ src/smartpack/englishUiCopy.test.ts (14 tests) 51ms
+ ✓ src/state/evaluate.test.ts (6 tests) 19ms
+ ✓ src/physics/physics.test.ts (37 tests) 27ms
+ ✓ src/io/persistence.test.ts (7 tests) 22ms
+ ✓ src/smartpack/accountIsolation.test.ts (19 tests) 29ms
+ ✓ src/smartpack/solveRecommendationToast.test.ts (2 tests) 30ms
+ ✓ src/smartpack/hardConstraintOutput.test.ts (26 tests) 26ms
+(node:86190) [THREE_CJS_DEPRECATED] DeprecationWarning: `require("three")` is deprecated and will be removed.
+Replace `const THREE = require("three")` with `import * as THREE from "three"`.
+(Use `node --trace-deprecation ...` to show where the warning was created)
+ ✓ src/smartpack/hazmatMatrixHardConstraint.test.ts (12 tests) 18ms
+ ✓ src/smartpack/viewportReadOnly.test.ts (11 tests) 19ms
+ ✓ server/services/packingSequence.test.ts (6 tests) 12ms
+ ✓ src/ui/data/placement.test.ts (8 tests) 38ms
+ ✓ src/smartpack/workbenchCopy.test.ts (11 tests) 25ms
+ ✓ src/io/planFile.test.ts (6 tests) 21ms
+ ✓ server/db/rls.integration.test.ts (6 tests | 2 skipped) 9ms
+ ✓ src/ui/data/itemChecks.test.ts (21 tests) 14ms
+ ✓ src/ui/io/vehicleDraft.test.ts (10 tests) 29ms
+ ✓ server/auth/pageSession.test.ts (3 tests) 11ms
+ ✓ src/physics/fuel.test.ts (5 tests) 6ms
+ ✓ src/rules/bulk.test.ts (26 tests) 29ms
+(node:86270) [THREE_CJS_DEPRECATED] DeprecationWarning: `require("three")` is deprecated and will be removed.
+Replace `const THREE = require("three")` with `import * as THREE from "three"`.
+(Use `node --trace-deprecation ...` to show where the warning was created)
+ ✓ src/smartpack/constructionSequenceParity.test.ts (7 tests) 11ms
+ ✓ src/smartpack/draftPolicy.test.ts (1 test) 20ms
+ ✓ server/db/migrate.test.ts (11 tests | 1 skipped) 8ms
+ ✓ src/state/store.support.test.ts (2 tests) 7ms
+ ✓ src/sim/sequence.test.ts (5 tests) 10ms
+(node:86372) [THREE_CJS_DEPRECATED] DeprecationWarning: `require("three")` is deprecated and will be removed.
+Replace `const THREE = require("three")` with `import * as THREE from "three"`.
+(Use `node --trace-deprecation ...` to show where the warning was created)
+ ✓ server/services/packingLoadOnTop.test.ts (1 test) 9ms
+ ✓ src/smartpack/oceanRuleParity.test.ts (1 test) 5ms
+ ✓ src/smartpack/printContainer.test.ts (13 tests) 32ms
+ ✓ server/services/oceanRuleParity.test.ts (1 test) 6ms
+ ✓ server/db/livePgGuard.test.ts (6 tests) 4ms
+ ✓ src/smartpack/csvDownload.test.ts (4 tests) 4ms
+ ✓ src/smartpack/sessionExpiredNotice.test.ts (5 tests) 13ms
+ ✓ src/packing/bulk.test.ts (18 tests) 3038ms
+   ✓ tanker optimisation (5)
+     ✓ distributes fills over several tankers and keeps packaged units off them 2978ms
+(node:86433) [THREE_CJS_DEPRECATED] DeprecationWarning: `require("three")` is deprecated and will be removed.
+Replace `const THREE = require("three")` with `import * as THREE from "three"`.
+(Use `node --trace-deprecation ...` to show where the warning was created)
+ ✓ server/ci/verifyProdAudit.test.ts (10 tests) 6ms
+ ✓ src/smartpack/orderSelectedConflict.test.ts (5 tests) 10ms
+ ✓ server/services/packingPolicy.test.ts (2 tests) 8ms
+ ✓ server/services/csvImport.test.ts (3 tests) 13ms
+ ✓ src/smartpack/operationalContainers.test.ts (3 tests) 4ms
+ ✓ src/domain/materials.test.ts (2 tests) 2ms
+ ✓ src/smartpack/nativeToastMount.test.ts (1 test) 4ms
+ ↓ server/routes/auth.concurrency.integration.test.ts (4 tests | 4 skipped)
+ ↓ server/routes/orders.active-plan-lock.integration.test.ts (2 tests | 2 skipped)
+ ↓ server/routes/orders.concurrency.integration.test.ts (4 tests | 4 skipped)
+ ↓ server/routes/plans.occupancy.integration.test.ts (5 tests | 5 skipped)
+(node:86452) [THREE_CJS_DEPRECATED] DeprecationWarning: `require("three")` is deprecated and will be removed.
+Replace `const THREE = require("three")` with `import * as THREE from "three"`.
+(Use `node --trace-deprecation ...` to show where the warning was created)
+ ↓ server/routes/plans.solve.integration.test.ts (19 tests | 19 skipped)
+ ✓ src/smartpack/forcedPasswordHydration.test.ts (1 test) 3ms
+ ↓ server/routes/units.safety.integration.test.ts (4 tests | 4 skipped)
+ ✓ server/db/deploy-script.test.ts (7 tests) 5292ms
+   ✓ deploy.sh dynamic TLS probe scenarios (P1-4 / P3-4) (7)
+     ✓ exits 1 before starting the stack or probing when the certificate SAN does not cover PUBLIC_HOST 518ms
+     ✓ verifies the generated HTTPS probe with --cacert and never passes -k / --insecure 861ms
+     ✓ uses --connect-to when the certificate only covers PUBLIC_HOST (not loopback) 932ms
+     ✓ uses docker compose up --wait and exits 0 when containers are healthy and the HTTPS probe succeeds 793ms
+     ✓ exits non-zero with probe diagnostics when the HTTPS health probe keeps failing 815ms
+     ✓ exits non-zero with container diagnostics when web crashes during startup 342ms
+     ✓ falls back to health polling when --wait is unsupported and exits 0 only when containers are healthy 1024ms
+ ✓ src/packing/packing.test.ts (16 tests) 9038ms
+   ✓ seed scenario (4)
+     ✓ optimise fixes the overloaded drive tandem and the LIFO problem within the budget 3012ms
+     ✓ urgent order: stable re-optimise keeps most placements 967ms
+   ✓ property: random loads never break a hard rule (1)
+     ✓ 200 seeded random item sets on random presets 3766ms
+ ✓ server/routes/plans.test.ts (46 tests) 12501ms
+   ✓ plans solver worker, 3D revalidation, versioning, rollback & RBAC (44)
+     ✓ executes real Node worker_threads packing runner cleanly 683ms
+     ✓ solves, validates 3D draft, manages versions/rollback, locks on select & enforces RBAC + thresholds 483ms
+     ✓ requires a participating pallet per order and rejects stale or misattributed worker results (R3-P0-3) 1059ms
+     ✓ unifies volume-weighted utilization across solver, draft save, rollback and select (P0 #6) 362ms
+     ✓ resolves per-container ocean rules and blocks hard constraint failures on draft save and select (P0 #4) 365ms
+     ✓ enforces raw highway axle threshold on draft save and select with HARD/WARN modes (R3-P0-4) 343ms
+     ✓ prevents duplicate selection across overlapping batches and blocks solving already-SELECTED orders (P0 #8) 359ms
+     ✓ cleans up RUNNING solve_tasks on post-worker DB failure and recovers stale RUNNING tasks (P0 #8) 377ms
+     ✓ rejects superseded stale solve tasks and enforces mutual exclusion between solve and repack-order (R2-P0-6) 435ms
+     ✓ reconciles multi-order batch void-plans, partial vs full void-containers, and preserves other SELECTED plans on UNSELECTED/repeated void (R2-P0-7) 522ms
+     ✓ skips VOID versions for repeated void-containers and protects SELECT snapshots from version trimming (P1-2) 322ms
+     ✓ rejects stale solve results when participating pallet rows or route rules change during solve (R5-P0-4) 709ms
+     ✓ rejects stale repack-order results when pallet rows or route rules change during repack (R5-P0-4) 568ms
+     ✓ enforces realtime pallet limit and refreshes full-order scope on order-level repack (R10-P1-1) 345ms
+
+ Test Files  56 passed | 6 skipped (62)
+      Tests  644 passed | 41 skipped (685)
+   Start at  20:08:37
+   Duration  13.04s (tests 75%, import 14%, transform 11%)
