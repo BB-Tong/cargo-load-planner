@@ -1039,4 +1039,3 @@ describe('native 3D drag write-back into the SmartPack draft (D-1)', () => {
     }
   });
 });
-
